@@ -1,0 +1,635 @@
+// Copyright (C) 2024-2026 UnionTech Software Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+
+#include "workspace.h"
+#include "wallpaper/wallpapermanager.h"
+#include "desktop/desktopenvironment.h"
+
+#include "common/treelandlogging.h"
+#include "core/rootsurfacecontainer.h"
+#include "output/output.h"
+#include "core/waylandserver.h"
+#include "surface/surfacecontainer.h"
+#include "surface/surfacewrapper.h"
+#include "treelanduserconfig.hpp"
+#include "workspaceanimationcontroller.h"
+
+Workspace::Workspace(SurfaceContainer *parent, TreelandUserConfig *config)
+    : SurfaceContainer(parent)
+    , m_config(config)
+    , m_currentIndex(0)
+    , m_models(new WorkspaceListModel(this))
+    , m_currentFilter(new SurfaceFilterProxyModel(this))
+    , m_animationController(new WorkspaceAnimationController(this))
+{
+    Q_ASSERT(m_config);
+    m_animationController->setConfig(m_config);
+    m_showOnAllWorkspaceModel = new WorkspaceModel(this, ShowOnAllWorkspaceId, {});
+    m_showOnAllWorkspaceModel->setName("show-on-all-workspace");
+    m_showOnAllWorkspaceModel->setVisible(true);
+    const int count = qMax(1, static_cast<int>(m_config->numWorkspace()));
+    m_currentIndex = qBound(0, static_cast<int>(m_config->currentWorkspace()), count - 1);
+    for (int index = 0; index < count; index++) {
+        doCreateModel(QStringLiteral("workspace-%1").arg(index),
+                      index == static_cast<int>(m_currentIndex));
+    }
+    connect(m_config, &TreelandUserConfig::configInitializeSucceed,
+            this, &Workspace::reloadFromConfig);
+}
+
+TreelandUserConfig *Workspace::config() const
+{
+    return m_config;
+}
+
+void Workspace::resetView()
+{
+    stopPreviewing();
+    m_animationController->cancel();
+    m_switcherEnabled = true;
+    if (m_switcher) {
+        m_switcher->setVisible(false);
+        m_switcher->deleteLater();
+        m_switcher = nullptr;
+    }
+}
+
+void Workspace::moveSurfaceTo(SurfaceWrapper *surface, int workspaceId)
+{
+    if (!ownsSurface(surface))
+        return;
+    if (workspaceId == -1)
+        workspaceId = current()->id();
+
+    Q_ASSERT(surface);
+    if (surface->workspaceId() == workspaceId)
+        return;
+
+    WorkspaceModel *from = nullptr;
+    Q_ASSERT(surface->workspaceId() != -1);
+    if (surface->showOnAllWorkspace())
+        from = m_showOnAllWorkspaceModel;
+    else
+        from = modelFromId(surface->workspaceId());
+
+    WorkspaceModel *to = modelFromId(workspaceId);
+    if (!from || !to)
+        return;
+
+    from->removeSurface(surface);
+    to->addSurface(surface);
+
+    // Transient children follow parent to new workspace (ref: KWin::Window::setDesktops)
+    for (auto *child : surface->subSurfaces()) {
+        moveSurfaceTo(child, workspaceId);
+    }
+    // Modal dialog pulls parent along
+    if (surface->modal() && surface->parentSurface()) {
+        moveSurfaceTo(surface->parentSurface(), workspaceId);
+    }
+
+    if (surface->isMinimized())
+        surface->restoreFromMinimized(false);
+
+    // TODO(rewine): Unified Activation Capability Check
+    if (surface->hasActiveCapability()) {
+        this->removeActivedSurface(surface);
+        this->pushActivedSurface(surface);
+    }
+}
+
+int Workspace::getLeftWorkspaceId(int workspaceId)
+{
+    if (workspaceId == ShowOnAllWorkspaceId || workspaceId < 0)
+        return -1;
+
+    auto model = modelFromId(workspaceId);
+    Q_ASSERT(model);
+
+    auto index = m_models->objects().indexOf(model);
+    if (index == 0)
+        return -1;
+    return modelAt(index - 1)->id();
+}
+
+int Workspace::getRightWorkspaceId(int workspaceId)
+{
+    if (workspaceId == ShowOnAllWorkspaceId || workspaceId < 0)
+        return -1;
+
+    auto model = modelFromId(workspaceId);
+    Q_ASSERT(model);
+
+    auto index = m_models->objects().indexOf(model);
+    if (index == count() - 1)
+        return -1;
+    return modelAt(index + 1)->id();
+}
+
+void Workspace::addSurface(SurfaceWrapper *surface, int workspaceId)
+{
+    if (!ownsSurface(surface))
+        return;
+    Q_ASSERT(surface && !surface->container() && surface->workspaceId() == -1);
+
+    auto model = modelFromId(workspaceId);
+    Q_ASSERT(model);
+
+    SurfaceContainer::addSurface(surface);
+    Q_ASSERT(surface->ownsOutput() || rootContainer()->primaryOutput() == nullptr);
+
+    model->addSurface(surface);
+
+    surface->setHasInitializeContainer(true);
+}
+
+void Workspace::addSurface(SurfaceWrapper *surface)
+{
+    addSurface(surface, current()->id());
+}
+
+void Workspace::moveModelTo(int workspaceId, int destinationIndex)
+{
+    // Current index might change, but current will not change
+    auto oldCurrent = current();
+    int fromIndex;
+    for (fromIndex = 0; fromIndex < count(); ++fromIndex) {
+        if (workspaceId == m_models->objects().at(fromIndex)->id()) {
+            break;
+        }
+    }
+    Q_ASSERT_X(fromIndex < count(), __func__, "Should pass a valid workspace id here.");
+    m_models->moveRow({}, fromIndex, {}, destinationIndex);
+    doSetCurrentIndex(m_models->objects().indexOf(oldCurrent));
+    Q_EMIT currentIndexChanged();
+}
+
+void Workspace::removeSurface(SurfaceWrapper *surface)
+{
+    if (!ownsSurface(surface))
+        return;
+    surface->setHasInitializeContainer(false);
+
+    WorkspaceModel *from = nullptr;
+    if (surface->showOnAllWorkspace())
+        from = m_showOnAllWorkspaceModel;
+    else
+        from = modelFromId(surface->workspaceId());
+    Q_ASSERT(from);
+
+    from->removeSurface(surface);
+    SurfaceContainer::removeSurface(surface);
+}
+
+int Workspace::modelIndexOfSurface(SurfaceWrapper *surface) const
+{
+    for (int i = 0; i < m_models->rowCount(); ++i) {
+        if (modelAt(i)->hasSurface(surface))
+            return i;
+    }
+
+    if (m_showOnAllWorkspaceModel->hasSurface(surface))
+        return ShowOnAllWorkspaceId;
+
+    return -1;
+}
+
+int Workspace::createModel(const QString &name, bool visible)
+{
+    auto id = doCreateModel(name, visible);
+    m_config->setNumWorkspace(count());
+    Q_EMIT countChanged();
+    Q_EMIT workspaceAdded();
+    return id;
+}
+
+void Workspace::removeModel(int index)
+{
+    Q_ASSERT(m_models->rowCount() > 1); // At least one workspace
+    Q_ASSERT(index >= 0 && index < m_models->rowCount());
+    doRemoveModel(index);
+    m_config->setNumWorkspace(count());
+    Q_EMIT countChanged();
+}
+
+WorkspaceModel *Workspace::modelAt(int index) const
+{
+    if (index < 0 || index >= m_models->rowCount())
+        return nullptr;
+    return m_models->objects().at(index);
+}
+
+WorkspaceModel *Workspace::modelFromId(int id) const
+{
+    if (id == ShowOnAllWorkspaceId)
+        return m_showOnAllWorkspaceModel;
+    auto foundModel = std::find_if(m_models->objects().constBegin(),
+                                   m_models->objects().constEnd(),
+                                   [id](WorkspaceModel *model) {
+                                       return model->id() == id;
+                                   });
+    return foundModel == m_models->objects().constEnd() ? nullptr : *foundModel;
+}
+
+int Workspace::currentIndex() const
+{
+    return m_currentIndex;
+}
+
+void Workspace::setCurrentIndex(int newCurrentIndex)
+{
+    if (newCurrentIndex < 0 || newCurrentIndex >= m_models->rowCount())
+        return;
+
+    if (currentIndex() == newCurrentIndex)
+        return;
+
+    doSetCurrentIndex(newCurrentIndex);
+
+    for (int i = 0; i < m_models->rowCount(); ++i) {
+        modelAt(i)->setVisible(i == currentIndex());
+    }
+
+    // Both changed
+    Q_EMIT currentIndexChanged();
+    Q_EMIT currentChanged();
+}
+
+void Workspace::switchToNext()
+{
+    if (currentIndex() < m_models->rowCount() - 1) {
+        switchTo(currentIndex() + 1);
+    } else if (isEnabled() && m_animationController->bounceEnabled()) {
+        createSwitcher();
+        m_animationController->bounce(currentIndex(), WorkspaceAnimationController::Right);
+    }
+}
+
+void Workspace::switchToPrev()
+{
+    if (currentIndex() > 0) {
+        switchTo(currentIndex() - 1);
+    } else if (isEnabled() && m_animationController->bounceEnabled()) {
+        createSwitcher();
+        m_animationController->bounce(currentIndex(), WorkspaceAnimationController::Left);
+    }
+}
+
+void Workspace::switchTo(int index, bool animated)
+{
+    if (index < 0 || index >= m_models->rowCount() || index == currentIndex())
+        return;
+
+    // Inactive desktops may update their selection without affecting input or focus.
+    if (isEnabled())
+        WaylandServer::instance()->rootSurfaceContainer()->dismissAllPopups();
+
+    auto oldCurrentIndex = currentIndex();
+    setCurrentIndex(index);
+    if (!isEnabled())
+        return;
+
+    // Browsing workspaces must keep keyboard focus in the multitask view.
+    if (WaylandServer::instance()->currentMode() != WaylandServer::CurrentMode::Multitaskview)
+        WaylandServer::instance()->activateSurface(current()->latestActiveSurface());
+
+    if (animated) {
+        // Skip the switcher layer entirely when the switch animation is off: the
+        // workspace change itself is already committed above.
+        if (m_animationController->slideEnabled()) {
+            createSwitcher();
+            m_animationController->slide(oldCurrentIndex, currentIndex());
+        }
+    } else if (m_switcher && m_switcher->isVisible()) {
+        // activateSurface restacks the target surface via stackToLast(), placing it above
+        // the already-visible workspace switcher. Raise the switcher back on top so the
+        // slide animation is not visually broken by the real window peeking through.
+        auto *switcherParent = m_switcher->parentItem();
+        Q_ASSERT(switcherParent && !switcherParent->childItems().isEmpty());
+        m_switcher->stackAfter(switcherParent->childItems().last());
+    }
+}
+
+WorkspaceModel *Workspace::current() const
+{
+    return modelAt(currentIndex());
+}
+
+SurfaceFilterProxyModel *Workspace::currentFilter()
+{
+    WorkspaceModel *wmodel = current();
+    m_currentFilter->setSourceModel(wmodel);
+    m_currentFilter->invalidate();
+    m_currentFilter->sort(0);
+
+    auto *activeSurface = wmodel->latestActiveSurface();
+    m_currentFilter->setActiveIndex(wmodel->activeHistoryIndex(activeSurface));
+
+    return m_currentFilter;
+}
+
+void Workspace::setCurrent(WorkspaceModel *model)
+{
+    int index = m_models->objects().indexOf(model);
+    if (index < 0)
+        return;
+    setCurrentIndex(index);
+}
+
+WorkspaceListModel *Workspace::models()
+{
+    return m_models;
+}
+
+void Workspace::updateSurfaceOwnsOutput(SurfaceWrapper *surface)
+{
+    auto outputs = surface->outputs();
+    auto *owns = surface->ownsOutput();
+    // ownsOutput() is only ever cleared by invalidate() (WOutput gone), so a
+    // non-null native output is exactly "the output this surface points at is
+    // still usable".
+    WOutput *ownsOutput = owns ? owns->output() : nullptr;
+    if (ownsOutput && outputs.contains(ownsOutput))
+        return;
+
+    Output *output = nullptr;
+    if (!outputs.isEmpty())
+        output = WaylandServer::instance()->getOutput(outputs.first());
+    if (!output)
+        output = rootContainer()->cursorOutput();
+    if (!output)
+        output = rootContainer()->primaryOutput();
+    if (output)
+        surface->setOwnsOutput(output);
+}
+
+void Workspace::updateSurfacesOwnsOutput()
+{
+    const auto surfaces = this->surfaces();
+    for (auto surface : surfaces) {
+        updateSurfaceOwnsOutput(surface);
+    }
+}
+
+void Workspace::createSwitcher()
+{
+    if (isEnabled() && m_switcherEnabled && !m_switcher) {
+        auto engine = WaylandServer::instance()->qmlEngine();
+        m_switcher = engine->createWorkspaceSwitcher(this);
+        connect(m_switcher, &QQuickItem::visibleChanged, m_switcher, [this] {
+            if (!m_switcher->isVisible()) {
+                m_switcher->deleteLater();
+            }
+        });
+    }
+}
+void Workspace::reloadFromConfig()
+{
+    m_animationController->setConfig(m_config);
+    auto *config = m_config;
+    auto targetCount = static_cast<int>(config->numWorkspace());
+    if (targetCount < 1){
+        targetCount = 1;
+        config->setNumWorkspace(1);
+    }
+    auto targetIndex = static_cast<int>(config->currentWorkspace());
+    
+    for (int need = targetCount - count(); need > 0; --need)
+        doCreateModel(QStringLiteral("workspace-%1").arg(count()), false);
+
+    for (int extra = count() - targetCount; extra > 0; --extra)
+        doRemoveModel(count() - 1);
+
+    if (targetIndex >= count())
+        targetIndex = count() - 1;
+    if (targetIndex < 0)
+        targetIndex = 0;
+    setCurrentIndex(targetIndex);
+}
+
+int Workspace::count() const
+{
+    return m_models->rowCount();
+}
+
+WorkspaceModel *Workspace::showOnAllWorkspaceModel() const
+{
+    return m_showOnAllWorkspaceModel;
+}
+
+void Workspace::doSetCurrentIndex(int newCurrentIndex)
+{
+    m_currentIndex = newCurrentIndex;
+    m_config->setCurrentWorkspace(newCurrentIndex);
+}
+
+void Workspace::startPreviewing(SurfaceWrapper *previewingItem)
+{
+    if (!isEnabled() || !ownsSurface(previewingItem))
+        return;
+    if (m_previewingItem && m_previewingItem->shellSurface()) {
+        // Check shellSurface() since SurfaceWrapper::aboutToBeInvalidated can't make QPointer null
+        // in time
+        auto model = modelFromId(m_previewingItem->workspaceId());
+        m_previewingItem->setOpacity(model->opaque() ? 1.0 : 0.0);
+        m_previewingItem->setHideByWorkspace(!model->visible());
+    }
+    m_previewingItem = previewingItem;
+    current()->setOpaque(false);
+    previewingItem->setOpacity(1);
+    previewingItem->setHideByWorkspace(false);
+}
+
+void Workspace::stopPreviewing()
+{
+    current()->setOpaque(true);
+    if (m_previewingItem && m_previewingItem->shellSurface()) {
+        auto model = modelFromId(m_previewingItem->workspaceId());
+        m_previewingItem->setOpacity(model->opaque() ? 1.0 : 0.0);
+        m_previewingItem->setHideByWorkspace(!model->visible());
+        m_previewingItem = nullptr;
+    }
+}
+
+void Workspace::pushActivedSurface(SurfaceWrapper *surface)
+{
+    if (!ownsSurface(surface))
+        return;
+    if (surface->type() == SurfaceWrapper::Type::XdgPopup) {
+        qCWarning(lcTlWorkspace) << "XdgPopup can't participate in focus fallback!";
+        return;
+    }
+    if (surface->showOnAllWorkspace()) [[unlikely]] {
+        for (auto wpModel : std::as_const(m_models->objects()))
+            wpModel->pushActivedSurface(surface);
+        m_showOnAllWorkspaceModel->pushActivedSurface(surface);
+    } else {
+        auto wpModel = modelFromId(surface->workspaceId());
+        if (!wpModel) {
+            if (surface->workspaceId() == -1) {
+                qCDebug(lcTlWorkspace)
+                    << "Surface is not in a workspace yet, skip activation history"
+                    << surface;
+            } else {
+                qCWarning(lcTlWorkspace)
+                    << "Surface has invalid workspace id" << surface->workspaceId() << surface;
+            }
+            return;
+        }
+        wpModel->pushActivedSurface(surface);
+    }
+}
+
+void Workspace::removeActivedSurface(SurfaceWrapper *surface)
+{
+    if (!ownsSurface(surface))
+        return;
+    if (surface->showOnAllWorkspace()) [[unlikely]] {
+        for (auto wpModel : std::as_const(m_models->objects()))
+            wpModel->removeActivedSurface(surface);
+        m_showOnAllWorkspaceModel->removeActivedSurface(surface);
+    } else {
+        auto wpModel = modelFromId(surface->workspaceId());
+        if (!wpModel) {
+            if (surface->workspaceId() == -1) {
+                qCDebug(lcTlWorkspace)
+                    << "Surface is not in a workspace yet, skip activation history"
+                    << surface;
+            } else {
+                qCWarning(lcTlWorkspace)
+                    << "Surface has invalid workspace id" << surface->workspaceId() << surface;
+            }
+            return;
+        }
+        wpModel->removeActivedSurface(surface);
+    }
+}
+
+void Workspace::clearActivedSurface()
+{
+    for (auto wpModel : std::as_const(m_models->objects()))
+        wpModel->clearActivedSurface();
+    m_showOnAllWorkspaceModel->clearActivedSurface();
+}
+
+void Workspace::setSwitcherEnabled(bool enabled)
+{
+    m_switcherEnabled = enabled;
+}
+
+int Workspace::nextWorkspaceId() const
+{
+    static int globalWorkspaceId = 0;
+    return globalWorkspaceId++;
+}
+
+int Workspace::doCreateModel(const QString &name, bool visible)
+{
+    auto newContainer = new WorkspaceModel(this,
+                                           nextWorkspaceId(),
+                                           m_showOnAllWorkspaceModel->m_activedSurfaceHistory);
+    if (name.isEmpty()) {
+        newContainer->setName(QString("workspace-%1").arg(newContainer->id()));
+    } else {
+        newContainer->setName(name);
+    }
+    newContainer->setVisible(visible);
+    m_models->addObject(newContainer);
+    return newContainer->id();
+}
+
+void Workspace::doRemoveModel(int index)
+{
+    auto oldCurrent = this->current();
+    auto oldCurrentIndex = this->currentIndex();
+    auto model = this->modelAt(index);
+    // Move windows to the preceding workspace, or the next one when removing the first.
+    auto target = this->modelAt(index > 0 ? index - 1 : 1);
+    Q_ASSERT(target);
+    m_models->removeObject(model);
+
+    if (oldCurrent == model) {
+        // current change, current index might change
+        doSetCurrentIndex(m_models->objects().indexOf(target));
+    } else {
+        // current do not change, current index might change
+        doSetCurrentIndex(m_models->objects().indexOf(oldCurrent));
+    }
+
+    auto current = this->current();
+    Q_ASSERT(current);
+
+    // TODO delete animation here
+    const auto tmp = model->surfaces();
+    for (auto s : tmp) {
+        model->removeSurface(s);
+        target->addSurface(s);
+        if (s->hasActiveCapability() && !s->showOnAllWorkspace())
+            target->pushActivedSurface(s);
+    }
+    if (isEnabled()
+        && WaylandServer::instance()->currentMode() != WaylandServer::CurrentMode::Multitaskview)
+        WaylandServer::instance()->activateSurface(current->latestActiveSurface());
+
+    if (m_switcher) {
+        m_switcher->deleteLater();
+    }
+
+    for (int i = 0; i < count(); ++i) {
+        this->modelAt(i)->setVisible(i == currentIndex());
+    }
+
+    model->deleteLater();
+
+    if (oldCurrentIndex != currentIndex())
+        Q_EMIT currentIndexChanged();
+    if (oldCurrent != current)
+        Q_EMIT currentChanged();
+}
+
+WorkspaceListModel::WorkspaceListModel(QObject *parent)
+    : ObjectListModel<WorkspaceModel>("workspace", parent)
+{
+}
+
+WorkspaceAnimationController *Workspace::animationController() const
+{
+    return m_animationController;
+}
+
+bool WorkspaceListModel::moveRows(const QModelIndex &sourceParent,
+                                  int sourceRow,
+                                  int count,
+                                  const QModelIndex &destinationParent,
+                                  int destinationChild)
+{
+    // Do not support complex move
+    if (sourceParent.isValid() || destinationParent.isValid() || count != 1)
+        return false;
+    auto beginSuccess =
+        beginMoveRows({},
+                      sourceRow,
+                      sourceRow,
+                      {},
+                      destinationChild > sourceRow ? (destinationChild + 1) : destinationChild);
+    if (!beginSuccess)
+        return false;
+    m_objects.move(sourceRow, destinationChild);
+    endMoveRows();
+    return true;
+}
+
+WallpaperManager *Workspace::wallpaperManager() const
+{
+    return m_wallpaperManager;
+}
+
+void Workspace::setWallpaperManager(WallpaperManager *manager)
+{
+    m_wallpaperManager = manager;
+}
+
+bool Workspace::ownsSurface(SurfaceWrapper *surface) const
+{
+    return surface && (!surface->desktop() || surface->desktop()->workspace() == this);
+}

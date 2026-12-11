@@ -1,0 +1,186 @@
+// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+
+#include <QtCore/QVariant>
+#include <QtGui/QRegion>
+#include <QtCore/QRectF>
+#include <QtCore/QPointF>
+
+POD WindowInfo(
+    qint64 id,
+    QString appId,
+    QString title,
+    QString output,
+    QString container,
+    int workspace,
+    int layer,
+    int z,
+    int type,
+    int state,
+    bool visible,
+    bool active,
+    bool minimized,
+    QRectF geometry,
+    QRectF titlebarGeometry,
+    QRectF boundingRect,
+    QRectF iconGeometry,
+    QPointF position,
+    qint64 frames,
+    QRectF damage,
+    // Every output the window is on, and the output driving its frame
+    // callbacks: the entered output with the highest refresh rate, the first
+    // entered one on a tie.
+    QList<QString> outputs,
+    QString framePacingOutput,
+    // Why the window is on no output at all. lastLeave fields: the most recent
+    // leave caused by an output recompute, its output name, whether that output
+    // was enabled then, and whether the surface was left without outputs.
+    // lastOutputsUpdate fields: the last updateSurfaceOutputs call, its trigger
+    // -- geometryChanged, surfaceAdded, addOutput or enabledChanged -- how many
+    // outputs the compositor had enabled vs total in its output model then, the
+    // size of the list handed to setOutputs, and positionAutomatic at that
+    // moment. Total counts output model entries: a mirrored screen is two of
+    // them, not two connectors. The bools have no never-happened value, so read
+    // an empty lastLeaveOutput or lastOutputsUpdateReason as nothing recorded.
+    QString lastLeaveOutput,
+    bool lastLeaveOutputEnabled,
+    bool lastLeaveEmptiedOutputs,
+    QString lastOutputsUpdateReason,
+    int lastOutputsUpdateEnabled,
+    int lastOutputsUpdateTotal,
+    int lastOutputsUpdateComputed,
+    bool lastOutputsUpdateAutomatic,
+    // Input and opaque regions of the wlr_surface, in surface-local
+    // coordinates.
+    QRegion inputRegion,
+    QRegion opaqueRegion
+)
+
+POD WorkspaceInfo(
+    int id,
+    bool isActive,
+    QList<WindowInfo> windows
+)
+
+POD LayerInfo(
+    QString name,
+    int layer,
+    QList<WindowInfo> windows,  // normal layer
+    QList<WorkspaceInfo> workspaces // if is workspace
+)
+
+POD TreelandInfo(
+    QString currentMode,
+    QList<LayerInfo> layers
+)
+
+// A connected Wayland client (pid 0 when not available) together with the
+// toplevel windows it owns. Used by the ``treeland-debug top`` / ``clients``
+// commands to present an adb-style overview of the compositor state.
+POD ClientInfo(
+    qint64 id,
+    QString appId,
+    int pid,
+    QString executable,
+    QString command,
+    QList<WindowInfo> windows
+)
+
+// A registered shortcut (key binding or touchpad gesture), as reported by
+// the compositor's shortcut manager. `type`: 0=key 1=swipe 2=hold. `key` is the
+// portable-text key sequence for key bindings (empty for gestures), `flags` the
+// keybind flag mask (1=press 2=release 4=repeat), and `fingers`/`direction`
+// describe gestures.
+POD ShortcutInfo(
+    QString name,
+    int type,
+    QString key,
+    uint flags,
+    QString action,
+    uint fingers,
+    QString direction
+)
+
+// Real-time debug event: input events, window state changes, etc.
+// type: 1=pointerMotion 2=pointerButton 3=keyboardKey 4=focusChanged 5=cursorWindowChanged
+//       6=shortcutRegistered 7=shortcutUnregistered 8=shortcutTriggered
+POD DebugEvent(
+    quint64 seq,
+    int type,
+    qint64 target,     // target window id, 0 = desktop / no target
+    QString detail,    // human-readable description
+    quint64 timestampMs
+)
+
+// Idle state and one idle-inhibit source, used by the ``treeland-debug idle``
+// command. kind is "idle-inhibit" (zwp_idle_inhibit_manager_v1 surface;
+// surfaceId/title/heldMs identify it) or "screensaver"
+// (treeland_screensaver_v2 inhibit; appName/reason are the client-provided
+// strings). active means this source alone counts as inhibiting right now.
+POD IdleInhibitor(
+    qint64 surfaceId,
+    QString kind,
+    QString appId,
+    QString title,
+    int pid,
+    QString executable,
+    QString command,
+    QString appName,
+    QString reason,
+    bool active,
+    quint64 heldMs
+)
+
+// Snapshot of the compositor idle state. idleMs is the time since the last
+// input activity on any seat; inhibited is whether idle notification is
+// currently suppressed (by any source below, or by the screensaver).
+POD IdleInfo(
+    bool inhibited,
+    bool screensaverInhibited,
+    quint64 idleMs,
+    QList<IdleInhibitor> inhibitors
+)
+
+class WindowTreeRemote {
+    // Release no-auth opens the debug socket to every local user for 30 minutes,
+    // extended by each remote call; closing the window also closes connections
+    // opened during it. Only a caller that already passed the socket can request
+    // it, and in a Release build that is root alone (mode 0000 blocks the
+    // compositor's own user too; only CAP_DAC_OVERRIDE passes), so the sealed
+    // socket is the authentication. Returns false when the directory is not one
+    // Treeland may widen (a session instance).
+    SLOT(bool requestNoAuth());
+    SLOT(TreelandInfo getTreelandInfo());
+    SLOT(QList<WindowInfo> getWindows());
+    SLOT(QList<ClientInfo> getClients());
+    SLOT(IdleInfo getIdleInfo());
+    SLOT(QList<ShortcutInfo> getShortcuts());
+    SLOT(bool activateWindow(qint64 id));
+    SLOT(bool closeWindow(qint64 id));
+    SLOT(bool minimizeWindow(qint64 id));
+    SLOT(bool toggleMaximized(qint64 id));
+    SLOT(bool toggleFullscreen(qint64 id));
+    SLOT(bool moveWindow(qint64 id, int x, int y));
+    SLOT(bool resizeWindow(qint64 id, int w, int h));
+    SLOT(bool setWindowWorkspace(qint64 id, int workspaceId));
+    SLOT(bool moveCursor(QPointF pos));
+    SLOT(bool sendPointerButton(int button, bool pressed));
+    SLOT(bool sendKey(int qtKey, bool pressed));  // qtKey = Qt::Key enum value; server converts to evdev
+    // Image capture is asynchronous: the compositor starts the grab and
+    // returns immediately; the encoded PNG bytes are delivered via the
+    // captureResult signal. This avoids blocking the compositor main thread
+    // on GPU read-back.
+    SLOT(void captureOutput(QString outputName));
+    SLOT(void captureWindow(qint64 id));
+    SIGNAL(captureResult(QByteArray data));
+    SLOT(QList<DebugEvent> getEvents(quint64 afterSeq));
+    SLOT(qint64 focusedWindowId());
+    SLOT(qint64 windowUnderCursor());
+    // Dumps the underlying QtQuick scene tree (QQuickItem hierarchy) for a
+    // window (id != 0) or the whole render window (id == 0) as a pre-formatted
+    // text tree: className / objectName / geometry / visible / opacity.
+    // A non-empty item (objectName, or a '/'-separated child index path from
+    // the root) prints that one item's properties instead.
+    SLOT(QString getSceneTree(qint64 id, QString item));
+    PROP(QPointF cursorPosition READONLY)
+};

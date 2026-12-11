@@ -1,0 +1,216 @@
+version = 1
+SPDX-PackageName = "treeland"
+SPDX-PackageDownloadLocation = "https://github.com/linuxdeepin/treeland"
+
+[[annotations]]
+path = [".github/**", ".obs/**.yml", "garnix.yaml", ".tx/*"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = [".clang-format", ".editorconfig", "**.frag", "**.ui", "**.vert", "**/qmldir"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = ["debian/**", "rpm/**", "archlinux/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = ["**.nix", ".envrc", "flake.lock", "renovate.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = ["translations/**", "po/**", "**.qm", "**.ts"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "UnionTech Software Technology Co., Ltd."
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = ["**.svg", "**.png", "**.jpg", "**.jpeg", "**.webp", "**.dci", "**.gif"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "UnionTech Software Technology Co., Ltd."
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = ["REUSE.toml", "**.json", "**.service", "**.txt", "**.ini", "**.sh", "**.html", ".gitignore", ".gitmodules", "INSTALL.md", "**.desktop", "**.css", "**.ttf", "**.conf", "**.xml", ".release.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "UnionTech Software Technology Co., Ltd."
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = ["**.md", "README.md", "README.zh_CN.md", "CONTRIBUTING.md", "ChangeLog", "CONTRIBUTORS"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "UnionTech Software Technology Co., Ltd."
+SPDX-License-Identifier = "CC-BY-4.0"
+
+[[annotations]]
+path = ["**.cmake", "CMakeLists.txt", "**.in", "**.qrc", "misc/**", "services/**", "releng/create_changelog.pl"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = ["src/greeter/**.h", "src/greeter/**.cpp"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# ===== WAYLIB REUSE Configuration =====
+# CI and build files for waylib
+[[annotations]]
+path = ["waylib/.github/**", "waylib/.obs/**.yml", "waylib/renovate.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Gitignore and git modules for waylib
+[[annotations]]
+path = ["waylib/.gitignore", "waylib/.gitmodules"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Project files for waylib
+[[annotations]]
+path = ["waylib/**.cmake", "waylib/*CMakeLists.txt", "waylib/**.pc.in", "waylib/**cmake.in"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# README for waylib
+[[annotations]]
+path = ["waylib/README.md", "waylib/README.zh_CN.md"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "JiDe Zhang"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+# Nix Develop files for waylib
+[[annotations]]
+path = ["waylib/**.nix", "waylib/.envrc", "waylib/flake.lock"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Debian package for waylib
+[[annotations]]
+path = ["waylib/debian/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# C++ pch files for waylib
+[[annotations]]
+path = ["waylib/src/server/pch/pch.hxx"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Core waylib files
+[[annotations]]
+path = [
+    "waylib/examples/tinywl/qml.qrc",
+    "waylib/tests/manual/cursor/cursor.qrc",
+    "waylib/src/server/kernel/WBackend",
+    "waylib/src/server/kernel/WCursor",
+    "waylib/src/server/kernel/WInputDevice",
+    "waylib/src/server/kernel/WInputEvent",
+    "waylib/src/server/kernel/WOutput",
+    "waylib/src/server/kernel/WSeat",
+    "waylib/src/server/kernel/WEvent",
+    "waylib/src/server/kernel/WServer",
+    "waylib/src/server/kernel/WServerInterface",
+    "waylib/src/server/kernel/WSurface",
+    "waylib/src/server/kernel/WSurfaceLayout",
+    "waylib/src/server/kernel/WSubsurface",
+    "waylib/src/server/kernel/WTexture",
+    "waylib/src/server/kernel/WXdgShell",
+    "waylib/src/server/kernel/WXdgSurface",
+    "waylib/src/server/kernel/WLayerSurface",
+    "waylib/src/server/qtquick/WQuickRenderControl",
+    "waylib/src/server/qtquick/WSurfaceItem",
+    "waylib/src/server/utils/WSignalConnector",
+    "waylib/src/server/utils/WThreadUtils",
+    "waylib/src/server/utils/WCursorImage",
+    "waylib/src/server/utils/WWrapPointer",
+    "waylib/tests/main.cpp",
+    "waylib/tests/test.h"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "JiDe Zhang"
+SPDX-License-Identifier = "Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only"
+
+# Waylib protocol files
+[[annotations]]
+path = [
+    "waylib/src/server/protocols/WCursorShapeManagerV1",
+    "waylib/src/server/protocols/WForeignToplevel",
+    "waylib/src/server/protocols/WInputMethodHelper",
+    "waylib/src/server/protocols/WLayerSurface",
+    "waylib/src/server/protocols/WOutputManagerV1",
+    "waylib/src/server/protocols/WRelativePointerManagerV1",
+    "waylib/src/server/protocols/WXdgOutput",
+    "waylib/src/server/protocols/WXdgShell",
+    "waylib/src/server/protocols/WXdgSurface",
+    "waylib/src/server/protocols/WLayerShell",
+    "waylib/src/server/protocols/WInputPopupSurface",
+    "waylib/src/server/protocols/WXWayland",
+    "waylib/src/server/protocols/WXWaylandSurface",
+    "waylib/src/server/protocols/WXdgDecorationManager",
+    "waylib/src/server/protocols/WSessionLock",
+    "waylib/src/server/protocols/WSessionLockManager",
+    "waylib/src/server/protocols/WSessionLockSurface",
+    "waylib/src/server/protocols/WPointerConstraintsV1",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "UnionTech Software Technology Co., Ltd."
+SPDX-License-Identifier = "Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only"
+
+# Misc files for waylib
+[[annotations]]
+path = [
+    "waylib/tests/manual/cursor/res/HandCursor.png",
+    "waylib/examples/tinywl/res/xx.jpg"
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Protocol files with HPND license for waylib
+[[annotations]]
+path = ["waylib/src/server/protocols/private/text-input-unstable-v2.xml"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "HPND"
+
+# Vendored wlroots protocol XMLs not shipped by wlr-protocols
+[[annotations]]
+path = [
+    "tests/protocols/xml/drm.xml",
+    "tests/protocols/xml/wlr-layer-shell-unstable-v1.xml",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "None"
+SPDX-License-Identifier = "HPND"
+
+[[annotations]]
+path = [
+    "tests/protocols/xml/input-method-unstable-v2.xml",
+    "tests/protocols/xml/virtual-keyboard-unstable-v1.xml",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "wlroots contributors"
+SPDX-License-Identifier = "MIT"
+
+# Vendored wlroots extra files for waylib (MIT, upstream wlroots)
+[[annotations]]
+path = ["waylib/src/server/wlroots_extra/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "wlroots contributors"
+SPDX-License-Identifier = "MIT"

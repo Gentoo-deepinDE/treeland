@@ -1,0 +1,212 @@
+name: Build treeland on Deepin crimson (independent)
+
+on:
+  pull_request:
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    container:
+      image: linuxdeepin/deepin:crimson
+      options: --shm-size=256m
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          # The Deepin crimson image ships no bash, so GitHub Actions falls
+          # back to `sh -e {0}`, which is dash here. Keep every step strictly
+          # POSIX: no arrays, no `mapfile`, no process substitution and no
+          # `set -o pipefail`.
+          set -eux
+
+          echo "deb [trusted=yes] http://mirrors.kernel.org/deepin/beige/ crimson main commercial community" > /etc/apt/sources.list
+          echo "deb [trusted=yes] https://ci.deepin.com/repo/deepin/deepin-community/stable/ crimson main commercial community" >> /etc/apt/sources.list
+          echo "deb [trusted=yes] https://ci.deepin.com/repo/deepin/deepin-community/testing/ unstable/crimson main commercial community" >> /etc/apt/sources.list
+          rm -rf /etc/apt/sources.list.d
+
+          apt-get update
+          # `devscripts` was only needed for `mk-build-deps`, which is no
+          # longer used. `dpkg-dev` is what we actually need:
+          # dpkg-buildpackage + dpkg-checkbuilddeps.
+          apt-get install -y dpkg-dev git
+
+          # The full desktop fixture follows Treeland's normal global-session
+          # path, whose compositor-owned session is the system user "dde".
+          # The minimal CI image does not create it as part of its packages.
+          id -u dde >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/dde --shell /usr/sbin/nologin dde
+
+          # Save the treeland workspace directory
+          TREELAND_DIR="$PWD"
+          echo "Treeland workspace directory: $TREELAND_DIR"
+
+          # Build and install treeland-protocols locally (required build dependency not from repo)
+          echo "🔧 Building treeland-protocols from source (master)"
+          cd /tmp
+          if [ ! -d treeland-protocols ]; then
+            git clone --depth=1 --branch master --single-branch https://github.com/linuxdeepin/treeland-protocols.git
+          fi
+          cd treeland-protocols
+          apt-get build-dep -y .
+          dpkg-buildpackage -uc -us -b
+          apt-get install -y ../*.deb || dpkg -i ../*.deb || apt-get -f install -y
+          cd "$TREELAND_DIR"
+
+          # dde-wlroots (static wlroots) is no longer vendored in this tree and
+          # the crimson repositories do not ship dde-wlroots-dev, so build it
+          # from source and install it before resolving treeland's own
+          # Build-Depends. Debian packaging must keep building against the
+          # installed headers instead of FetchContent: dh_auto_configure forces
+          # FETCHCONTENT_FULLY_DISCONNECTED=true, so the source tree cannot be
+          # downloaded during dpkg-buildpackage.
+          echo "🔧 Building dde-wlroots from source (master)"
+          cd /tmp
+          if [ ! -d dde-wlroots ]; then
+            git clone --depth=1 --branch master --single-branch https://github.com/linuxdeepin/dde-wlroots.git
+          fi
+          cd dde-wlroots
+          apt-get build-dep -y .
+          dpkg-buildpackage -uc -us -b
+          # `..` is /tmp, which also holds the treeland-protocols debs built
+          # above; the dde-wlroots-dev_* glob keeps them out of this install.
+          apt-get install -y ../dde-wlroots-dev_*.deb \
+            || dpkg -i --force-all ../dde-wlroots-dev_*.deb \
+            || apt-get -f install -y
+          if ! dpkg -s dde-wlroots-dev > /dev/null 2>&1; then
+            echo "❌ dde-wlroots-dev is still not installed after building dde-wlroots from source"
+            exit 1
+          fi
+          cd "$TREELAND_DIR"
+
+          set +ex
+          BUILD_DEP_PROBE="$(LC_ALL=C apt-get -s build-dep -y . 2>&1)"
+          PROBE_RC=$?
+          printf '%s\n' "$BUILD_DEP_PROBE" > /tmp/treeland-checkdeps.log
+          set -ex
+
+          NEED_DDM_FALLBACK=0
+          if [ "$PROBE_RC" -ne 0 ]; then
+            case "$BUILD_DEP_PROBE" in
+              *libddm-dev*) NEED_DDM_FALLBACK=1 ;;
+            esac
+          fi
+
+          if [ "$NEED_DDM_FALLBACK" -eq 1 ]; then
+              echo "⚠️ libddm-dev is not satisfiable from the repos, building ddm from source (master) as fallback"
+              sed -n '/libddm-dev/p' /tmp/treeland-checkdeps.log || true
+              cd /tmp
+              if [ ! -d ddm ]; then
+                git clone --depth=1 https://github.com/linuxdeepin/ddm.git
+              fi
+              cd ddm
+              # Install ddm build-deps
+              apt-get build-dep -y .
+              # Remove maintainer scripts to avoid post-install/remove actions in built packages
+              echo "🧹 Removing ddm maintainer scripts (*.postinst/*.postrm/*.prerm) before build"
+              rm -f debian/*.postinst debian/*.postrm debian/*.prerm || true
+              # Build ddm .deb packages
+              #
+              # A timestamp marker is used instead of `../*.deb`: /tmp already
+              # holds the treeland-protocols debs from the previous block, and
+              # `dpkg -i --force-all ../*.deb` would reinstall those as well.
+              touch /tmp/.ddm-build-start
+              dpkg-buildpackage -uc -us -b
+              #
+              # POSIX only: `sh` in this image is dash, so no `mapfile`, no
+              # process substitution and no arrays. A newline separated list
+              # file does the same job.
+              find /tmp -maxdepth 1 -name '*.deb' -newer /tmp/.ddm-build-start \
+                | sort > /tmp/.ddm-debs.list
+              if [ ! -s /tmp/.ddm-debs.list ]; then
+                echo "❌ ddm build produced no .deb file in /tmp"
+                exit 1
+              fi
+              echo "ddm packages built:"
+              cat /tmp/.ddm-debs.list
+              # Install built ddm packages (ignore postinst script errors since we only need dev files).
+              # shellcheck disable=SC2046  # word splitting over the list is intended
+              dpkg -i --force-all $(cat /tmp/.ddm-debs.list) || apt-get install -y -f || true
+              echo "✅ ddm packages installed (postinst errors ignored)"
+              cd "$TREELAND_DIR"
+
+              # Fail loudly instead of silently continuing without the header
+              # files (that would make CMake disable the DDM integration).
+              if ! dpkg -s libddm-dev > /dev/null 2>&1; then
+                echo "❌ libddm-dev is still not installed after building ddm from source"
+                dpkg -l 'libddm*' || true
+                exit 1
+              fi
+
+              echo "🔧 Relaxing libddm-dev version constraint in debian/control"
+              sed -i -E 's/(libddm-dev)[[:space:]]*\([^)]*\)/\1/g' debian/control
+          elif [ "$PROBE_RC" -eq 0 ]; then
+              echo "✅ libddm-dev is satisfiable from the configured repositories, skipping ddm source build"
+          else
+              echo "⚠️ apt-get build-dep dry-run failed, but not because of libddm-dev:"
+              tail -20 /tmp/treeland-checkdeps.log
+          fi
+
+          echo "Current Build-Depends:"
+          awk '/^Build-Depends:/{f=1} f && !/^Build-Depends:/ && !/^[ \t]/{exit} f{print}' \
+            debian/control
+
+          # Install all treeland build dependencies, including the test-only ones
+          # attached to the pkg.treeland.check profile.
+          apt-get build-dep -y --build-profiles=pkg.treeland.check .
+
+      - name: Build treeland (compile only, no packaging)
+        run: |
+          set -eux
+
+          # NOTE: debian/control is *not* patched here any more. The
+          # libddm-dev version constraint is relaxed in the install step, and
+          # only when the ddm fallback actually ran. Patching it unconditionally
+          # would silently hide a version regression in the repos.
+          echo "[Build step] current debian/control Build-Depends:"
+          awk '/^Build-Depends:/{f=1} f && !/^Build-Depends:/ && !/^[ \t]/{exit} f{print}' \
+            debian/control
+
+          # This is the one place where dpkg-checkbuilddeps is the right tool:
+          # the previous step has installed everything, so it verifies the
+          # *installed* state, which is exactly what we want before compiling.
+          set +ex
+          dpkg-checkbuilddeps 2> /tmp/treeland-builddeps.err
+          BUILDDEPS_RC=$?
+          set -ex
+
+          if [ "$BUILDDEPS_RC" -ne 0 ]; then
+            echo "❌ Build dependencies are not satisfied:"
+            cat /tmp/treeland-builddeps.err
+            echo "📋 apt dependency resolver view:"
+            LC_ALL=C apt-get -s build-dep -y . || true
+            exit 1
+          fi
+
+          dpkg-buildpackage -uc -us -b
+          echo "✅ treeland built successfully (build only, no package artifacts)!"
+
+      - name: Build and run unit tests
+        run: |
+          set -eux
+
+          # debian/rules builds the deb without tests (BUILD_TESTING=OFF); the
+          # full suite runs here instead, in its own build tree.
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+          cmake --build build-ci
+          ctest --test-dir build-ci --output-on-failure
+
+      - name: Collect deb artifacts
+        run: |
+          set -eux
+          mkdir -p dist
+          mv ../*.deb dist/
+          ls -la dist
+
+      - name: Upload treeland deb packages as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: treeland-deepin-deb-packages
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 30

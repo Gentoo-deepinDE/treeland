@@ -1,0 +1,8 @@
+if (NOT DISABLE_XWAYLAND)
+    add_subdirectory(tinywl)
+endif()
+add_subdirectory(blur)
+add_subdirectory(surface-delegate)
+add_subdirectory(outputviewport)
+add_subdirectory(animationclient)
+add_subdirectory(outputcopy)

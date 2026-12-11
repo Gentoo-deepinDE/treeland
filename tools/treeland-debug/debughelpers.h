@@ -1,0 +1,201 @@
+// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+
+#pragma once
+
+#include <QByteArray>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QPointF>
+#include <QRectF>
+#include <QRegion>
+#include <QString>
+#include <QStringList>
+
+// Maps a window state enum to a human-readable name.
+QString stateName(int state);
+
+// Maps a window's shell-surface type (WindowInfo::type, i.e.
+// SurfaceWrapper::Type) to a name: xdg-toplevel, xdg-popup, xwayland,
+// layer-shell, input-popup, lock-screen, splash-screen. This is the `TYPE`
+// column of the window lists: it tells an xdg client's window apart from a
+// layer-shell panel or an XWayland window.
+QString shellTypeName(int type);
+
+// Formats a rect the way the x11 tools do (xwininfo -geometry, xdotool
+// getwindowgeometry): "WxH+X+Y", a negative coordinate keeping its sign
+// ("800x600-10+50"). Unlike x11, the sign is the coordinate's own value, not
+// an offset from the right/bottom edge: a window can sit left of the layout
+// origin on a multi-output desktop.
+QString formatGeometry(const QRectF &rect);
+
+// Formats a millisecond duration compactly for the live views: "12.3s" under a
+// minute, "2m03s" under an hour, "1h02m" above. Rounded to the nearest 100ms
+// first, so 59.99s renders as "1m00s" rather than "60.0s".
+QString formatDuration(quint64 ms);
+
+// Maps a friendly button name to a Linux input button code; raw codes pass
+// through. Sets *ok=false for unknown names.
+int buttonCode(const QString &name, bool *ok);
+
+// Maps a key name to a Qt::Key enum value using Qt's meta-object system.
+// Accepts the enum name with or without the "Key_" prefix, case-insensitively
+// (e.g. "Escape", "escape", "Key_Escape" all resolve to Qt::Key_Escape).
+// Raw integer values pass through unchanged. Sets *ok=false for unknown names.
+int keyCode(const QString &name, bool *ok);
+
+// Writes captured image bytes to @p userPath (or a generated /tmp path when
+// empty), ensuring a .png suffix. Returns the path written, or empty on
+// failure.
+QString saveCapture(const QByteArray &data, const QString &userPath);
+
+// JSON helpers for geometry primitives.
+QJsonObject pointToJson(const QPointF &point);
+QJsonObject rectToJson(const QRectF &rect);
+// A region is a set of boxes, so it serialises as an array of rects.
+QJsonArray rectsToJson(const QRegion &region);
+
+// Formats a region's boxes as "[x,y wxh],[...]" for the human-readable views.
+// A client can commit a region with thousands of boxes, so only the first
+// @p maxBoxes are printed and the rest is summarised as "(+N more)"; an empty
+// region prints as "(empty)".
+QString formatRegion(const QRegion &region, int maxBoxes = 8);
+
+// Joins the outputs a window is on for the one-line views, marking the
+// frame-pacing one with '+' ('*' already means "active window" on those
+// lines). Falls back to @p owner when @p outputs is empty.
+QString outputsLabel(const QStringList &outputs, const QString &pacing, const QString &owner);
+
+// Identifies which treeland-debug command was recognised by parseCommand().
+enum class DebugCommand {
+    Tree,
+    Cursor,
+    Windows,
+    Window,
+    Clients,
+    Idle,
+    Shortcuts,
+    Help,
+    Shell,
+    Activate,
+    Close,
+    Minimize,
+    Maximize,
+    Fullscreen,
+    Move,
+    Resize,
+    Workspace,
+    MoveCursor,
+    EventMotion,
+    EventButton,
+    EventKey,
+    ScreenshotOutput,
+    ScreenshotWindow,
+    Top,
+    Events,
+    Watch,
+    Scene,
+    NoAuth,
+    Listen,
+    Unknown,
+};
+
+// Outcome of parsing a treeland-debug command line.  When @p ok is false,
+// @p error carries the user-facing message (matching the original inline
+// messages from main.cpp).  When @p ok is true, @p command identifies the
+// command and the remaining fields hold the parsed parameters ready for
+// execution against a live Session.
+struct ParseResult
+{
+    bool ok = false;
+    QString error;
+    DebugCommand command = DebugCommand::Unknown;
+
+    // Window target token (for resolveTarget): activate/close/minimize/
+    // maximize/fullscreen/move/resize/workspace/screenshot-window/watch.
+    QString target;
+
+    // scene: optional item selector inside the target window's scene tree
+    // (objectName, or a '/'-separated child index path).
+    QString item;
+
+    // Integer coordinates/size for move/resize/workspace.
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int workspaceId = 0;
+
+    // Floating-point coordinates for move-cursor / event motion.
+    double dx = 0.0;
+    double dy = 0.0;
+
+    // Event injection: resolved button/key code and action string.
+    int code = 0;
+    QString action;
+
+    // Screenshot: output name and file path.
+    QString outputName;
+    QString filePath;
+
+    // Live commands: polling interval in milliseconds.
+    int intervalMs = 0;
+
+    // Listen command: HTTP/WebSocket server bind address.
+    int port = 8080;
+    QString host = QStringLiteral("0.0.0.0");
+};
+
+// Verbosity of the client's own stderr diagnostics, selected by --log-level.
+// Ordered from quietest to loudest, so `level <= threshold` decides whether a
+// message is shown.  The default, Info, hides the client's discovery details
+// (which candidate socket a connection came from) that only matter while
+// debugging the client itself.
+enum class LogLevel {
+    Error,
+    Warning,
+    Info,
+    Debug,
+};
+
+// Parses a --log-level value: error, warning, info or debug, case-insensitively.
+// Sets *ok=false (and returns the default Info) for anything else.
+LogLevel parseLogLevel(const QString &name, bool *ok);
+
+// The command verbs the REPL accepts and completes: every parseCommand() verb,
+// plus the REPL-only `debug` (one-shot only, it may escalate through polkit),
+// `exit` and `quit`. Kept in the order the help text groups them, and mirrored
+// by the shell completion scripts in completions/; adding or renaming a verb
+// means editing those three files too, and testCompletionScriptsMatchCommandTable()
+// (tests/test_treeland_debug) fails until they agree.
+QStringList debugCommandNames();
+
+// Completes the last word of a REPL line. @p words holds every word already
+// typed, the partial one included ("event " passes {"event", ""}). Only the
+// verb and a command's first argument are completed; deeper arguments stay
+// free-form because they are window ids, key names or paths.
+QStringList completionCandidates(const QStringList &words);
+
+// Outcome of applying completion to one REPL line.
+struct CompletionEdit
+{
+    QString line;
+    int cursor = 0;
+    // Candidates to print on their own line: what is available when nothing new
+    // could be inserted (a shared prefix the line already has). Empty when the
+    // line was completed, so there is nothing to show.
+    QStringList list;
+};
+
+// Completes the word before @p cursor in @p line and returns the resulting line,
+// cursor and the candidates to show. A single candidate is inserted whole and
+// followed by a space; several candidates insert their common prefix.
+CompletionEdit completeLine(const QString &line, int cursor);
+
+// Parses a command verb and its argument list into a ParseResult.  Performs
+// every validation step that does not require a live Session connection
+// (missing arguments, unknown button/key names, unknown subcommands).  On
+// failure result.ok is false and result.error holds the message; on
+// success result.ok is true and the struct fields are populated.
+ParseResult parseCommand(const QString &command, const QStringList &args);
+

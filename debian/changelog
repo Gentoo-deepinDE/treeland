@@ -1,0 +1,1095 @@
+treeland (0.12.2) unstable; urgency=medium
+
+  * fix(waylib): activate the text input when the input method comes
+    online
+  * fix(input): ignore virtual keyboard modifier releases during
+    shortcuts
+  * fix(shortcut): preserve MRU order on Alt+Tab quick switch
+  * fix(multitaskview): follow the system accent color in selection
+    outlines
+  * fix(output): clamp initial placement size per dimension
+  * fix(greeter): refresh user translations on switching users and
+    logout
+  * feat(dconfig): add UID-aware D-Bus user config backend
+  * feat: add activation token protocol
+
+ -- rewine <luhongxu@deepin.org>  Tue, 01 Dec 2026 19:52:58 +0800
+
+treeland (0.12.1) unstable; urgency=medium
+
+  * feat(build): migrate wlroots to the dde-wlroots static package and add
+    FetchContent source builds via TREELAND_FETCH_DDE_WLROOTS
+  * feat(session): isolate workspace and multitask-view lifecycles per
+    session and preserve user Wayland sockets across desktop switches
+  * feat(session): expose ext-workspace-v1 per session and tear down
+    socket-owned protocol managers on logout
+  * feat(treeland-debug): add Tab completion and command history to the
+    shell, x11-style output and listen parity, plus source socket logging
+  * feat(render): vendor QSGBatchRenderer as WSGBatchRenderer on the RHI
+    path
+  * feat(dock-preview): keep the popover when the tooltip surface dies and
+    refine slot clipping, hover frame and system window radius
+  * feat(lockscreen): sort users by account creation time and cross-fade
+    wallpapers when switching users
+  * fix(lockscreen): restore popup list scrolling and keep the user popup
+    inside the output
+  * fix(xwayland): place X11 popup windows in the popup container
+  * fix(desktop): keep the taskbar above the multitask view
+  * fix(decoration): treat corner radius 0 as square corners
+  * fix: composite captured non-cursor layers so screencopy includes them
+  * chore: require DDM 0.5.0 and drop the 0.3.8 guard
+
+ -- rewine <luhongxu@deepin.org>  Wed, 25 Nov 2026 11:31:18 +0800
+
+treeland (0.12.0) unstable; urgency=medium
+
+  * test(foreign-toplevel): disable geometry animation in protocol test
+  * feat(dockpreview): take the preview radii from DTK's menu and
+    tooltip
+  * feat(dock-preview): add scroll hints to preview thumbnail and list
+  * fix: prevent protocol test timeouts from leaked services
+  * fix(shortcut): drop emptied key combination from key map
+  * refactor(session): tidy up session components
+  * refactor(surface): centralize window frame geometry and clipping
+  * fix: login fails after retrying with the correct password
+  * fix: show the lock icon only on the locked user's lockscreen
+  * fix(input): restore input to remote subsurfaces
+  * fix: Relayout multitask thumbnails when the dock resizes
+  * fix(dock-preview): hide close-all while hovering a thumbnail slot
+  * refactor(glass): drop redundant itemSize handling in the shader
+  * fix(input): prevent duplicate pointer gestures globals across
+    sessions
+
+ -- rewine <luhongxu@deepin.org>  Wed, 18 Nov 2026 13:20:58 +0800
+
+treeland (0.11.0) unstable; urgency=medium
+
+  * fix(treeland-debug): fall back to the compositor runtime directory when
+    the global debug socket directory is not writable
+  * fix(treeland-debug): put development sockets in per-uid /tmp directories
+  * fix(session): store logind session id as string to avoid collision
+  * fix(input-method): forward empty preedit to clear composing
+  * feat(dde-shell): adapt to dde-shell-unstable-v2 protocol
+  * feat(snap-target): add treeland-snap-target-unstable-v1 module
+  * fix(shell): only start interactive resize for resizable surfaces
+  * refactor(modules): drop redundant wl_resource type checks
+  * fix(xwayland): refresh user Xauthority after Xwayland restart
+  * fix(lockscreen): correct lock screen item layer ordering
+  * feat(compositor-action): add shared shell-action execution for
+    compositor & shortcuts
+  * fix(output): wait for output DConfig before adding outputs
+  * feat: add XKB settings to input manager
+  * fix(greeter): dedup users and resolve accounts by uid
+  * feat(input): support per-seat user DConfig
+
+ -- rewine <luhongxu@deepin.org>  Sat, 10 Oct 2026 11:34:34 +0800
+
+treeland (0.10.0) unstable; urgency=medium
+
+  * feat(foreign-toplevel): adapt to treeland-foreign-toplevel-manager
+    v2
+  * refactor: adapt window-management to treeland-show-desktop-v1
+    protocol
+  * fix(shell): keep close animation in place on activation transfer
+  * fix(xwayland): allow cross-UID MIT-SHM via
+    AmbientCapabilities=CAP_IPC_OWNER
+  * fix(screensaver): release inhibit silently in destroy
+  * refactor: adapt to treeland-protocols unstable-v2 and wine naming
+  * fix(xwayland): synchronize transient window stacking
+  * fix: track exported surface lifetime natively to prevent bad object
+    crash
+  * fix(xwayland): preserve compositor-controlled resize geometry
+  * fix(surface): avoid null shell surface on XWayland teardown
+  * fix(surface): retarget pending state animations
+
+ -- rewine <luhongxu@deepin.org>  Thu, 10 Sep 2026 19:42:05 +0800
+
+treeland (0.9.1) unstable; urgency=medium
+
+  * feat(greeter): support undecided state waiting for DDM decision
+  * test(protocols): forcibly reap test service helpers
+  * refactor: replace hardcoded etc path with CMake variable
+  * fix(xwayland): honor client resize configure requests
+  * refactor: extract set_region lambda to member function
+  * refactor(surface): drop redundant fullscreen re-arrangement
+  * feat(keyboard-shortcuts-inhibit): implement
+    zwp_keyboard_shortcuts_inhibit_v1 server
+  * refactor(surface): move quick tile logic into SurfaceWrapper
+  * fix(xwayland): handle size hint updates
+  * fix(tests): remove unused protocols subdirectory build
+  * fix(protocol): correct output manager protocol path
+  * fix(xwayland): acknowledge client configure requests
+  * refactor(multi-output): rename primary/copy outputs to source/mirror
+  * feat: support wp_single_pixel_buffer_manager_v1 protocol
+  * fix: avoid invalid pointer constraint warp
+  * fix(surface): set maximized on initial surface commit
+  * feat(multi-output): forward client fullscreen output to surface
+    handler
+  * fix: extract protocol interface versions into static constexpr
+    InterfaceVersion
+  * fix: avoid QGuiApplication static destruction crash
+
+ -- rewine <luhongxu@deepin.org>  Fri, 28 Aug 2026 10:48:49 +0800
+
+treeland (0.9.0) unstable; urgency=medium
+
+  * feat: support pointer-constraints protocol
+  * feat: support relative pointer motion
+  * feat: gate dev file installation behind TREELAND_INSTALL_DEV option
+    (default OFF)
+  * chore: update wlroots to 0.20.0
+  * fix: use WPointer for cursorClient and skip redundant cursor updates
+
+ -- rewine <luhongxu@deepin.org>  Fri, 21 Aug 2026 14:49:32 +0800
+
+treeland (0.8.18) unstable; urgency=medium
+
+  * fix(output): skip configuration callbacks on initialization failure
+  * fix(xwayland): synchronize EWMH desktop properties
+  * fix(xwayland): displayed incorrectly when maximized during
+    initialization
+  * feat: remove qwlroots dependency, use wlroots C API directly
+  * fix: remove WBackend::activateSession/deactivateSession hack
+  * fix(xsettings): format XResources with tab separators
+  * refactor(output): centralize output ID generation
+  * fix(multitaskview): skip hover-driven focus during animation and
+    exit
+  * fix(lockscreen): add Vulkan-specific Blur placeholder
+  * fix(waylib): fix Vulkan scanout RT via wlroots render_buffer
+  * fix(greeter): fall back to NSS when logged-in user missing from
+    UserModel
+  * feat: add containerOf utility for struct member offset calculation
+  * feat(shortcut): add TileLeft/TileRight shortcuts
+  * fix(tile): reposition window under cursor when de-tiling on move
+    begin
+
+ -- rewine <luhongxu@deepin.org>  Fri, 14 Aug 2026 15:07:39 +0800
+
+treeland (0.8.17) unstable; urgency=medium
+
+  * fix(seat): restore group keyboard when virtual keyboard is destroyed
+  * fix(gesture): fix workspace gesture issues and add lock screen
+    guards
+  * fix(input): update cursor from DnD action
+  * fix(output): avoid enabling output before restoring topology
+  * fix(glass): pull refraction to lip and retune glass defaults
+  * fix(animation): smooth minimize transitions
+  * feat(glass): implement Liquid Glass effect with smooth corner
+    deformation
+  * fix(multitaskview): resolve transition, gesture and workspace
+    switching issues
+  * fix(output): prevent repeated repositioning of child windows across
+    outputs
+  * fix(surface): child may remain below parent after XdgToplevel
+    set_parent
+  * fix(task-switcher): restore surface state after interrupted exit
+  * fix(surface): fix skipSwitcher/skipMultitaskView for X11 surfaces
+  * feat(waylib): add _NET_WM_WINDOW_TYPE_DIALOG support for XWayland
+  * fix(surface): add m_wrapperAboutToRemove guard to updateBoundingRect
+
+ -- rewine <luhongxu@deepin.org>  Fri, 31 Jul 2026 10:50:39 +0800
+
+treeland (0.8.16) unstable; urgency=medium
+
+  * fix(waylib/xwayland): deny Activate for surfaces without Focus
+    capability
+  * fix(workspace): activate focus on touchpad gesture workspace switch
+  * feat: set fcitx input method environment in session service
+  * fix(input): trigger hold gesture immediately with configurable
+    timeout
+  * fix(input): filter hold gestures by finger count at start
+  * fix(output): restore configured topology after output reconnect
+  * fix: fix XWayland cursor truncation on fractional-scaled multi-
+    monitor
+  * fix: resolve sfinae and qml type registration warnings
+  * fix(task-switcher): preserve surface positions during exit
+  * fix(surface): remove cached subsurface state
+  * fix(surface): distinguish popup/IME/drag keyboard grabs
+  * fix(surface): track subsurface teardown independently
+  * fix(taskswitch): reset currentMode when dismissed by mouse click
+  * fix(output): detach proxy hardware layers before output teardown
+  * fix(lockscreen): reposition caps indicator and center password input
+  * feat(wm): implement show-desktop via taskbar click
+
+ -- rewine <luhongxu@deepin.org>  Fri, 24 Jul 2026 11:21:58 +0800
+
+treeland (0.8.15) unstable; urgency=medium
+
+  * fix(lockscreen): accept numpad Enter key for password submission
+  * fix(seat): clear keyboard focus for all seats on internal QML focus
+  * fix(greeter): reconnect to DDM on service changes
+  * refactor(surface): merge PopupFocusManager into SeatSurfaceManager
+  * fix(tools): replace Python WindowTree client replace
+  * refactor: use Q_ENUM reflection for ShortcutAction name logging
+  * refactor: remove built-in shortcut daemon (treeland-shortcut)
+  * fix: improve shortcut event dispatch and Alt+Tab task switch
+    reliability
+  * fix(workspace): reload workspace config after DConfig initialized
+  * fix(seat): add keyboardFocusPriority check in
+    setKeyboardFocusSurface
+  * fix(activation): pass seat through activation pipeline for multi-
+    seat
+  * fix: avoid writes when querying personalization state
+  * refactor(keyboard-focus): unify focus management path
+  * fix: correct shadow rendering during layer shell window animations
+  * fix: allow Video Bus brightness shortcuts
+  * fix(wallpaper): resend all wallpapers after output reconnect
+  * refactor: consolidate surface capability init
+  * fix: auto-wake DPMS-off outputs on input events
+  * fix(wallpaper): restore wallpapers after output reconnect
+  * fix(effects): tune liquid glass defaults and disable dispersion
+  * fix(effects): smooth glass edges and optimize liquidglass shader
+
+ -- rewine <luhongxu@deepin.org>  Fri, 17 Jul 2026 13:02:47 +0800
+
+treeland (0.8.14) unstable; urgency=medium
+
+  * fix(output): ignore saved disabled state during restore
+  * fix(greeter): activate DDM user sessions atomically
+  * feat(effects): implement iOS 26 Liquid Glass effect with reusable
+    components
+  * refactor(seat): unify surface activation paths and add per-seat
+    support
+  * feat(popup): replace mouse-intercept popup handling with keyboard
+    grab tracking
+  * fix: unify layer surface focus handling
+  * fix: refactor keyboard focus handling logic
+  * refactor: consolidate active capability checks
+  * fix(shortcut): clear app filter for all-app task switch
+  * fix(xwayland): X11 apps cannot connect after treeland restart
+  * fix(input): keep num lock synchronized across keyboard devices
+  * fix(im-candidate): correct position offset with contentGeometry
+  * fix(shortcut): keep same-app task switch filter in QML
+  * fix(dconfig): remove global flag from all items
+  * fix: allow lockscreen shortcut in multitaskview
+  * feat: implement xdg-dialog-v1 protocol with KWin-style modal linkage
+  * refactor: remove redundant PrepareForSleep D-Bus handling
+  * fix(output): persist output state with dconfig
+  * fix(activation): validate seat in set_serial and pass seat to
+    trustedSurfaceChecker
+  * fix: fix z-order issues in wine window management
+  * fix: keep oversized surfaces on target output
+
+ -- rewine <luhongxu@deepin.org>  Fri, 10 Jul 2026 16:47:31 +0800
+
+treeland (0.8.13) unstable; urgency=medium
+
+  * fix(shortcut): avoid exiting task switch on partial modifier release
+  * fix(wallpaper): pause video playback after slowdown
+  * fix(output): avoid wrong rearrange on exclusive zone removal
+  * fix(xwayland): synchronize the primary output
+  * fix(waylib): prevent stale subsurface access
+  * fix(output): migrate surfaces when any non-last screen is removed
+  * fix: broadcast output state after applying config
+  * fix(workspace): implement addOutput to update surface ownsOutput
+    after VT switch
+  * fix(personalization): clean up stale Personalization on surface
+    teardown
+  * fix(wallpaper): show wallpaper for newly created workspace
+  * fix(multitaskview): properly handle surface unmapped and deduplicate
+    model data
+  * fix: improve surface wrapper handling and cleanup
+
+ -- rewine <luhongxu@deepin.org>  Fri, 26 Jun 2026 13:39:17 +0800
+
+treeland (0.8.12) unstable; urgency=medium
+
+  * fix(taskswitch): fix window visibility issues and race condition in
+    TaskSwitcher
+  * fix(wallpaper): switching wallpapers is too slow.
+  * fix(seat): check mapped and hasInitializeContainer for activation
+    guard
+  * feat(xwayland): add async X11 property reading for IM candidate
+    panel
+  * feat(im-candidate-panel): support tag-based and xprop-based IM
+    candidate panel
+  * fix: arrange exclusive layer surfaces first
+  * fix(workspace): prevent window titlebar from being obscured by dock
+  * fix: correct active state handling on window minimize
+
+ -- rewine <luhongxu@deepin.org>  Mon, 22 Jun 2026 15:37:45 +0800
+
+treeland (0.8.11) unstable; urgency=medium
+
+  * fix(workspace): refine window edge constraints
+  * fix: avoid focus fallback for inactive surfaces
+  * fix(qtquick): disconnect positionChanged before cursor cleanup
+  * fix(capture): prevent proxy surface from being added to
+    SurfaceContainer
+  * refactor: clarify SurfaceWrapper request naming
+  * fix: remove invalid minimize request connection
+  * fix(wallpaper): bump WallpaperProduceV1 version to 2
+  * fix: emit configChanged when user config is rebuilt
+  * fix: apply cursor settings without restart
+  * fix: improve hardware cursor size selection for large cursors
+  * fix: add idle event dispatch to resolve lock screen time refresh
+    issue
+
+ -- rewine <luhongxu@deepin.org>  Wed, 17 Jun 2026 11:31:08 +0800
+
+treeland (0.8.10) unstable; urgency=medium
+
+  * chore: add TREELAND_INPUT_ENHANCE environment variable
+  * fix(qtquick): create RHI textures from DRM formats
+  * fix: build failed on archlinux
+  * feat(systemd): raise Treeland service to highest normal priority
+  * [skip CI] Translate lockscreen.en_US.ts in es
+
+ -- Guo Lin <guolin@uniontech.com>  Mon, 15 Jun 2026 11:03:17 +0800
+
+treeland (0.8.9) unstable; urgency=medium
+
+  * feat: disable maximize for non-maximizable windows
+  * fix(lockscreen): fix lockscreen display after TTY switch
+  * feat(input): distinguishing between libinput mouse and touchpad
+    functions
+  * fix(taskswitch): snapshot surface position before exit animation to
+    avoid state pollution
+  * fix(shortcut): rewrite Alt+Tab task switch with multi-modifier
+    release detection
+  * feat(input): add libinput NaturalScroll detection
+  * fix(input): allow layer shell windows to receive keyboard focus on
+    click
+  * fix(surface): fullscreen window size reduced by titlebar height
+  * fix(keyboard-state-notify): use keyboardGroupKeyboard() to prevent
+    crash
+  * fix: decouple title bar palette from DTK style constants
+  * fix(input): allow Esc key to cancel move/resize operation
+  * fix(foreign-toplevel): remove redundant output_leave connection on
+    output destroy
+  * feat(input): support virtual keyboard in keyboard group
+  * feat(keyboard-state-notify): use the keyboard in the keyboard-group
+  * fix(surface): keep subsurface registry in sync
+  * feat(input): add keyboard group support to WSeat
+
+ -- rewine <luhongxu@deepin.org>  Fri, 12 Jun 2026 15:46:37 +0800
+
+treeland (0.8.8) unstable; urgency=medium
+
+  * fix: skip update on destroyed xwayland parent
+  * feat(input-manager): update default configuration values ​​for input
+    devices.
+  * fix: correct xwayland child change detection logic
+  * fix(debian): avoid restarting treeland on upgrade
+  * fix(surface): improve output geometry handling for maximized state
+  * chore(shortcut): add option to disable built-in shortcut daemon
+  * feat: implement on-demand hierarchical window tree via Qt Remote
+    Object
+  * fix(vt): switch VT through wlroots session (#913)
+  * fix: resolve splash transition size issue
+  * refactor(foreign-toplevel): remove globals and encapsulate handles
+  * feat(foreign-toplevel): localize manager-owned registries and idle
+    scheduling
+  * refactor(foreign-toplevel): multi-client handles via SurfaceEntry
+  * refactor: migrate foreign-toplevel protocol to qtwayland scanner
+  * feat(keystate): remove the implementation and examples of the kde-
+    keystate protocol
+  * feat(keyboard-state-notify): added implementation logic for treeland-
+    keyboard-state-notify-unstable
+  * fix: SSD fallback without PersonalizationV1
+  * refactor: rename and split surface destruction logic
+  * fix: use safe xwayland surface signals
+  * feat(dconfig): add seat-level input device DConfig
+  * fix: null check in input method grab
+  * refactor: unify shortcut validation logic
+  * fix: drain residual key release after capture shortcut
+  * fix: add serial to configure position response
+  * fix(dockpreview): drop invalidated wrappers from preview
+  * fix: guard against null surface/WSurface in idle inhibitor handling
+  * feat(wayland): add treeland-input-manager-unstable-v1 protocol
+    implementation
+
+ -- rewine <luhongxu@deepin.org>  Thu, 04 Jun 2026 20:57:21 +0800
+
+treeland (0.8.7) unstable; urgency=medium
+
+  * refactor(virtual-output): use QStringList join for output name
+    serialization
+  * fix(output): fix crash on screen copy mode when hot-plugging
+  * fix(shortcut): task switch shortcuts not responding to key hold auto-
+    repeat
+  * fix(wsocket): fix WClient::get() returning null during client
+    teardown
+  * ci: add unit test step to archlinux build workflows
+  * fix(debian): promote treeland-wallpaper-factory to a hard dependency
+  * fix: remove unused lambda capture in live test
+  * refactor(platformplugin): remove unused isMaster/proxy QPA mode
+  * refactor: replace #define-private-public hacks with template
+    accessor pattern
+  * fix(activation): address PR review findings
+  * feat: add token validation and expiration to xdg-activation
+  * fix: clear attention on activation
+  * feat: differentiate activation token disposition
+  * feat: add attention state to foreign-toplevel
+  * feat: implement xdg-activation-v1 with treeland private protocol
+  * fix(render): fix texture copy crash when window partially off-screen
+  * fix(woutputrenderwindow): destroy wlr layers before invalidating
+    output on removal
+  * fix: avoid crash on invalid image capture buffer
+  * fix: fix build errors with GCC 16.1.1 and Qt 6.11.1 on Arch Linux
+  * fix(virtual-output): move beforeDestroy signal to destroy method
+  * fix: skip redundant minimize requests
+  * fix: crash caused by treeland capture
+  * chore: fix compile warnings reported by clang
+  * fix(capture): avoid double wl_resource_destroy on client teardown
+  * chore(agents): introduce AI agent instructions and skills
+  * docs: migrate logging guidelines to agent skill
+  * feat: add other user login support
+  * feat: refactor treeland-ddm-v1 protocol implementation
+  * fix(build): add missing headers for gcc 16 compatibility
+
+ -- rewine <luhongxu@deepin.org>  Fri, 22 May 2026 10:02:44 +0800
+
+treeland (0.8.6) unstable; urgency=medium
+
+  * fix: fix multiple crashes caused by thread affinity and use-after-
+    free issues
+  * fix(surface): avoid SurfaceWrapper assert on QObject child
+    destruction
+  * refactor: remove redundant m_alive flag
+  * refactor: enforce SurfaceWrapper cleanup via markWrapperToRemoved
+  * refactor: simplify wine window data structures
+  * feat: add Wine window management protocol module
+  * refactor(shellhandler): consolidate compositor protocol startup into
+    single-shot init
+  * feat(modules): introduce WineWindowState protocol module and wire
+    initial integration
+  * fix: deepin ci failed
+  * Revert "fix: disconnect socket signals when shell surface is
+    removed"
+  * feat: refactor treeland-screensaver-v1 protocol implementation
+  * fix: 'wallpaper changed' events could not be sent or received
+  * fix: disconnect socket signals when shell surface is removed
+  * feat: refactor treeland-personalization-manager protocol
+    implementation
+  * fix: capturev1 resource destroy callbacks: use deleteLater() to
+    avoid UAF
+  * refactor: Remove manual resource tracking in interface
+    implementations
+  * refactor: Make `interfaceName()` public in WServerInterface
+    implementations
+  * fix: prevent crash during Wayland client destruction
+  * feat: rename qtwaylandscanner Resource object name
+  * fix: Remove redundant 'delete' operations in `destroy_global`
+  * refactor: privatize generated protocol implementations
+  * fix: use globalRemove to implement WServerInterface::destroy
+  * feat: refactor treeland-virtual-output-manager-v1 protocol
+    implementation
+  * [skip CI] Translate treeland.en_US.ts in pt_BR
+  * fix: prevent deadlock during Wayland client destruction
+  * fix: Gradia-like capture causes treeland crashed, and update
+    copyright to 2026
+  * feat: refactor wallpaper-color protocol implementation
+  * feat: refactor window-management protocol implementation
+  * fix: avoid set zero implicit size during splash transition
+  * chore: refine decoration handling logic
+
+ -- rewine <luhongxu@deepin.org>  Sat, 09 May 2026 18:04:20 +0800
+
+treeland (0.8.5) unstable; urgency=medium
+
+  * fix: correct CMake config name for submodule build
+  * fix: qw_buffer metatype handling for Clang builds
+  * chore: add org.freedesktop.ScreenSaver test for test_idle_inhibit_v1
+  * fix: add wl_display_flush for treeland_screensaver request
+  * chore: update translations for project TreeLand
+  * fix: fix renaming of treeland_screensaver_v1 protocol
+  * feat: add treeland-wallpaper-factory as recommended dependency
+  * fix: fix wallpaper scaling and clipping issues
+  * feat: improve prelaunch splash screen layout and styling
+  * feat(examples): add idle inhibit v1 test client
+  * fix: suppress unused parameter warnings in WallpaperLauncher
+  * fix: fix dconfig initialization check compatibility
+  * feat: implement wallpaper switching with smooth transitions
+  * fix: prevent crash by delaying output assignment until surface
+    mapped
+  * feat: implement wallpaper management system
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 06 Mar 2026 09:44:57 +0800
+
+treeland (0.8.4) unstable; urgency=medium
+
+  * refactor: optimize PrelaunchSplash animation and destruction logic
+  * feat: add prelaunch splash v2 protocol support
+  * fix: fix cannot unlock session after crash recovery
+  * fix: memory leak in prelaunch splash
+  * feat: listen to the Lock/Unlock signal of
+    org.freedesktop.login1.Session
+  * chore: clean up the logic of greeter and lockscreen
+  * fix: WBufferRenderer missing disconnect during QQuickItem destructor
+  * refactor: move dock preview management to ShellHandler
+  * feat: make splash screens visible and closable via foreign-toplevel
+    protocol
+  * feat: implement video slow down and playback control
+  * feat: enhance wallpaper setting with file type detection
+  * fix: prevent crash when updateActiveState called on uninitialized
+    shell surface
+  * fix: keybinding to quit treeland
+  * fix: Treeland destruction timing
+  * fix: SessionManager: correct destruction routine of WXWayland
+    instances
+  * fix: qwlroots: expose qw_xwayland::destroy()
+  * fix: waylib: release renderers before scene graph invalidation
+  * fix: fix splash screen activation and keyboard focus handling
+  * feat: improve splash screen active state handling
+
+ -- rewine <luhongxu@uniontech.com>  Sat, 28 Feb 2026 14:03:33 +0800
+
+treeland (0.8.3) unstable; urgency=medium
+
+  * chore: refactor treeland screensaver to persistent daemon
+  * fix(xwayland): prevent use-after-free in xauth file path
+    construction
+  * fix: lower classed QML element waylib being non-addressable in QML
+  * feat: Add wallpaper producer support for Treeland Wayland compositor
+  * fix: resolve Qt 6.12 compilation errors
+  * chore: disable restrictive systemd security options
+  * fix: improve Qt6 private module compatibility
+  * fix: fix corner radius clipping when no compositor decoration
+  * refactor: move session related functionality out of Helper
+  * chore: enable prelaunch splash by default
+  * fix: add missing rendering flags to WSGRenderFootprintNode
+
+ -- rewine <luhongxu@uniontech.com>  Wed, 04 Feb 2026 16:06:58 +0800
+
+treeland (0.8.2) unstable; urgency=medium
+
+  * refactor: use const iterators for QVector in signal connector
+  * Revert "chore: temporary disable TreelandUserConfig smart pointer"
+  * fix: crash on session removal (logout) window active
+  * fix: fix compatibility with older dconfig versions
+  * fix: align dconfig theme type values with wayland protocol
+  * chore: remove splash theme type configuration
+  * refactor: extract prelaunch splash creation logic
+  * fix: fix splash screen icon buffer leak and size validation
+  * chore: apply clang-format code style cleanup
+  * fix: prevent icon buffer destruction during dconfig initialization
+  * refactor: clean up splash dconfig logic
+  * feat: add per-app prelaunch splash configuration
+  * feat: add splash screen theme color customization
+  * refactor: rename WindowSizeStore to WindowConfigStore
+  * fix: fix splash size incorrect due to dconfig async initialization
+  * feat: add splash screen theme support and adjust default window size
+  * feat: migrate window size storage to dconfig
+  * feat: Add wallpaper producer client for Treeland Wayland compositor
+  * feat: replace assert with runtime error handling for output commit
+  * fix: clean up all treeland originated warnings on treeland startup
+  * feat: expose a method to move XWayland window position relative to
+    wl_surface
+  * fix(WSurfaceItem): add subsurfaces.clear() after deleteLater
+  * chore: remove obsolete dconfig usage in personalization
+  * feat: add dconfig option to allow setting Numlock state on startup
+  * feat: add minimal wallpaper setting test client
+  * fix: use systemd sd-login API for session info query instead of D-
+    Bus
+  * fix: clean up warnings on treeland startup
+  * fix: decoration assert crash when proxy decoration is not created
+  * fix: remove unused DDM headers in treeland.cpp
+  * fix: compilation issues due to update in treeland-dde-shell-v1
+    protocol
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 30 Jan 2026 09:51:46 +0800
+
+treeland (0.8.1) unstable; urgency=medium
+
+  * fix: update treeland-protocol structure names (#690)
+  * fix: systemd warnings caused by invalid directives in socket units.
+  * fix: fix user mistakenly marked as logged in when login happened
+    outside ddm
+  * fix: fix user cannot login after logout once
+  * fix: missing license LGPL-2.1-or-later for kde keystate protocol
+  * feat: adopt kde-keystate-v5 to expose states of stateful keys
+  * fix: fix treeland crash on virtual machine
+
+ -- rewine <luhongxu@uniontech.com>  Thu, 15 Jan 2026 11:07:00 +0800
+
+treeland (0.8.0) unstable; urgency=medium
+
+  * chore: temporary disable TreelandUserConfig smart pointer
+  * fix: improve surface proxy handling for splash screens
+  * fix: avoid double removal on session destroy by requesting surface
+    close
+  * fix: send events after activate if available
+  * fix: optimize surface arrangement calls
+  * fix: fix timing issue in Workspace::addSurface
+  * fix: Fix possible stuck on DBus when user logging in
+  * fix: fix Wayland compositor crash resolver cleanup
+  * fix: add window validity checks in releaseResources methods
+  * fix: resolve multiple critical crashes in Qt Quick rendering
+  * fix: shortcuts not recovered after session crash recovery
+  * feat: Apply systemd.exec sandbox options
+  * fix: forward appId changes in fallback mode
+  * refactor: use qtwayland scanner for treeland-output-manager-v1
+    protocol
+  * fix: Remove unused config references
+  * fix: clang compiler warnings
+  * docs: add GitHub Copilot repository instructions
+  * Remove unused module
+  * fix: correct workspace change detection logic
+  * fix: support placeSmartCascaded for SplashScreen
+  * refactor: rename Undetermined surface type to SplashScreen
+  * fix: Support layer surfaces on proxy outputs in Copy Mode
+  * refactor: use qtwayland scanner for treeland-shortcut-manager-v2
+    protocol implementation
+  * feat: Add display mode recording and automatic restoration system
+  * fix: fix splash screen launch animation
+  * fix: resolve code review issues
+  * fix: Correct typo in variable name from wpModle to wpModel
+  * fix: correct dock preview skip logic for surface types
+  * feat: optimize prelaunch splash handling and logging
+  * refactor: reorganize dconfig file structure
+  * fix: fix QList remove usage and clean up app ID resolver
+  * refactor: simplify buffer property handling in WBufferItem
+  * fix: fix various memory and resource management issues
+  * feat: add configurable timeout for prelaunch splash screens
+  * chore: cleanup build configuration and xwayland code
+  * fix: fix multiple code review issues
+  * feat: add debug logging and QVariant buffer property
+  * feat: simplify prelaunch splash icon path
+  * feat: add global configuration for prelaunch splash feature
+  * feat: enable window open animation
+  * fix: prevent crash when passing non-QML context objects as parent
+  * feat: add prelaunch splash configuration option
+  * chore: remove ExecStop commands and adjust treeland-session-helper
+    service
+  * chore: apply clang format to app-id-resolver and prelaunch-splash
+    modules
+  * refactor: adapt to new protocol with sandbox engine parameter
+  * fix: handle undetermined surface type in session checks
+  * fix: fix potential crash in moveResizeState surface handling
+  * refactor: replace dynamic property with member variable for appId
+  * fix: handle surface null case in setOutputs
+  * fix: fix corner radius and memory leak issues
+  * refactor: extract common surface container update logic
+  * fix: avoid flash when prelauncher disappears
+  * fix: prevent crash when surface destroyed before async AppId resolve
+  * refactor: simplify pidfd retrieval from surface
+  * chore: update systemd service dependencies and surface wrapper setup
+  * refactor: reorganize initialization order and cleanup comments
+  * fix: improve surface wrapper matching and container management
+  * fix: simplify prelaunch splash transition and cleanup
+  * feat: move test_app_id_resolver_helper to tools
+  * chore: Implement splash screen
+  * feat: make protocol generation targets unique per consumer
+  * refactor: remove redundant virtual qualifiers from lockscreen
+    interface
+  * fix: fix dde-session not started after ddm restart or crash recover
+  * fix: normaize registration and handling of all-modifier keybindings
+  * feat: introduce ShortcutManagerV2 and refactor shortcut handling
+  * fix: correct primary output disable handling in copy mode
+  * feat: Support Xauthority access control for Xwayland
+  * fix: Pass keyboard modifiers directly to keyboard_enter
+  * feat: sync Xresouces and xsettings scale with treeland scale changes
+  * fix: reload cursor image when scale changes
+  * feat: add Deepin CI build workflows
+  * fix: fix unused parameter
+  * fix: support screen rotation in copy mode
+  * feat: Support org.freedesktop.ScreenSaver specification
+  * fix: fix crash on logout & hiding of wayland surface on user switch
+  * fix: Display issues with scaling and resolution switching in copy
+    mode
+  * fix: load vulkan library with version number
+
+ -- rewine <luhongxu@uniontech.com>  Sun, 04 Jan 2026 14:20:38 +0800
+
+treeland (0.7.8) unstable; urgency=medium
+
+  * [skip CI] Translate multitaskview.en_US.ts in tr
+  * feat: optimize taskbar preview animation effects
+  * fix: resolve window remove/resize blur on fractional DPR displays
+  * fix: connect Helper::Session with Logind session
+  * fix: synchronize wl_client destruction with WClient destruction
+  * feat: Add logout cleanup
+  * feat: support setting brightness & color temperature through
+    treeland-output-manager-v1
+  * chore: update find_package calls for Qt private modules for building
+    with Qt 6.10
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 14 Nov 2025 11:35:06 +0800
+
+treeland (0.7.7) unstable; urgency=medium
+
+  * fix: mark animation as finished when skipping slide animation
+  * fix: temporarily disable DockPreview animations
+  * fix: resolve surface position drift during scale changes
+  * refactor: Use swap member function instead of std::swap
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 07 Nov 2025 16:07:54 +0800
+
+treeland (0.7.6) unstable; urgency=medium
+
+  * refactor: implement atomic multi-output configuration
+  * fix: occasional crash during recording toplevel
+  * fix: use safeConnect for aboutToBeInvalidated
+  * i18n: Updates for project TreeLand (#601)
+  * refactor: Convert Session to shared_ptr and simplify session
+    lifecycle
+  * chore: Remove unused code & Add document
+  * feat: Manage per-user Wayland/XWayland sessions via Helper::Session
+  * feat: Add per-user XWayland session management
+  * chore: add ASAN environment variables
+  * feat: Expose XWayland surface process ID
+  * chore: change Debian build environment to unstable
+  * refactor: remove branch filter for workflow triggers
+  * fix: fix build when treeland examples are enabled
+  * fix: fix build failure on Arch Linux
+  * fix: Disable minimize / maximize animation for window that doesn't
+    belongs to current user
+  * fix: fix private module inclusion on lower version of Qt
+  * fix: compile errors on Arch for forward declared class
+  * fix: include Qt private modules for Qt 6.11
+  * feat: add real-time FPS display
+  * feat: support start sessions other than treeland
+  * feat: implement ext-session-lock-v1 support
+  * feat(waylib): implement ext-session-lock-v1 protocol support
+  * fix(waylib): Add missing override specifier in wlayersurface
+  * fix(qwlroots): allow server side destruction of qw_session_lock_v1
+  * fix: Delete useless display text in copy mode
+  * fix: enhance output validation in restore copy mode
+  * fix: use separate TreelandConfig for each user
+  * fix: Ensure proper object destruction before app exit
+  * fix: improve resource management for RenderControl
+  * fix: fix heap-use-after-free on exit
+
+ -- rewine <luhongxu@uniontech.com>  Thu, 30 Oct 2025 14:04:56 +0800
+
+treeland (0.7.3) unstable; urgency=medium
+
+  * fix: fix WorkspaceSelectionList animation's highlight border size
+  * fix: fix MultitaskView display problem
+  * refactor: reduce cursor-related log verbosity
+  * fix: fix MultitaskView display problem caused by refactoring
+    TreelandConfig
+  * Updates for project TreeLand (#563)
+
+ -- rewine <luhongxu@uniontech.com>  Tue, 23 Sep 2025 17:24:35 +0800
+
+treeland (0.7.2) unstable; urgency=medium
+
+  * fix: crash on startup due to uninitialized m_config pointer
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 19 Sep 2025 10:06:51 +0800
+
+treeland (0.7.1) unstable; urgency=medium
+
+  * fix: Fix socket blocking issue in Wayland server connection handling
+  * fix: correct window title visibility condition
+  * fix: Fix client crash when created via security context
+  * feat: add security-context support
+  * fix: Separate DConfig object creation to another thread to avoid
+    blocking
+  * fix: move DBus call to separate thread to avoid blocking
+  * fix: fixing some trivial memory management bugs.
+  * feat(core): Add support for XDG toplevel surface and XDG shell in
+    RootSurfaceContainer
+  * fix: correct refresh rate on multi-monitor
+  * fix: redraw when frame callback list updates
+
+ -- rewine <luhongxu@uniontech.com>  Thu, 18 Sep 2025 11:46:00 +0800
+
+treeland (0.7.0) unstable; urgency=medium
+
+  * fix: fix treeland get stuck in lockscreen after crash recovery
+  * fix: occasional crash during stop preview item handling
+  * refactor: improve code robustness
+  * fix: occasional crash when closing x window
+  * fix: resolve brief black screen during standby
+  * chore: remove dde portal screen cast configuration
+  * fix: correct log category and add null check for surface activation
+  * fix: resolve window resize crash during image capture
+  * fix: fix wrong display render issue when switching VT too quickly
+  * Totally disable lockscreen animation when switching TTY to prevent
+    stuck for switching too quickly
+  * feat: Support TTY switching with DDM
+  * Updates for project TreeLand (#515)
+  * feat(waylib): add WBufferDumper utility for dumping buffer contents
+    to image files
+  * refactor: use unified CI build preset with Werror
+  * build: enable -Werror compiler flag
+  * fix: prevent crash during preview item handling (#512)
+  * fix: prevent cursor flicker during screen recording
+  * docs: add comprehensive logging guidelines and update module logging
+  * feat: add centralized logging system and standardize log usage
+  * feat: ssd title bar displays the window title information
+  * fix: maximize/restore icon in the SSD title bar displays incorrectly
+  * fix: resolve multiple compiler warnings
+  * fix(waylib): prevent duplicate signal connections using
+    Qt::UniqueConnection
+  * fix(waylib): prevent crash by safely managing textureChanged
+    connection
+  * fix: use exec to replace process and avoid duplicate logs in
+    treeland.sh
+  * fix(waylib): Occasional crash when moving the cursor
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 29 Aug 2025 10:23:45 +0800
+
+treeland (0.6.2) unstable; urgency=medium
+
+  * fix: resolve library versioning and installation path issues
+
+ -- rewine <luhongxu@uniontech.com>  Mon, 04 Aug 2025 17:42:40 +0800
+
+treeland (0.6.1) unstable; urgency=medium
+
+  * fix: improve D-Bus connection handling and QML hover visibility
+  * feat: CLI option: switch from --disable-debug-view to --enable-debug-
+    view
+  * fix(waylib): Specify required rendering flags in
+    WSGRenderFootprintNode
+
+ -- rewine <luhongxu@uniontech.com>  Fri, 01 Aug 2025 13:33:07 +0800
+
+treeland (0.6.0) unstable; urgency=medium
+
+  * fix: improve image capture error handling and code structure
+  * feat: add foreign toplevel image capture support
+  * feat: add image capture source support
+  * fix: remove unused quit full button and add helper activation
+  * fix: prevent title bar and window buttons from stealing focus
+  * feat: add wl_drm support
+  * feat: create ext-data-control manager
+  * fix: Handle VT switching keys (#469)
+  * feat: add Nix flake support for project configuration
+  * fix: prevent workspace moveSurfaceTo crash on null wrapper
+  * fix: remove redundant submodule options and configs
+  * chore: update nix dependencies and clean up configurations
+  * fix: Scaling animation not shown while return from shutdown page
+  * chore: Force Ninja build during deb packaging
+  * fix: add timeout to protocol tests
+  * feat: Upload build artifacts as zip archives
+  * chore: fix CI and enable independent builds
+  * refactor: merge qwlroots and waylib source code into treeland
+  * chore: Use treeland-specific seatd service
+  * feat: implement ext-foreign-toplevel-list
+  * i18n: Updates for project TreeLand (#440)
+  * chore: remove polkit rules for login1
+  * feat: add support for alpha modifier protocol
+  * fix: cannot export dbus services
+  * Revert "fix: should not maximize when client set maxsize"
+  * Updates for project TreeLand (#431)
+  * fix: Treeland does not exit when logging out of session
+  * fix: cannot use treeland user session mode
+  * fix: add [[maybe_unused]] attribute to unused parameters
+  * chore: improvement fixes the translation configuration
+  * feat: add popup surface container for handling popup windows
+  * chore: configure translation files and update Chinese translations
+  * chore: configure transifex translation files
+  * feat: adapt to wlroots-0.19
+  * refactor: remove jemalloc dependency
+
+ -- rewine <luhongxu@uniontech.com>  Thu, 31 Jul 2025 20:40:50 +0800
+
+treeland (0.5.21) unstable; urgency=medium
+
+  * fix: inputted password and capsIndicator button are covered
+
+ -- rewine <luhongxu@deepin.org>  Thu, 17 Apr 2025 15:17:48 +0800
+
+treeland (0.5.20) unstable; urgency=medium
+
+  * fix: activeColor not saved to dconfig
+  * fix: send error output enter for layer shell
+  * chore: input popup should not use radius
+
+ -- rewine <luhongxu@deepin.org>  Mon, 10 Mar 2025 16:20:35 +0800
+
+treeland (0.5.19) unstable; urgency=medium
+
+  * fix: can't set output's postion
+  * fix: layer shell's popup not enter popup container
+
+ -- rewine <luhongxu@deepin.org>  Sat, 15 Feb 2025 15:30:10 +0800
+
+treeland (0.5.18) unstable; urgency=medium
+
+  * fix: the tooltip text may disappear unexpectedly
+  * fix: can't start on VirtualBox
+  * feat: cache outputs settings
+
+ -- rewine <luhongxu@deepin.org>  Fri, 14 Feb 2025 10:31:38 +0800
+
+treeland (0.5.17) unstable; urgency=medium
+
+  * fix: nix ci for build
+  * Fix missing treeland's translations
+
+ -- Groveer <guoyao@uniontech.com>  Wed, 15 Jan 2025 11:02:18 +0800
+
+treeland (0.5.16) unstable; urgency=medium
+
+  * fix: crashed at accessing surface
+  * Fix crash at QStyleHints
+
+ -- zhangkun <zhangkun2@uniontech.com>  Tue, 14 Jan 2025 16:16:43 +0800
+
+treeland (0.5.15) unstable; urgency=medium
+
+  * chore: update default window corner size
+
+ -- zhangkun <zhangkun2@uniontech.com>  Tue, 14 Jan 2025 11:45:30 +0800
+
+treeland (0.5.14) unstable; urgency=medium
+
+  * Fix crash at PersonalizationAttached::noTitlebar
+  * Add a background color for DockPreview
+
+ -- JiDe Zhang <zhangjide@uniontech.com> Mon, 13 Jan 2025 18:13:21 +0800
+
+treeland (0.5.13) unstable; urgency=medium
+
+  * feat: add ctrl-alt-del shortcut key
+  * Add TREELAND_SESSION_ENVIRONMENTS env
+  * fix: popup of screen recorder is below it's parent
+  * Fix typo
+  * Ignore window rounded radius when maximized
+
+ -- JiDe Zhang <zhangjide@uniontech.com> Mon, 13 Jan 2025 11:02:32 +0800
+
+treeland (0.5.12) unstable; urgency=medium
+
+  * Fix maybe freeze when display DockPreview
+  * feat: update default values
+  * fix: adjust UI for greeter
+
+ -- Groveer <guoyao@uniontech.com>  Wed, 08 Jan 2025 11:22:31 +0800
+
+treeland (0.5.11) unstable; urgency=medium
+
+  * bump version to 0.5.11
+
+ -- Groveer <guoyao@uniontech.com>  Wed, 25 Dec 2024 18:47:45 +0800
+
+treeland (0.5.10) unstable; urgency=medium
+
+  * bump version to 0.5.10
+
+ -- Groveer <guoyao@uniontech.com>  Fri, 20 Dec 2024 16:04:58 +0800
+
+treeland (0.5.9) unstable; urgency=medium
+
+  * bump version to 0.5.9
+
+ -- Groveer <guoyao@uniontech.com>  Tue, 17 Dec 2024 21:04:15 +0800
+
+treeland (0.5.8) unstable; urgency=medium
+
+  * bump version to 0.5.8
+
+ -- Groveer <guoyao@uniontech.com>  Fri, 13 Dec 2024 14:14:01 +0800
+
+treeland (0.5.7) unstable; urgency=medium
+
+  * bump version to 0.5.7
+
+ -- Groveer <guoyao@uniontech.com>  Tue, 10 Dec 2024 18:29:02 +0800
+
+treeland (0.5.6) unstable; urgency=medium
+
+  * bump version to 0.5.6
+
+ -- rewine <luhongxu@deepin.org>  Fri, 06 Dec 2024 15:05:05 +0800
+
+treeland (0.5.5) unstable; urgency=medium
+
+  * bump version to 0.5.5
+
+ -- Groveer <guoyao@uniontech.com>  Thu, 05 Dec 2024 21:22:32 +0800
+
+treeland (0.5.4) unstable; urgency=medium
+
+  * bump version to 0.5.4
+
+ -- Groveer <guoyao@uniontech.com>  Sat, 30 Nov 2024 15:52:51 +0800
+
+treeland (0.5.3) unstable; urgency=medium
+
+  * bump version to 0.5.3
+
+ -- Groveer <guoyao@uniontech.com>  Fri, 29 Nov 2024 15:58:26 +0800
+
+treeland (0.5.2) unstable; urgency=medium
+
+  * bump version to 0.5.2
+
+ -- Groveer <guoyao@uniontech.com>  Tue, 26 Nov 2024 15:01:56 +0800
+
+treeland (0.5.1) unstable; urgency=medium
+
+  * bump version to 0.5.1
+
+ -- Groveer <guoyao@uniontech.com>  Fri, 22 Nov 2024 18:10:04 +0800
+
+treeland (0.5.0) unstable; urgency=medium
+
+  * bump version to 0.5.0
+
+ -- Groveer <guoyao@uniontech.com>  Thu, 21 Nov 2024 17:02:20 +0800
+
+treeland (0.4.4) unstable; urgency=medium
+
+  * bump version to 0.4.4
+
+ -- Groveer <guoyao@uniontech.com>  Fri, 15 Nov 2024 14:15:57 +0800
+
+treeland (0.4.3) unstable; urgency=medium
+
+  * bump version to 0.4.3
+
+ -- Groveer <guoyao@uniontech.com>  Mon, 11 Nov 2024 19:10:14 +0800
+
+treeland (0.4.1) unstable; urgency=medium
+
+  * update appearance protocol
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Thu, 01 Nov 2024 11:20:00 +0800
+
+treeland (0.4) unstable; urgency=medium
+
+  * update workspace
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Thu, 01 Nov 2024 11:20:00 +0800
+
+treeland (0.3) unstable; urgency=medium
+
+  * support windows animation
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Thu, 25 Jul 2024 18:20:00 +0800
+
+treeland (0.2.3) unstable; urgency=medium
+
+  * refactor protocol from qml to c++
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Thu, 27 Jun 2024 14:27:40 +0800
+
+treeland (0.2.2) unstable; urgency=medium
+
+  * fix user list not refresh
+  * fix greeter in multi output
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Fri, 26 Jan 2024 15:18:40 +0800
+
+treeland (0.2.1) unstable; urgency=medium
+
+  * fix cannot set wallpaper
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Thu, 25 Jan 2024 09:29:40 +0800
+
+treeland (0.2.0) unstable; urgency=medium
+
+  * Support dock preview
+  * New shortcut config
+  * Add back to normal function
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Mon, 8 Jan 2024 18:37:40 +0800
+
+treeland (0.1.1) unstable; urgency=medium
+
+  * fix user session not set XDG_CURRENT_DESKTOP
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Tue, 25 Dec 2023 13:07:40 +0800
+
+treeland (0.1.0) unstable; urgency=medium
+
+  * Initial release
+
+ -- Dingyuan Zhang <zhangdingyuan@uniontech.com>  Tue, 12 Dec 2023 13:07:40 +0800

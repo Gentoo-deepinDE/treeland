@@ -1,0 +1,71 @@
+name: Build waylib on Debian unstable (independent)
+
+on:
+  pull_request:
+    paths:
+      - 'waylib/**'
+      - '.github/workflows/waylib-debian-build.yml'
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    container: debian:unstable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build waylib deb package
+        working-directory: waylib
+        run: |
+          set -euxo pipefail
+          # Configure apt sources for unstable
+          echo "deb http://deb.debian.org/debian unstable main" > /etc/apt/sources.list
+          echo "deb http://deb.debian.org/debian sid main" >> /etc/apt/sources.list
+
+          apt-get update
+          apt-get install -y devscripts equivs
+
+          # Add deepin community repository to install wlr-protocols
+          echo "deb [trusted=yes] http://mirrors.kernel.org/deepin/beige/ crimson main commercial community" > /etc/apt/sources.list.d/deepin-community.list
+          apt-get update --allow-unauthenticated
+          apt-get install -y --allow-unauthenticated wlr-protocols
+          rm -f /etc/apt/sources.list.d/deepin-community.list
+          apt-get update
+
+          # Build and install treeland-protocols locally (required build dependency)
+          echo "🔧 Building treeland-protocols from source"
+          WAYLIB_DIR="$PWD"
+          cd /tmp
+          if [ ! -d treeland-protocols ]; then
+            git clone --depth=1 --branch master --single-branch https://github.com/linuxdeepin/treeland-protocols.git
+          fi
+          cd treeland-protocols
+          mk-build-deps --install --remove --tool='apt-get -o Debug::pkgProblemResolver=yes --no-install-recommends --yes' debian/control
+          dpkg-buildpackage -uc -us -b
+          apt-get install -y ../*.deb || dpkg -i ../*.deb || apt-get -f install -y
+          cd "$WAYLIB_DIR"
+
+          # dde-wlroots (static wlroots) is no longer vendored in this tree
+          echo "🔧 Building dde-wlroots from source"
+          cd /tmp
+          if [ ! -d dde-wlroots ]; then
+            git clone --depth=1 --branch master --single-branch https://github.com/linuxdeepin/dde-wlroots.git
+          fi
+          cd dde-wlroots
+          mk-build-deps --install --remove --tool='apt-get -o Debug::pkgProblemResolver=yes --no-install-recommends --yes' debian/control
+          dpkg-buildpackage -uc -us -b
+          apt-get install -y ../dde-wlroots-dev_*.deb || dpkg -i ../dde-wlroots-dev_*.deb || apt-get -f install -y
+          cd "$WAYLIB_DIR"
+
+          mk-build-deps --install --remove --tool='apt-get -o Debug::pkgProblemResolver=yes --no-install-recommends --yes' debian/control
+
+          dpkg-buildpackage -uc -us -b
+          echo "✅ waylib deb package built successfully!"
+          ls -la ../*.deb
+
+      - name: Upload waylib deb packages as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: waylib-deb-packages
+          path: "*.deb"
+          if-no-files-found: error
+          retention-days: 30

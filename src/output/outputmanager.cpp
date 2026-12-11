@@ -1,0 +1,2157 @@
+// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+
+#include <wscopedvalue.h>
+#include "session/sessionmanager.h"
+#include "outputmanager.h"
+
+#include "common/treelandlogging.h"
+#include "dconfig/dconfigmanager.h"
+#include "core/rootsurfacecontainer.h"
+#include "core/waylandserver.h"
+#include "utils/graphicsplatform.h"
+#include "modules/output-group/outputgroupmanagerinterfacev1.h"
+#include "output.h"
+#include "outputconfig.hpp"
+#include "session/session.h"
+#include "session/sessionoutputmanager.h"
+#include "surface/surfacewrapper.h"
+#include "treelandconfig.hpp"
+#include "wallpaper/wallpapermanager.h"
+#include "workspace/workspace.h"
+#include <QCursor>
+#include <QPointer>
+#include <QQmlEngine>
+#include <QScopeGuard>
+#include <QUuid>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+
+#include <WBackend>
+#ifndef DISABLE_XWAYLAND
+#include <WXWayland>
+#endif
+#include <wlr_all.h>
+#include <woutputhelper.h>
+#include <woutputlayout.h>
+#include <woutputitem.h>
+#include <woutputrenderwindow.h>
+#include <woutputviewport.h>
+#include <wxdgoutput.h>
+
+#include <rhi/qrhi.h>
+
+namespace {
+bool hasSavedOutputState(OutputConfig *config)
+{
+    return config && (!config->widthIsDefaultValue()
+                      || !config->heightIsDefaultValue()
+                      || !config->refreshIsDefaultValue()
+                      || !config->scaleIsDefaultValue()
+                      || !config->transformIsDefaultValue()
+                      || !config->adaptiveSyncEnabledIsDefaultValue());
+}
+
+bool outputMatchesId(Output *output, const QString &outputId)
+{
+    return output && output->output() && output->output()->isEnabled()
+        && output->getOutputId() == outputId;
+}
+
+bool currentPrimaryMatchesId(RootSurfaceContainer *rootContainer, const QString &outputId)
+{
+    return rootContainer && outputMatchesId(rootContainer->primaryOutput(), outputId);
+}
+
+wlr_output_mode *closestOutputMode(WAYLIB_SERVER_NAMESPACE::WOutput *output,
+                                   int width,
+                                   int height,
+                                   int refresh)
+{
+    if (!output || !output->handle()) {
+        return nullptr;
+    }
+
+    wlr_output_mode *mode = nullptr;
+    wlr_output_mode *closestMode = nullptr;
+    qint64 closestResolutionDistance = std::numeric_limits<qint64>::max();
+    qint64 closestRefreshDistance = std::numeric_limits<qint64>::max();
+    wl_list_for_each(mode, &output->handle()->modes, link) {
+        const qint64 resolutionDistance = std::abs(static_cast<qint64>(mode->width) - width)
+            + std::abs(static_cast<qint64>(mode->height) - height);
+        const qint64 refreshDistance = std::abs(static_cast<qint64>(mode->refresh) - refresh);
+        if (resolutionDistance < closestResolutionDistance
+            || (resolutionDistance == closestResolutionDistance
+                && refreshDistance < closestRefreshDistance)) {
+            closestMode = mode;
+            closestResolutionDistance = resolutionDistance;
+            closestRefreshDistance = refreshDistance;
+        }
+        if (resolutionDistance == 0 && refreshDistance == 0) {
+            break;
+        }
+    }
+    return closestMode;
+}
+
+bool stageOutputConfig(Output *output,
+                       int width,
+                       int height,
+                       int refresh,
+                       qlonglong transform,
+                       double scale,
+                       bool adaptiveSync)
+{
+    if (!output || !output->output() || width <= 0 || height <= 0 || refresh <= 0
+        || scale <= 0.0)
+        return false;
+
+    qCInfo(lcTlOutput) << "Restoring output" << output->output()->name()
+                       << "mode" << QSize(width, height) << "@" << refresh
+                       << "scale" << scale << "transform" << transform;
+
+    WOutputHelper::ExtraState extra;
+    // Restoring an output means bringing it up: during the initial scan the
+    // output may be temporarily disabled, and a commit without ENABLED would
+    // leave the restored mode/scale unapplied until something else enables it.
+    wlr_output_state_set_enabled(extra.get(), true);
+    if (auto *mode = closestOutputMode(output->output(), width, height, refresh))
+        wlr_output_state_set_mode(extra.get(), mode);
+    else
+        wlr_output_state_set_custom_mode(extra.get(), width, height, refresh);
+    wlr_output_state_set_transform(extra.get(), static_cast<wl_output_transform>(transform));
+    wlr_output_state_set_scale(extra.get(), scale);
+    wlr_output_state_set_adaptive_sync_enabled(extra.get(), adaptiveSync);
+    if (!output->setExtraState(extra))
+        return false;
+
+    output->applyPendingGeometry();
+    return true;
+}
+
+} // namespace
+
+OutputManager::OutputManager(RootSurfaceContainer *rootContainer,
+                             TreelandConfig *config,
+                             WOutputRenderWindow *renderWindow,
+                             QObject *parent)
+    : QObject(parent)
+    , m_rootContainer(rootContainer)
+    , m_config(config)
+    , m_renderWindow(renderWindow)
+{
+    Q_ASSERT(m_rootContainer);
+    Q_ASSERT(m_config);
+    Q_ASSERT(m_renderWindow);
+    connect(m_config, &TreelandConfig::configInitializeSucceed,
+            this, &OutputManager::finishInitialOutputScanIfReady);
+    connect(m_config, &TreelandConfig::configInitializeFailed,
+            this, &OutputManager::finishInitialOutputScanIfReady);
+    connect(m_rootContainer, &RootSurfaceContainer::primaryOutputChanged,
+            this, &OutputManager::configurationChanged);
+    connect(this, &OutputManager::modeChanged, this, &OutputManager::configurationChanged);
+}
+
+void OutputManager::setBackend(WBackend *backend)
+{
+    Q_ASSERT(!m_backend);
+    m_backend = backend;
+    connect(m_backend, &WBackend::outputAdded, this, &OutputManager::outputAdded);
+    connect(m_backend, &WBackend::outputRemoved, this, &OutputManager::outputRemoved);
+}
+
+void OutputManager::selectSession(Session *session)
+{
+    ++m_sessionGeneration;
+    for (auto *output : std::as_const(m_outputs)) {
+        auto *viewport = ownOutputViewport(output->output());
+        auto *window = viewport ? viewport->outputRenderWindow() : nullptr;
+        if (auto *helper = window ? window->getOutputHelper(viewport) : nullptr) {
+            // dde-seatd can keep the session active across a VT switch, so the
+            // output/helper is not recreated. The kernel CRTC may have been
+            // left on the fbcon mode; only force a modeset when the kernel
+            // really diverged, otherwise the session switch itself would
+            // trigger an unnecessary modeset and flicker.
+            if (helper->kernelModeOutOfSync())
+                helper->forceModeset();
+        }
+    }
+    if (m_pendingOutputConfig.config && m_pendingOutputConfig.protocol) {
+        m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config, false);
+    }
+    m_pendingOutputConfig = {};
+    m_session = session;
+}
+
+void OutputManager::setScale(WOutput *target, qreal scale)
+{
+    auto *output = outputFor(target);
+    if (!output || !std::isfinite(scale) || scale <= 0
+        || !configurationReady(output->config()))
+        return;
+    auto extra = output->extraState();
+    if (!extra)
+        extra = WOutputHelper::ExtraState();
+    wlr_output_state_set_scale(extra.get(), scale);
+    if (!output->setExtraState(extra))
+        return;
+    output->applyPendingGeometry();
+    output->config()->setScale(scale);
+    Q_EMIT configurationChanged();
+}
+
+void OutputManager::setOutputGroupInterface(OutputGroupManagerInterfaceV1 *interface)
+{
+    Q_ASSERT(!m_outputGroupManager);
+    m_outputGroupManager = interface;
+    if (m_outputGroupManager) {
+        m_outputGroupManager->setHost(this);
+    }
+}
+
+void OutputManager::setGammaControlManager(wlr_gamma_control_manager_v1 *manager)
+{
+    m_gammaControlListenerOwner.teardown();
+    m_gammaControlListenerOwner.listeners()->add(
+        &manager->events.set_gamma, this, &OutputManager::setGamma);
+    m_gammaControlListenerOwner.listeners()->add(
+        &manager->events.destroy, this, [this](void *) {
+            m_gammaControlListenerOwner.removeListeners(&m_gammaControlListenerOwner);
+        });
+}
+
+void OutputManager::setOutputPowerManager(wlr_output_power_manager_v1 *manager)
+{
+    m_outputPowerListenerOwner.teardown();
+    m_outputPowerListenerOwner.listeners()->add(
+        &manager->events.set_mode, this, &OutputManager::setPowerMode);
+    m_outputPowerListenerOwner.listeners()->add(
+        &manager->events.destroy, this, [this](void *) {
+            m_outputPowerListenerOwner.removeListeners(&m_outputPowerListenerOwner);
+        });
+}
+
+void OutputManager::setXdgOutputManagers(WXdgOutputManager *manager,
+                                         WXdgOutputManager *xwaylandManager,
+                                         SessionManager *sessionManager)
+{
+    Q_ASSERT(!m_xwaylandOutputManager);
+
+#ifndef DISABLE_XWAYLAND
+    m_xwaylandOutputManager = xwaylandManager;
+    m_xwaylandOutputManager->setScaleOverride(1.0);
+
+    const auto isXWaylandClient = [sessionManager = QPointer(sessionManager)](WClient *client) {
+        if (!sessionManager)
+            return false;
+
+        for (const auto &session : std::as_const(sessionManager->sessions())) {
+            if (session && session->xwayland()
+                && session->xwayland()->waylandClient() == client) {
+                return true;
+            }
+        }
+        return false;
+    };
+    manager->setFilter([isXWaylandClient](WClient *client) {
+        return !isXWaylandClient(client);
+    });
+    m_xwaylandOutputManager->setFilter(isXWaylandClient);
+
+    // XWayland perceives screen geometry in physical-pixel space scaled by
+    // maxDPR so root-window and xrandr geometry match client coordinates.
+    auto updateXWaylandOutputScale = [this] {
+        m_xwaylandOutputManager->setScaleOverride(
+            m_renderWindow->effectiveDevicePixelRatio());
+    };
+    connect(m_renderWindow,
+            &WOutputRenderWindow::effectiveDevicePixelRatioChanged,
+            this,
+            updateXWaylandOutputScale);
+    updateXWaylandOutputScale();
+#else
+    Q_UNUSED(manager);
+    Q_UNUSED(xwaylandManager);
+    Q_UNUSED(sessionManager);
+#endif
+}
+
+WXdgOutputManager *OutputManager::xwaylandOutputManager() const
+{
+    return m_xwaylandOutputManager;
+}
+
+void OutputManager::processOutputAdded(WOutput *output)
+{
+    const QString outputId = Output::getOutputId(output->handle());
+    auto *outputConfig = DConfigManager::instance()->outputConfig(outputId);
+    if (outputConfig && outputConfig->uuid().isEmpty()) {
+        outputConfig->setUuid(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    }
+    allowNonDrmOutputAutoChangeMode(output);
+    Output *o = nullptr;
+    const bool isInitialOutput = !m_initialOutputScanFinished;
+    qCInfo(lcTlOutput) << "Output added" << output->name()
+                       << "id:" << outputId
+                       << "scan complete:" << m_initialOutputScanFinished
+                       << "mode:" << static_cast<int>(m_mode);
+
+    // Every output enters as a normal output; the group reconciler turns it
+    // into a mirror when a group claims it. The initial scan collects the
+    // normal outputs first and copy mode is applied once backend start has
+    // reported all outputs and the persisted groups are known.
+    o = createNormalOutput(output);
+    m_outputs.append(o);
+    const bool outputRegistered = ensureInRootContainer(o);
+    if (!outputRegistered) {
+        qCWarning(lcTlOutput) << "Failed to register output in root container" << output->name();
+    }
+    if (m_initialOutputScanFinished && outputRegistered && !output->isEnabled()) {
+        o->enable();
+    }
+    if (m_initialOutputScanFinished) {
+        onScreenAdded(o, workspaceSurfaces());
+        notifyOutputGroupsChanged();
+    }
+    // The output-management protocol must advertise an output as soon as it
+    // enters the compositor. DConfig restoration is asynchronous and may be
+    // unavailable in minimal sessions; delaying registration until it
+    // completes leaves newly bound clients with an empty head list forever.
+
+    const bool shouldDisableOutput = !m_initialOutputScanFinished;
+    if (shouldDisableOutput) {
+        WOutputStateGuard disabledState;
+        wlr_output_state_set_enabled(disabledState.get(), false);
+        if (!wlr_output_commit_state(output->handle(), disabledState.get())) {
+            qCCritical(lcTlCore) << "commit failed while disabling added output" << output->name();
+        } else if (!m_initialOutputScanFinished) {
+            qCInfo(lcTlOutput) << "Temporarily disabled output during initial scan" << output->name();
+        }
+    }
+
+    if (configurationReady(outputConfig)) {
+        if (outputConfig->isInitializeFailed()) {
+            qCWarning(lcTlConfig) << "OutputConfig initialization failed for output" << outputId
+                                  << "- using in-memory values";
+        }
+        restoreOutputConfig(output, o, isInitialOutput);
+    } else {
+        publishOutput(o);
+    }
+    // Publish physical changes through each Session's independent protocol.
+    connect(output, &WOutput::modeChanged, this, &OutputManager::configurationChanged);
+    connect(output, &WOutput::scaleChanged, this, &OutputManager::configurationChanged);
+    connect(output, &WOutput::orientationChanged, this, &OutputManager::configurationChanged);
+    connect(output, &WOutput::enabledChanged, this, &OutputManager::configurationChanged);
+    connect(output, &WOutput::positionChanged, this, &OutputManager::configurationChanged);
+    connect(output, &WOutput::adaptiveSyncEnabledChanged, this, &OutputManager::configurationChanged);
+    Q_EMIT outputsChanged();
+}
+
+void OutputManager::outputAdded(WOutput *output)
+{
+    auto *configManager = DConfigManager::instance();
+
+    auto *config = configManager->outputConfig(Output::getOutputId(output->handle()));
+    if (configurationReady(config)) {
+        processOutputAdded(output);
+        finishInitialOutputScanIfReady();
+        return;
+    }
+
+    if (m_pendingOutputs.contains(output)) {
+        return;
+    }
+
+    m_pendingOutputs.insert(output, config);
+    connect(output, &QObject::destroyed, this, [this, output] {
+        if (m_pendingOutputs.remove(output)) {
+            finishInitialOutputScanIfReady();
+        }
+    });
+
+    connect(config,
+            &OutputConfig::configInitializeSucceed,
+            this,
+            &OutputManager::continueOutputAdded,
+            Qt::SingleShotConnection);
+    connect(config,
+            &OutputConfig::configInitializeFailed,
+            this,
+            &OutputManager::continueOutputAdded,
+            Qt::SingleShotConnection);
+}
+
+void OutputManager::continueOutputAdded()
+{
+    auto *config = qobject_cast<OutputConfig *>(sender());
+    if (!config) {
+        return;
+    }
+
+    const auto outputs = m_pendingOutputs.keys(config);
+    for (auto *output : outputs) {
+        if (m_pendingOutputs.remove(output)) {
+            processOutputAdded(output);
+        }
+    }
+    finishInitialOutputScanIfReady();
+}
+
+void OutputManager::finishInitialOutputScanIfReady()
+{
+    if (m_initialOutputScanFinished || !m_backendStartFinished || !m_pendingOutputs.isEmpty()
+        || !configurationReady(m_config)) {
+        return;
+    }
+
+    m_initialOutputScanFinished = true;
+    restoreExtensionModeFromConfig();
+    if (!m_config->singleOutputId().isEmpty())
+        restoreInitialOutputConfiguration();
+    Q_EMIT configurationChanged();
+}
+
+void OutputManager::backendStarted()
+{
+    m_backendStartFinished = true;
+    finishInitialOutputScanIfReady();
+}
+
+void OutputManager::wakePoweredOffOutputs()
+{
+    for (auto *output : std::as_const(m_outputs)) {
+        auto *native = output ? output->output() : nullptr;
+        if (!native)
+            continue;
+        auto *wlrOutput = native->handle();
+        if (wlrOutput->enabled || !wlrOutput->current_mode
+            || !m_powerOffOutputs.contains(wlrOutput)) {
+            continue;
+        }
+
+        WOutputStateGuard state;
+        wlr_output_state_set_enabled(state.get(), true);
+        if (!wlr_output_commit_state(wlrOutput, state.get())) {
+            qCWarning(lcTlCore) << "Failed to wake output" << wlrOutput->name;
+            continue;
+        }
+        m_powerOffOutputs.remove(wlrOutput);
+    }
+}
+
+void OutputManager::outputRemoved(WOutput *output)
+{
+    if (m_pendingOutputs.remove(output)) {
+        finishInitialOutputScanIfReady();
+        return;
+    }
+
+    output->removeListeners(&m_outputStateListenerOwner);
+    auto index = indexOf(output);
+    Q_ASSERT(index >= 0);
+    const auto o = m_outputs.takeAt(index);
+
+    const auto &surfaces = workspaceSurfaces(o);
+    // Capture before removeFromRootContainer(): removing the output moves the
+    // primary away from it, and onScreenRemoved() must still know whether the
+    // output it is told about was the primary one.
+    const bool removedWasPrimary = m_rootContainer->primaryOutput() == o;
+    removeFromRootContainer(o);
+    const bool removedConfiguredSingleOutput = onScreenRemoved(o, surfaces, removedWasPrimary);
+    // When the seat becomes inactive (e.g. VT switch), wlroots tears down every
+    // DRM output synchronously. The restore below re-enables the remaining
+    // outputs, but no DRM commit can succeed while the session is inactive, so
+    // they stay disabled and off the layout, and layout->move() would assert.
+    // Leave them alone here; wlroots rescans and re-adds the connectors when
+    // the session becomes active again.
+    const bool backendSessionInactive =
+        m_backend && m_backend->session() && !m_backend->isSessionActive();
+    if (removedConfiguredSingleOutput && !backendSessionInactive) {
+        // Keep the unavailable output as the configured single-output target.
+        // The remaining outputs are enabled only as a temporary fallback.
+        restoreExtensionModeFromConfig();
+    }
+    // Losing a member output never dissolves its group: the effective state
+    // drops the output, and the configured state is kept so copy mode resumes
+    // when the output comes back.
+    notifyOutputGroupsChanged();
+
+    WaylandServer::instance()->wallpaperManager()->removeOutputWallpaper(output->handle());
+
+    m_powerOffOutputs.remove(output->handle());
+
+    // The windows that still point at this output are detached by ~Output(), which
+    // every deletion path runs. It matters here: workspaceSurfaces() only covers the
+    // current workspace and onScreenRemoved() re-homes them only while another
+    // output is left, so anything else would keep an ownsOutput() that dangles once
+    // the wrapper is freed.
+    delete o;
+    Q_EMIT outputsChanged();
+}
+
+OutputManager::Mode OutputManager::mode() const
+{
+    return m_mode;
+}
+
+const QList<Output *> &OutputManager::outputs() const
+{
+    return m_outputs;
+}
+
+Output *OutputManager::createNormalOutput(WAYLIB_SERVER_NAMESPACE::WOutput *output)
+{
+    Output *result = Output::create(output, ::qmlEngine(m_renderWindow), parent());
+    // NVIDIA keeps the cursor composited through the QML canvas on every
+    // renderer, including the Vulkan one, instead of using the DRM cursor plane.
+    auto *platform = WaylandServer::instance()->graphicsPlatform();
+    if (platform && platform->isNvidia()) {
+        result->outputItem()->setProperty("forceSoftwareCursor", true);
+    }
+    result->outputItem()->stackBefore(m_rootContainer);
+    removeFromRootContainer(output);
+    m_rootContainer->addOutput(result);
+    return result;
+}
+
+Output *OutputManager::createCopyOutput(WAYLIB_SERVER_NAMESPACE::WOutput *output,
+                                        Output *proxy)
+{
+    return Output::createCopy(output, proxy, ::qmlEngine(m_renderWindow), parent());
+}
+
+bool OutputManager::ensureInRootContainer(Output *output)
+{
+    if (!output || !output->output()) {
+        return false;
+    }
+
+    auto *layout = m_rootContainer->outputLayout();
+    if (!layout) {
+        return false;
+    }
+
+    const bool inRoot = m_rootContainer->outputs().contains(output);
+    const bool inLayout = layout->outputs().contains(output->output());
+    if (inRoot && inLayout) {
+        return true;
+    }
+
+    qCInfo(lcTlOutput) << "Re-registering output before applying output configuration"
+                       << output->output()->name()
+                       << "in root:" << inRoot
+                       << "in layout:" << inLayout;
+
+    if (!inRoot && inLayout) {
+        removeFromRootContainer(output->output());
+    }
+
+    if (!inRoot) {
+        m_rootContainer->addOutput(output);
+    } else if (!inLayout) {
+        layout->autoAdd(output->output());
+    }
+
+    return m_rootContainer->outputs().contains(output)
+        && layout->outputs().contains(output->output());
+}
+
+void OutputManager::removeFromRootContainer(Output *output)
+{
+    if (!output || !output->output()) {
+        return;
+    }
+
+    auto *layout = m_rootContainer->outputLayout();
+    const bool inRoot = m_rootContainer->outputs().contains(output);
+    const bool inLayout = layout && layout->outputs().contains(output->output());
+    if (!inRoot && !inLayout) {
+        return;
+    }
+
+    if (!inRoot || !inLayout) {
+        qCWarning(lcTlCore) << "Output root/layout registration is inconsistent before removal"
+                            << output->output()->name()
+                            << "in root:" << inRoot
+                            << "in layout:" << inLayout;
+        if (inRoot && !inLayout) {
+            m_rootContainer->outputModel()->removeObject(output);
+            // Same ordering rule as RootSurfaceContainer::removeOutput(): the
+            // primary must move away before the per-output containers go away,
+            // otherwise layer surfaces without an output look up the container
+            // of the output being removed.
+            m_rootContainer->movePrimaryOutputAwayFrom(output);
+            m_rootContainer->SurfaceContainer::removeOutput(output);
+        } else if (!inRoot && inLayout) {
+            layout->remove(output->output());
+        }
+        return;
+    }
+
+    m_rootContainer->removeOutput(output);
+}
+
+void OutputManager::removeFromRootContainer(WAYLIB_SERVER_NAMESPACE::WOutput *output)
+{
+    if (!output) {
+        return;
+    }
+
+    for (auto *rootOutput : std::as_const(m_rootContainer->outputs())) {
+        if (rootOutput && rootOutput->output() == output) {
+            removeFromRootContainer(rootOutput);
+            return;
+        }
+    }
+
+    auto *layout = m_rootContainer->outputLayout();
+    if (layout && layout->outputs().contains(output)) {
+        qCWarning(lcTlCore) << "Removing stale output layout entry before re-registering"
+                            << output->name();
+        layout->remove(output);
+    }
+}
+
+WAYLIB_SERVER_NAMESPACE::WOutputViewport *OutputManager::ownOutputViewport(
+    WAYLIB_SERVER_NAMESPACE::WOutput *output) const
+{
+    Output *outputObject = outputFor(output);
+    if (!outputObject || !outputObject->outputItem()) {
+        qCWarning(lcTlCore) << "Invalid output object for" << output->name();
+        return nullptr;
+    }
+
+    auto *viewport = outputObject->outputItem()->findChild<
+        WAYLIB_SERVER_NAMESPACE::WOutputViewport *>({}, Qt::FindDirectChildrenOnly);
+    if (!viewport) {
+        qCWarning(lcTlCore) << "No viewport found for output" << output->name()
+                            << "- OutputItem may not have been fully initialized";
+    }
+    return viewport;
+}
+
+bool OutputManager::testOutputState(const WAYLIB_SERVER_NAMESPACE::WOutputState &state) const
+{
+    WOutputViewport *viewport = ownOutputViewport(state.output);
+    if (!viewport) {
+        return false;
+    }
+
+    WOutputRenderWindow *renderWindow = viewport->outputRenderWindow();
+    if (!renderWindow) {
+        return false;
+    }
+    WOutputStateGuard newState;
+    wlr_output_state_set_enabled(newState.get(), state.enabled);
+    if (state.enabled) {
+        if (state.mode) {
+            wlr_output_state_set_mode(newState.get(), state.mode);
+        } else {
+            wlr_output_state_set_custom_mode(
+                newState.get(),
+                state.customModeSize.width(),
+                state.customModeSize.height(),
+                state.customModeRefresh);
+        }
+        wlr_output_state_set_adaptive_sync_enabled(
+            newState.get(), state.adaptiveSyncEnabled);
+        wlr_output_state_set_transform(
+            newState.get(), static_cast<wl_output_transform>(state.transform));
+        wlr_output_state_set_scale(newState.get(), state.scale);
+    }
+    return wlr_output_test_state(state.output->handle(), newState.get());
+}
+
+QList<SurfaceWrapper *> OutputManager::workspaceSurfaces(Output *filterOutput) const
+{
+    QList<SurfaceWrapper *> surfaces;
+    auto *workspace = WaylandServer::instance()->workspace();
+    WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow::paintOrderItemList(
+        workspace,
+        [&surfaces, filterOutput, workspace](QQuickItem *item) -> bool {
+            auto *surfaceWrapper = qobject_cast<SurfaceWrapper *>(item);
+            if (surfaceWrapper
+                && surfaceWrapper->showOnWorkspace(workspace->current()->id())
+                && (!filterOutput || surfaceWrapper->ownsOutput() == filterOutput)) {
+                surfaces.append(surfaceWrapper);
+                return true;
+            }
+            return false;
+        });
+    return surfaces;
+}
+
+void OutputManager::moveSurfaces(const QList<SurfaceWrapper *> &surfaces,
+                                 Output *targetOutput,
+                                 Output *sourceOutput)
+{
+    m_rootContainer->moveSurfacesToOutput(surfaces, targetOutput, sourceOutput);
+}
+
+void OutputManager::saveCurrentConfig(Output *output)
+{
+    if (!output) {
+        return;
+    }
+
+    auto *outputConfig = output->config();
+    if (!configurationReady(outputConfig)) {
+        return;
+    }
+    if (!output->output() || !output->output()->handle()->current_mode) {
+        return;
+    }
+
+    auto *wlrOutput = output->output()->handle();
+    auto *currentMode = wlrOutput->current_mode;
+    outputConfig->setWidth(currentMode->width);
+    outputConfig->setHeight(currentMode->height);
+    outputConfig->setRefresh(currentMode->refresh);
+    outputConfig->setTransform(wlrOutput->transform);
+    outputConfig->setScale(wlrOutput->scale);
+    outputConfig->setAdaptiveSyncEnabled(
+        wlrOutput->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
+
+    if (auto *layout = output->output()->layout()) {
+        if (auto *layoutOutput = wlr_output_layout_get(layout->handle(), wlrOutput)) {
+            outputConfig->setX(layoutOutput->x);
+            outputConfig->setY(layoutOutput->y);
+        }
+    }
+}
+
+void OutputManager::publishOutput(Output *outputObject)
+{
+    if (!outputObject) {
+        return;
+    }
+
+    if (auto *wallpaper = WaylandServer::instance()->wallpaperManager())
+        wallpaper->ensureWallpaperConfigForOutput(outputObject);
+}
+
+void OutputManager::restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output,
+                                        Output *outputObject,
+                                        bool isInitialOutput)
+{
+    QPointer<Output> guardedOutput(outputObject);
+    auto publish = qScopeGuard([this, guardedOutput] {
+        publishOutput(guardedOutput);
+    });
+    if (!outputObject || m_mode == Mode::Copy) {
+        return;
+    }
+
+    // Only the initial backend scan restores saved geometry. A hot-plugged
+    // output keeps outputLayout's auto-added position, while its mode,
+    // transform, scale, brightness, and color temperature are restored.
+    if (!isInitialOutput) {
+        const bool restoreAsExtensionOutput =
+            m_mode == Mode::Extension
+            && m_config->singleOutputId().isEmpty();
+        if (restoreAsExtensionOutput && !output->isEnabled()) {
+            outputObject->enable();
+        }
+    }
+
+    const QString singleOutputId = m_config->singleOutputId();
+    if (!singleOutputId.isEmpty()
+        && outputObject->getOutputId() != singleOutputId) {
+        if (output->isEnabled()) {
+            WOutputStateGuard disabledState;
+            wlr_output_state_set_enabled(disabledState.get(), false);
+            if (!wlr_output_commit_state(output->handle(), disabledState.get())) {
+                qCCritical(lcTlOutput)
+                    << "Failed to disable non-selected output while restoring single-output display"
+                    << output->name();
+                return;
+            }
+        }
+        if (auto *layout = m_rootContainer->outputLayout();
+            layout && layout->outputs().contains(output)) {
+            layout->remove(output);
+        }
+        qCInfo(lcTlOutput) << "Disabled non-selected output while restoring single-output display"
+                           << output->name()
+                           << "selected output id:" << singleOutputId;
+        return;
+    }
+
+    auto restoreColorConfig = qScopeGuard([guardedOutput] {
+        if (guardedOutput && guardedOutput->output() && guardedOutput->output()->isEnabled()) {
+            guardedOutput->applyOutputColorConfig();
+        }
+    });
+
+    auto *config = outputObject->config();
+    const QString outputId = outputObject->getOutputId();
+    const QString primaryOutputId = m_config->primaryOutputId();
+    if (primaryOutputId == outputId) {
+        m_rootContainer->setPrimaryOutput(outputObject);
+    } else if (m_rootContainer->primaryOutput()
+               && m_rootContainer->primaryOutput()->output()
+               && !m_rootContainer->primaryOutput()->output()->isEnabled()
+               && !currentPrimaryMatchesId(m_rootContainer, primaryOutputId)) {
+        m_rootContainer->setPrimaryOutput(outputObject);
+    }
+
+    if (!hasSavedOutputState(config)) {
+        if (!output->isEnabled()) {
+            outputObject->enable();
+        }
+        return;
+    }
+
+    const int width = static_cast<int>(config->width());
+    const int height = static_cast<int>(config->height());
+    int refresh = static_cast<int>(config->refresh());
+    // A scale-only protocol change may have persisted a custom mode without a
+    // refresh; reuse the rate the output is actually running at.
+    if (refresh <= 0) {
+        auto *wlrOutput = output->handle();
+        if (wlrOutput->current_mode) {
+            refresh = wlrOutput->current_mode->refresh;
+        } else if (auto *mode = closestOutputMode(output, width, height, 0)) {
+            refresh = mode->refresh;
+        } else if (wlrOutput->refresh > 0) {
+            refresh = wlrOutput->refresh;
+        }
+    }
+    const double scale = config->scale();
+    const qlonglong transform = config->transform();
+    if (width <= 0 || height <= 0 || refresh <= 0 || scale <= 0.0) {
+        qCWarning(lcTlCore) << "Ignoring invalid output dconfig for" << output->name()
+                            << "width:" << width
+                            << "height:" << height
+                            << "refresh:" << refresh
+                            << "scale:" << scale;
+        return;
+    }
+    if (transform < WL_OUTPUT_TRANSFORM_NORMAL || transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+        qCWarning(lcTlCore) << "Ignoring invalid output dconfig for" << output->name()
+                            << "transform:" << transform;
+        return;
+    }
+
+    if (auto *layout = m_rootContainer->outputLayout()) {
+        layout->move(output, QPoint(static_cast<int>(config->x()), static_cast<int>(config->y())));
+    }
+
+    if (!stageOutputConfig(outputObject,
+                           width,
+                           height,
+                           refresh,
+                           transform,
+                           scale,
+                           config->adaptiveSyncEnabled())) {
+        qCCritical(lcTlCore) << "commit failed on output" << output->name();
+        return;
+    }
+
+    // Store what was staged. Reading the values back from the output here
+    // would still see the previous commit, because the helper commits on the
+    // next frame, and would overwrite the user's settings with stale ones.
+    config->setWidth(width);
+    config->setHeight(height);
+    config->setRefresh(refresh);
+    config->setTransform(static_cast<int>(transform));
+    config->setScale(scale);
+}
+
+int OutputManager::indexOf(WAYLIB_SERVER_NAMESPACE::WOutput *output) const
+{
+    for (int i = 0; i < m_outputs.size(); ++i) {
+        if (m_outputs.at(i)->output() == output) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+Output *OutputManager::outputFor(WAYLIB_SERVER_NAMESPACE::WOutput *output) const
+{
+    for (auto *candidate : std::as_const(m_outputs)) {
+        if (candidate->output() == output) {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+Output *OutputManager::findOutputByName(const QString &name) const
+{
+    for (auto *output : std::as_const(m_outputs)) {
+        if (output && output->output() && output->output()->name() == name) {
+            return output;
+        }
+    }
+    return nullptr;
+}
+
+Output *OutputManager::findOutputById(const QString &id) const
+{
+    for (auto *output : std::as_const(m_outputs)) {
+        if (output && output->output() && output->getOutputId() == id) {
+            return output;
+        }
+    }
+    return nullptr;
+}
+
+void OutputManager::requestAdditionalOutputs()
+{
+    if (wlr_backend_is_multi(m_backend->handle())) {
+        wlr_multi_for_each_backend(
+            m_backend->handle(),
+            [](wlr_backend *backend, void *) {
+                if (wlr_backend_is_x11(backend)) {
+                    wlr_x11_output_create(backend);
+                } else if (wlr_backend_is_wl(backend)) {
+                    wlr_wl_output_create(backend);
+                }
+            },
+            nullptr);
+    }
+}
+
+void OutputManager::applyMode(Mode mode)
+{
+    if (!m_outputGroupManager) {
+        return;
+    }
+
+    // The menu bar toggle keeps working, but copy mode is driven by the output
+    // group protocol: it creates one group with the primary output as source
+    // and every other output as a mirror. Only the group this entry point
+    // created is dissolved again, so groups configured by other clients (the
+    // display settings panel) are left alone.
+    // Read the uuid before dissolving: dissolving may replace output objects.
+    const QString primaryUuid = m_rootContainer->primaryOutput()
+        ? m_rootContainer->primaryOutput()->uuid()
+        : QString();
+
+    if (!m_menuBarGroupName.isEmpty()) {
+        m_outputGroupManager->dissolveGroup(m_menuBarGroupName);
+        m_menuBarGroupName.clear();
+    }
+
+    if (mode != Mode::Copy || primaryUuid.isEmpty()) {
+        return;
+    }
+
+    QStringList mirrorUuids;
+    for (auto *output : std::as_const(m_outputs)) {
+        if (output && output->uuid() != primaryUuid && !output->uuid().isEmpty()) {
+            mirrorUuids.append(output->uuid());
+        }
+    }
+    m_menuBarGroupName = m_outputGroupManager->createGroup(primaryUuid, mirrorUuids);
+}
+
+void OutputManager::allowNonDrmOutputAutoChangeMode(
+    WAYLIB_SERVER_NAMESPACE::WOutput *output)
+{
+    output->listeners(&m_outputStateListenerOwner)->add(
+        &output->handle()->events.request_state,
+        this,
+        [output](wlr_output_event_request_state *newState) {
+            if (newState->state->committed & WLR_OUTPUT_STATE_MODE) {
+                if (!wlr_output_commit_state(output->handle(), newState->state)) {
+                    qCCritical(lcTlCore, "commit failed on output %s", output->handle()->name);
+                }
+            }
+        });
+}
+
+Output *OutputManager::outputAtCursor() const
+{
+    const QPoint cursorPosition = QCursor::pos();
+    for (auto *output : std::as_const(m_outputs)) {
+        const QRectF geometry(output->outputItem()->position(), output->outputItem()->size());
+        if (geometry.contains(cursorPosition)) {
+            return output;
+        }
+    }
+    return m_rootContainer->primaryOutput();
+}
+
+void OutputManager::enableAllOutputs()
+{
+    for (auto *output : std::as_const(m_outputs)) {
+        if (!output || !output->output()) {
+            continue;
+        }
+
+        WOutputStateGuard state;
+        wlr_output_state_set_enabled(state.get(), true);
+        const bool ok = wlr_output_commit_state(output->output()->handle(), state.get());
+        if (!ok) {
+            qCWarning(lcTlOutput) << "Failed to enable output" << output->output()->name();
+            continue;
+        }
+
+        if (auto *layout = m_rootContainer->outputLayout();
+            layout && !layout->outputs().contains(output->output())) {
+            layout->autoAdd(output->output());
+        }
+    }
+}
+
+bool OutputManager::isOutputAvailable(const QString &uuid) const
+{
+    Output *output = findOutputByUuid(uuid);
+    return output && output->output() && output->output()->isEnabled();
+}
+
+QList<OutputGroupMemberInfo> OutputManager::outputGroupMembers() const
+{
+    QList<OutputGroupMemberInfo> members;
+    for (auto *output : std::as_const(m_outputs)) {
+        if (!output || !output->output()) {
+            continue;
+        }
+        // Use loaded values or the in-memory defaults once initialization finishes.
+        auto *config = output->config();
+        if (!configurationReady(config)) {
+            continue;
+        }
+        const QString uuid = config->uuid();
+        if (uuid.isEmpty()) {
+            // The uuid is assigned from the loaded configuration, so an empty
+            // one means the record is not usable yet.
+            continue;
+        }
+        // The overlay carries the last write for this output; the DConfig
+        // cache can still hold an older value until the worker echoes it
+        // back (which may land out of order).
+        if (auto it = m_groupMembership.constFind(uuid); it != m_groupMembership.cend()) {
+            members.append(it.value());
+        } else {
+            members.append({ uuid, config->groupName(), config->joinTime(), config->lastSetSourceTime() });
+        }
+    }
+    return members;
+}
+
+void OutputManager::writeOutputGroupMembership(const QString &uuid,
+                                               const QString &groupName,
+                                               qlonglong joinTime,
+                                               qlonglong lastSetSourceTime)
+{
+    Output *output = findOutputByUuid(uuid);
+    if (!output || !output->output()) {
+        qCWarning(lcTlOutput) << "Cannot persist output group membership of unknown output" << uuid
+                              << "group:" << groupName;
+        return;
+    }
+    auto *config = output->config();
+    if (!configurationReady(config)) {
+        qCWarning(lcTlOutput) << "Cannot persist output group membership before the output"
+                              << "configuration initialization finishes, uuid:" << uuid
+                              << "group:" << groupName;
+        return;
+    }
+    config->setGroupName(groupName);
+    config->setJoinTime(joinTime);
+    config->setLastSetSourceTime(lastSetSourceTime);
+    m_groupMembership.insert(uuid, { uuid, groupName, joinTime, lastSetSourceTime });
+}
+
+Output *OutputManager::findOutputByUuid(const QString &uuid) const
+{
+    if (uuid.isEmpty()) {
+        return nullptr;
+    }
+
+    for (auto *output : std::as_const(m_outputs)) {
+        if (output && output->output() && output->uuid() == uuid) {
+            return output;
+        }
+    }
+    return nullptr;
+}
+
+void OutputManager::notifyOutputGroupsChanged()
+{
+    if (!m_outputGroupManager) {
+        return;
+    }
+
+    // Availability changes are reported by the protocol owner, which then asks
+    // us to apply the resulting effective group state.
+    QMetaObject::invokeMethod(
+        this,
+        [this] {
+            if (m_outputGroupManager) {
+                m_outputGroupManager->notifyOutputAvailabilityChanged();
+            }
+        },
+        Qt::QueuedConnection);
+}
+
+void OutputManager::deactivateGroupMirrors()
+{
+    for (int i = 0; i < m_outputs.size(); ++i)
+        convertMirrorToNormal(i);
+}
+
+// Turns the mirror at INDEX back into a normal output. The replacement is
+// created synchronously (not deleteLater) on purpose: the mirror and its
+// replacement share one WOutputViewport, and the mirror's hardware layers stay
+// attached to it until the old object is gone, which makes waylib assert when
+// the new item re-attaches them. Disable first, so the layers are detached
+// while the mirror still owns the viewport.
+Output *OutputManager::convertMirrorToNormal(int index)
+{
+    if (index < 0 || index >= m_outputs.size()) {
+        return nullptr;
+    }
+
+    Output *output = m_outputs.at(index);
+    if (!output || !output->output() || output->isSource()) {
+        return output;
+    }
+
+    auto *woutput = output->output();
+    const bool wasEnabled = woutput->isEnabled();
+    if (wasEnabled) {
+        WOutputStateGuard disabledState;
+        wlr_output_state_set_enabled(disabledState.get(), false);
+        if (!wlr_output_commit_state(woutput->handle(), disabledState.get())) {
+            qCWarning(lcTlOutput) << "Failed to disable output before leaving copy mode"
+                                  << woutput->name();
+        }
+    }
+
+    // Leaving the container drops the layout entry and creating the normal
+    // output puts it back at an automatic position. Restore the configured one
+    // before the state is saved, otherwise copy mode would rewrite the
+    // arrangement the user made for that output.
+    auto *config = output->config();
+    const bool hasSavedPosition = configurationReady(config)
+        && (!config->xIsDefaultValue() || !config->yIsDefaultValue());
+    const QPoint savedPosition(static_cast<int>(hasSavedPosition ? config->x() : 0),
+                               static_cast<int>(hasSavedPosition ? config->y() : 0));
+
+    removeFromRootContainer(output);
+    m_outputs.removeAt(index);
+    // The mirror is destroyed synchronously below; its destructor detaches every
+    // window that still points at it.
+    delete output;
+
+    Output *replacement = createNormalOutput(woutput);
+    // Keep the enabled state the output had: an output switched off by DPMS or
+    // by single-output display must not be woken up again by leaving copy mode.
+    if (wasEnabled) {
+        replacement->enable();
+    }
+    if (hasSavedPosition) {
+        if (auto *layout = m_rootContainer->outputLayout();
+            layout && layout->outputs().contains(woutput)) {
+            layout->move(woutput, savedPosition);
+        }
+    }
+    saveCurrentConfig(replacement);
+    m_outputs.insert(index, replacement);
+    return replacement;
+}
+
+// Reconciles the Output objects with the effective state of every output
+// group: a group source is a normal output, its effective mirrors are copy
+// outputs of that source. Outputs no group claims stay normal extension
+// outputs.
+//
+// Known deviation from the XML: mirror outputs still expose a wl_output while
+// copy mode is engaged. The protocol describes the source as the only output
+// exposing a wl_output; that behaviour is tracked separately and is not part of
+// this change.
+void OutputManager::applyOutputGroups()
+{
+    if (!m_outputGroupManager) {
+        return;
+    }
+    if (m_applyingOutputGroups) {
+        // A request that arrives while a reconcile is running must not be
+        // dropped: it may be based on an effective state this pass did not see.
+        m_groupsDirty = true;
+        return;
+    }
+    if (m_pendingOutputConfig.config || m_inFlightOutputCommits > 0) {
+        // An output configuration is being applied: its commit jobs hold the
+        // viewports of the outputs that were just converted back to normal.
+        // Rebuilding them now would destroy those helpers and lose the jobs,
+        // so re-apply once the last job finished.
+        m_groupsDirty = true;
+        return;
+    }
+    m_applyingOutputGroups = true;
+    const QScopeGuard resetGuard([this] { m_applyingOutputGroups = false; });
+
+    const auto groups = m_outputGroupManager->effectiveGroups();
+    QHash<QString, QString> desiredMirrors; // mirror uuid -> source uuid
+    QStringList desiredSources;
+    for (const auto &group : std::as_const(groups)) {
+        if (group.sourceUuid.isEmpty()) {
+            continue;
+        }
+        desiredSources.append(group.sourceUuid);
+        for (const auto &mirrorUuid : std::as_const(group.mirrorUuids)) {
+            desiredMirrors.insert(mirrorUuid, group.sourceUuid);
+        }
+    }
+
+    // Group sources are always available (the protocol filtered them), make
+    // sure they are enabled and present in the layout.
+    for (const auto &uuid : std::as_const(desiredSources)) {
+        Output *source = findOutputByUuid(uuid);
+        if (!source || !source->output()) {
+            continue;
+        }
+        if (!source->output()->isEnabled()) {
+            source->enable();
+        }
+        if (auto *layout = m_rootContainer->outputLayout();
+            source->output()->isEnabled()
+            && layout
+            && !layout->outputs().contains(source->output())) {
+            layout->autoAdd(source->output());
+        }
+    }
+
+    // First turn every output that should not be a mirror into a normal output,
+    // so that a mirror can never keep a proxy that is about to be recreated.
+    for (int i = 0; i < m_outputs.size(); ++i) {
+        Output *output = m_outputs.at(i);
+        if (!output || !output->output()) {
+            continue;
+        }
+
+        const auto mirrorIt = desiredMirrors.constFind(output->uuid());
+        if (!output->isSource()) {
+            Output *desiredSource = mirrorIt == desiredMirrors.cend()
+                ? nullptr
+                : findOutputByUuid(mirrorIt.value());
+            if (desiredSource && output->proxyOutput() == desiredSource) {
+                continue;
+            }
+
+            convertMirrorToNormal(i);
+        }
+    }
+
+    // Then create a copy output for every effective mirror. Mirrors that pass A
+    // already kept are not touched again.
+    for (int i = 0; i < m_outputs.size(); ++i) {
+        Output *output = m_outputs.at(i);
+        if (!output || !output->output() || !output->isSource()) {
+            continue;
+        }
+
+        const auto mirrorIt = desiredMirrors.constFind(output->uuid());
+        if (mirrorIt == desiredMirrors.cend()) {
+            continue;
+        }
+
+        Output *source = findOutputByUuid(mirrorIt.value());
+        if (!source) {
+            continue;
+        }
+
+        removeFromRootContainer(output);
+        Output *replacement = createCopyOutput(output->output(), source);
+        m_outputs.replace(i, replacement);
+        // The mirror's viewport may already have re-registered the output in
+        // the layout while the QML item was created.
+        if (!ensureInRootContainer(replacement)) {
+            qCWarning(lcTlOutput) << "Failed to register mirror output" << output->uuid();
+        }
+        replacement->enable();
+        // The wrapper left every container but still owns the windows of this
+        // screen. Hand them to the source the mirror shows before deleteLater()
+        // frees the output they point at. The list is copied because
+        // setOwnsOutput() removes each surface from the wrapper's own list.
+        const auto owned = output->surfaces();
+        m_rootContainer->moveSurfacesToOutput(owned, source, output);
+        output->deleteLater();
+    }
+
+    // A mirror can never be the primary output. The pointer is guarded because
+    // the loops above replace output objects and the container may still hold
+    // the one it removed.
+    QPointer<Output> primary = m_rootContainer->primaryOutput();
+    if (!primary || !m_outputs.contains(primary) || !primary->isSource()) {
+        const auto surfaces = primary ? workspaceSurfaces(primary) : QList<SurfaceWrapper *>();
+        Output *fallback = findOutputByUuid(desiredSources.value(0));
+        if (!fallback) {
+            for (auto *candidate : std::as_const(m_outputs)) {
+                if (candidate && candidate->isSource()) {
+                    fallback = candidate;
+                    break;
+                }
+            }
+        }
+        if (fallback) {
+            m_rootContainer->setPrimaryOutput(fallback);
+            if (!surfaces.isEmpty()) {
+                moveSurfaces(surfaces, fallback, primary);
+            }
+        }
+    }
+
+    bool copyActive = false;
+    for (const auto &group : std::as_const(groups)) {
+        if (!group.sourceUuid.isEmpty() && !group.mirrorUuids.isEmpty()) {
+            copyActive = true;
+            break;
+        }
+    }
+
+    const Mode newMode = copyActive ? Mode::Copy : Mode::Extension;
+    if (m_mode != newMode) {
+        m_mode = newMode;
+        Q_EMIT modeChanged();
+    }
+
+    // A reconcile requested while this pass was running is re-run now instead
+    // of being lost. The notification is queued, so the pass flag is already
+    // cleared when it arrives.
+    if (m_groupsDirty) {
+        m_groupsDirty = false;
+        notifyOutputGroupsChanged();
+    }
+}
+
+void OutputManager::restoreExtensionModeFromConfig()
+{
+    if (m_outputs.isEmpty()) {
+        return;
+    }
+
+    // Restore the available outputs without changing the saved single-output selection.
+    // The connected outputs may only represent a temporary topology.
+    m_mode = Mode::Extension;
+    Q_EMIT modeChanged();
+
+    for (auto *outputObject : std::as_const(m_outputs)) {
+        if (!outputObject || !outputObject->output()) {
+            continue;
+        }
+
+        outputObject->enable();
+        if (auto *layout = m_rootContainer->outputLayout();
+            outputObject->output()->isEnabled()
+            && layout
+            && !layout->outputs().contains(outputObject->output())) {
+            layout->autoAdd(outputObject->output());
+        }
+
+        if (configurationReady(outputObject->config())) {
+            restoreExtensionOutput(outputObject);
+        }
+    }
+
+    Output *primaryOutput = findOutputById(m_config->primaryOutputId());
+    if (!primaryOutput) {
+        primaryOutput = m_outputs.constFirst();
+    }
+    m_rootContainer->setPrimaryOutput(primaryOutput);
+    const auto surfaces = workspaceSurfaces();
+    if (!surfaces.isEmpty()) {
+        moveSurfaces(surfaces, primaryOutput, nullptr);
+    }
+}
+
+void OutputManager::restoreExtensionOutput(Output *outputObject)
+{
+    if (!outputObject || !outputObject->output()
+        || !m_outputs.contains(outputObject)) {
+        return;
+    }
+
+    auto *output = outputObject->output();
+    auto *config = outputObject->config();
+    const bool saved = hasSavedOutputState(config);
+    const auto *preferred = wlr_output_preferred_mode(output->handle());
+    const int width = saved ? static_cast<int>(config->width())
+                            : (preferred ? preferred->width : output->handle()->width);
+    const int height = saved ? static_cast<int>(config->height())
+                             : (preferred ? preferred->height : output->handle()->height);
+    const int refresh = saved ? static_cast<int>(config->refresh())
+                              : (preferred ? preferred->refresh : output->handle()->refresh);
+    const double scale = config->scale();
+    const qlonglong transform = config->transform();
+    if (width <= 0 || height <= 0 || refresh <= 0 || scale <= 0.0
+        || transform < WL_OUTPUT_TRANSFORM_NORMAL
+        || transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+        qCWarning(lcTlOutput) << "Ignoring invalid saved extension state for"
+                              << output->name();
+        return;
+    }
+
+    if (auto *layout = m_rootContainer->outputLayout()) {
+        const QPoint position = saved
+            ? QPoint(static_cast<int>(config->x()), static_cast<int>(config->y()))
+            : (m_session ? m_session->outputManager()->defaultPosition(outputObject).toPoint() : QPoint());
+        layout->move(output, position);
+    }
+
+    if (!stageOutputConfig(outputObject,
+                           width,
+                           height,
+                           refresh,
+                           transform,
+                           scale,
+                           config->adaptiveSyncEnabled())) {
+        qCCritical(lcTlOutput) << "Failed to restore extension state for"
+                               << output->name();
+        return;
+    }
+    // stageOutputConfig() stages the state and resizes the item/viewport,
+    // including the viewport rotation, before the commit frame is rendered.
+}
+
+void OutputManager::restoreInitialOutputConfiguration()
+{
+    const QString singleOutputId = m_config->singleOutputId();
+    if (!singleOutputId.isEmpty() && findOutputById(singleOutputId)) {
+        restoreConfiguredSingleOutput(workspaceSurfaces(), true);
+    } else {
+        if (!singleOutputId.isEmpty()) {
+            clearSingleOutputConfig();
+        }
+
+        restoreExtensionModeFromConfig();
+        restorePrimaryOutput();
+    }
+
+    // Persisted output groups come from the output group protocol; applying
+    // them here restores copy mode for every configured group.
+    notifyOutputGroupsChanged();
+}
+
+void OutputManager::setGamma(wlr_gamma_control_manager_v1_set_gamma_event *event)
+{
+    auto *output = event->output;
+    size_t rampSize = 0;
+    uint16_t *red = nullptr;
+    uint16_t *green = nullptr;
+    uint16_t *blue = nullptr;
+    wlr_gamma_control_v1 *gammaControl = event->control;
+    if (gammaControl) {
+        rampSize = gammaControl->ramp_size;
+        red = gammaControl->table;
+        green = gammaControl->table + gammaControl->ramp_size;
+        blue = gammaControl->table + 2 * gammaControl->ramp_size;
+    }
+
+    WOutputStateGuard state;
+    wlr_color_transform *colorTransform = nullptr;
+    if (gammaControl) {
+        colorTransform = wlr_color_transform_init_lut_3x1d(
+            rampSize, red, green, blue);
+        if (!colorTransform) {
+            qCWarning(lcTlCore) << "Failed to create color transform for gamma LUT!";
+            wlr_gamma_control_v1_send_failed_and_destroy(gammaControl);
+            return;
+        }
+    }
+    wlr_output_state_set_color_transform(state.get(), colorTransform);
+    wlr_color_transform_unref(colorTransform);
+    if (!wlr_output_commit_state(output, state.get())) {
+        qCCritical(lcTlCore, "commit failed on output  %s", output->name);
+        qCWarning(lcTlCore) << "Failed to set gamma lut!";
+        wlr_gamma_control_v1_send_failed_and_destroy(gammaControl);
+    }
+}
+
+void OutputManager::setPowerMode(wlr_output_power_v1_set_mode_event *event)
+{
+    auto *output = event->output;
+    WOutputStateGuard state;
+
+    switch (event->mode) {
+    case ZWLR_OUTPUT_POWER_V1_MODE_OFF:
+        if (m_powerOffOutputs.contains(output) || !output->enabled) {
+            return;
+        }
+        wlr_output_state_set_enabled(state.get(), false);
+        if (!wlr_output_commit_state(output, state.get())) {
+            qCCritical(lcTlCore, "commit failed on output %s", output->name);
+            return;
+        }
+        m_powerOffOutputs.insert(output);
+        break;
+    case ZWLR_OUTPUT_POWER_V1_MODE_ON:
+        if (!m_powerOffOutputs.remove(output)) {
+            return;
+        }
+        wlr_output_state_set_enabled(state.get(), true);
+        if (!wlr_output_commit_state(output, state.get())) {
+            qCCritical(lcTlCore, "commit failed on output %s", output->name);
+            m_powerOffOutputs.insert(output);
+        }
+        break;
+    }
+
+    notifyOutputGroupsChanged();
+}
+
+void OutputManager::testOrApplyConfiguration(WOutputManagerV1 *protocol,
+                                             wlr_output_configuration_v1 *config,
+                                             bool onlyTest)
+{
+    QList<WOutputState> states = protocol->stateListPending(config);
+
+    const auto enabledOutputCount = std::count_if(
+        states.cbegin(), states.cend(), [](const WOutputState &state) { return state.enabled; });
+    const bool allEnabledOutputsOverlap = enabledOutputCount > 1
+        && std::all_of(states.cbegin(), states.cend(), [](const WOutputState &state) {
+               return !state.enabled || (state.x == 0 && state.y == 0);
+           });
+    const auto currentlyEnabledOutputCount = std::count_if(
+        states.cbegin(), states.cend(), [](const WOutputState &state) {
+            return state.output->isEnabled();
+        });
+    const bool expandingFromSingleOutput =
+        currentlyEnabledOutputCount == 1 && enabledOutputCount > 1;
+
+    if (m_mode == Mode::Extension
+        && (allEnabledOutputsOverlap || expandingFromSingleOutput)) {
+        QList<WOutputState> restoredStates = states;
+        bool configsValid = true;
+        bool hasNonZeroPosition = false;
+
+        for (auto &state : restoredStates) {
+            if (!state.enabled) {
+                continue;
+            }
+
+            Output *output = outputFor(state.output);
+            OutputConfig *outputConfig = output ? output->config() : nullptr;
+            if (!configurationReady(outputConfig)
+                || !hasSavedOutputState(outputConfig)) {
+                configsValid = false;
+                break;
+            }
+
+            const int width = static_cast<int>(outputConfig->width());
+            const int height = static_cast<int>(outputConfig->height());
+            const int refresh = static_cast<int>(outputConfig->refresh());
+            if (width <= 0 || height <= 0 || refresh <= 0) {
+                configsValid = false;
+                break;
+            }
+
+            state.x = static_cast<int32_t>(outputConfig->x());
+            state.y = static_cast<int32_t>(outputConfig->y());
+            hasNonZeroPosition |= state.x != 0 || state.y != 0;
+            state.mode = closestOutputMode(state.output, width, height, refresh);
+            if (!state.mode) {
+                configsValid = false;
+                break;
+            }
+        }
+
+        if (configsValid && hasNonZeroPosition) {
+            states = std::move(restoredStates);
+        }
+    }
+
+    if (onlyTest) {
+        for (const auto &state : std::as_const(states)) {
+            if (!testOutputState(state)) {
+                protocol->sendTestResult(config, false);
+                return;
+            }
+        }
+        protocol->sendTestResult(config, true);
+        return;
+    }
+
+    if (m_pendingOutputConfig.config) {
+        if (m_pendingOutputConfig.protocol)
+            m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config, false);
+    }
+
+    // Pre-check the whole configuration before mutating any output, so a single
+    // failure rejects the entire configuration instead of leaving outputs
+    // half-applied.
+    // TODO: wlr_output_test_state() is a per-head probe and cannot catch
+    // cross-head constraints (CRTC/bandwidth). Move to a backend-level atomic
+    // multi-head test+commit once waylib exposes an equivalent of
+    // wlr_output_swapchain_manager_prepare()/wlr_backend_commit(), mirroring
+    // sway's apply_resolved_output_configs().
+    for (const auto &state : std::as_const(states)) {
+        if (!testOutputState(state)) {
+            qCWarning(lcTlOutput)
+                << "Rejecting output configuration; pre-apply test failed for output"
+                << state.output->name();
+            protocol->sendResult(config, false);
+            return;
+        }
+    }
+
+    m_pendingOutputConfig.config = config;
+    m_pendingOutputConfig.protocol = protocol;
+    m_pendingOutputConfig.owner = m_session;
+    m_pendingOutputConfig.states = states;
+    m_pendingOutputConfig.pendingCommits = 0;
+    m_pendingOutputConfig.allSuccess = true;
+
+    // render(viewport, true) commits the scheduled job right away, so all jobs
+    // are registered first (see the render pass at the end of this function):
+    // a synchronous finish of the first output would otherwise answer the
+    // client while later heads still have no job, swallowing their failures.
+    QList<WOutputViewport *> viewportsToRender;
+
+    if (m_initialOutputScanFinished && !m_config->singleOutputId().isEmpty()) {
+        const QString singleOutputId = m_config->singleOutputId();
+        for (const auto &state : std::as_const(states)) {
+            if (state.enabled && !state.output->isEnabled()) {
+                Output *output = outputFor(state.output);
+                if (output && output->getOutputId() != singleOutputId) {
+                    clearSingleOutputConfig();
+                    enableAllOutputs();
+                    break;
+                }
+            }
+        }
+    }
+
+    // The output-management protocol configures the outputs itself, so copy
+    // mode is torn down here and restored from the groups once the commit
+    // finished (see onOutputCommitFinished). The reconcile also runs on every
+    // error path below, so the protocol state can never claim a mirror that is
+    // not rendered anymore.
+    const QScopeGuard reconcileOnExit([this] { notifyOutputGroupsChanged(); });
+
+    deactivateGroupMirrors();
+
+    for (const auto &state : std::as_const(states)) {
+        Output *outputObject = outputFor(state.output);
+        if (!outputObject) {
+            continue;
+        }
+        if (!state.enabled && state.output->isEnabled()) {
+            onScreenDisabled(outputObject, workspaceSurfaces(outputObject));
+        }
+    }
+
+    // Commit in two phases: enable first, then disable, so the layout never
+    // passes through a state where no output is enabled mid-transition.
+    QList<WOutputState> orderedStates = states;
+    std::stable_partition(orderedStates.begin(), orderedStates.end(),
+                          [](const WOutputState &state) { return state.enabled; });
+
+    for (const auto &state : std::as_const(orderedStates)) {
+        Output *output = outputFor(state.output);
+        if (!output) {
+            continue;
+        }
+
+        WOutputViewport *viewport = ownOutputViewport(state.output);
+        if (!viewport) {
+            answerPendingConfiguration(false);
+            return;
+        }
+
+        WOutputRenderWindow *renderWindow = viewport->outputRenderWindow();
+        if (!renderWindow) {
+            qCWarning(lcTlCore) << "No renderWindow for output" << state.output->name();
+            answerPendingConfiguration(false);
+            return;
+        }
+
+        if (state.enabled) {
+            auto *layout = m_rootContainer->outputLayout();
+            if (!layout || !m_rootContainer->outputs().contains(output)) {
+                qCWarning(lcTlCore)
+                    << "Cannot apply enabled output configuration; output is not in root container"
+                    << state.output->name();
+                answerPendingConfiguration(false);
+                return;
+            }
+        }
+
+        auto outputHelper = renderWindow->getOutputHelper(viewport);
+        if (!outputHelper) {
+            qCWarning(lcTlCore) << "No output helper for viewport" << viewport;
+            answerPendingConfiguration(false);
+            return;
+        }
+
+        WOutputHelper::ExtraState extraState;
+        wlr_output_state_set_enabled(extraState.get(), state.enabled);
+        if (state.enabled) {
+            if (state.mode) {
+                wlr_output_state_set_mode(extraState.get(), state.mode);
+            } else {
+                wlr_output_state_set_custom_mode(
+                    extraState.get(),
+                    state.customModeSize.width(),
+                    state.customModeSize.height(),
+                    state.customModeRefresh);
+            }
+            wlr_output_state_set_scale(extraState.get(), state.scale);
+            // The transform is committed by the rotation animation at its
+            // halfway point, together with the viewport rotation.
+            wlr_output_state_set_adaptive_sync_enabled(
+                extraState.get(), state.adaptiveSyncEnabled);
+        }
+
+        if (!outputHelper->setExtraState(extraState)) {
+            qCWarning(lcTlCore) << "Failed to set extra state for output"
+                                << state.output->name();
+            answerPendingConfiguration(false);
+            return;
+        }
+
+        if (state.enabled) {
+            // Resize the QML item/viewport now; the rotation animation stages
+            // the transform and rotates the viewport at its halfway point (or
+            // applies both at once when animations are off).
+            output->applyPendingGeometry(false);
+            output->rotationOutput(state.transform);
+        } else {
+            output->applyPendingGeometry();
+        }
+
+        auto pendingConfig = m_pendingOutputConfig.config;
+        const auto generation = m_sessionGeneration;
+        const bool enabled = state.enabled;
+        const QPoint outputPosition(state.x, state.y);
+        outputHelper->scheduleCommitJob(
+            [self = QPointer<OutputManager>(this),
+             pendingConfig,
+             generation,
+             extraState,
+             renderWindow,
+             viewport,
+             output = QPointer<WOutput>(state.output),
+             outputPosition,
+             enabled](bool success, WOutputHelper::ExtraState committedState) {
+                if (self) {
+                    self->handleOutputCommit(success,
+                                             committedState,
+                                             pendingConfig,
+                                             generation,
+                                             extraState,
+                                             renderWindow,
+                                             viewport,
+                                             output,
+                                             outputPosition,
+                                             enabled);
+                }
+            },
+            WOutputHelper::AfterCommitStage);
+        m_pendingOutputConfig.pendingCommits++;
+        m_inFlightOutputCommits++;
+        renderWindow->update(viewport);
+
+        if (state.enabled && !state.output->isEnabled()) {
+            viewportsToRender.append(viewport);
+        }
+    }
+
+    for (auto *viewport : std::as_const(viewportsToRender)) {
+        if (auto *renderWindow = viewport->outputRenderWindow()) {
+            renderWindow->render(viewport, true);
+        }
+    }
+
+    if (m_pendingOutputConfig.config == config && m_pendingOutputConfig.pendingCommits == 0) {
+        // Nothing was scheduled (empty configuration or no matching output), so
+        // no commit callback will ever finish this apply.
+        answerPendingConfiguration(true);
+    }
+}
+
+void OutputManager::onOutputCommitFinished(wlr_output_configuration_v1 *config,
+                                           bool success)
+{
+    if (!config || config != m_pendingOutputConfig.config || m_pendingOutputConfig.owner != m_session) {
+        return;
+    }
+
+    if (!success) {
+        m_pendingOutputConfig.allSuccess = false;
+    }
+
+    m_pendingOutputConfig.pendingCommits--;
+    if (m_pendingOutputConfig.pendingCommits != 0) {
+        return;
+    }
+
+    answerPendingConfiguration(m_pendingOutputConfig.allSuccess);
+}
+
+void OutputManager::handleOutputCommit(
+    bool success,
+    WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState committedState,
+    wlr_output_configuration_v1 *pendingConfig,
+    quint64 generation,
+    WAYLIB_SERVER_NAMESPACE::WOutputHelper::ExtraState extraState,
+    WAYLIB_SERVER_NAMESPACE::WOutputRenderWindow *renderWindow,
+    WAYLIB_SERVER_NAMESPACE::WOutputViewport *viewport,
+    QPointer<WAYLIB_SERVER_NAMESPACE::WOutput> output,
+    QPoint outputPosition,
+    bool enabled)
+{
+    const bool currentRequest = m_sessionGeneration == generation
+        && m_pendingOutputConfig.config == pendingConfig
+        && m_pendingOutputConfig.owner == m_session;
+    // Hardware commits still finish when their requesting Session
+    // changes; always retire the shared output-group bookkeeping.
+    const bool lastInFlight = (--m_inFlightOutputCommits <= 0);
+    if (committedState == extraState) {
+        if (success && output) {
+            auto *layout = m_rootContainer->outputLayout();
+            if (layout && enabled && !layout->outputs().contains(output)) {
+                layout->add(output, outputPosition);
+            } else if (layout && enabled
+                       && layout->outputs().contains(output)) {
+                layout->move(output, outputPosition);
+            } else if (layout && !enabled
+                       && layout->outputs().contains(output)) {
+                layout->remove(output);
+            }
+        }
+        if (!success && output) {
+            // The staged state was dropped, so the geometry applied before the
+            // commit no longer matches the output. extraState is already
+            // cleared here, so this reads the committed values.
+            if (auto *outputObject = outputFor(output))
+                outputObject->applyPendingGeometry();
+        }
+        if (currentRequest)
+            onOutputCommitFinished(pendingConfig, success);
+        if (success && committedState) {
+            const bool wasStateOnlyCommit =
+                (committedState->committed
+                 & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
+                    | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED))
+                && !(committedState->committed & WLR_OUTPUT_STATE_BUFFER);
+            const bool isDisable =
+                (committedState->committed & WLR_OUTPUT_STATE_ENABLED)
+                && !committedState->enabled;
+            if (wasStateOnlyCommit && !isDisable) {
+                renderWindow->update(viewport);
+            }
+        }
+    } else {
+        qCWarning(lcTlCore)
+            << "Commit callback received unexpected state pointer!"
+            << "Expected:" << extraState.get()
+            << "Got:" << committedState.get();
+        if (currentRequest)
+            onOutputCommitFinished(pendingConfig, false);
+    }
+
+    if (lastInFlight && m_groupsDirty) {
+        // Recompute instead of applying the cached effective state:
+        // the commit that just finished may have changed whether an
+        // output is available (e.g. the client disabled a mirror
+        // through wlr-output-management).
+        m_groupsDirty = false;
+        notifyOutputGroupsChanged();
+    }
+}
+
+void OutputManager::answerPendingConfiguration(bool ok)
+{
+    if (!m_pendingOutputConfig.config) {
+        return;
+    }
+
+    if (ok) {
+        storeSingleOutputConfig();
+
+        const auto enabledOutputCount = std::count_if(
+            m_pendingOutputConfig.states.cbegin(),
+            m_pendingOutputConfig.states.cend(),
+            [](const WOutputState &state) { return state.enabled; });
+
+        for (const WOutputState &state : std::as_const(m_pendingOutputConfig.states)) {
+            auto *output = outputFor(state.output);
+            if (!output || !output->output()) {
+                continue;
+            }
+            if (state.enabled) {
+                onScreenEnabled(output);
+            }
+
+            auto *outputConfig = output->config();
+            const bool preservePosition = state.enabled && enabledOutputCount == 1;
+            if (!state.enabled || !outputConfig) {
+                continue;
+            }
+            if (!preservePosition) {
+                outputConfig->setX(state.x);
+                outputConfig->setY(state.y);
+            }
+            outputConfig->setWidth(
+                state.mode ? state.mode->width : state.customModeSize.width());
+            outputConfig->setHeight(
+                state.mode ? state.mode->height : state.customModeSize.height());
+            const int refresh = state.mode
+                ? state.mode->refresh
+                : (state.customModeRefresh > 0
+                       ? state.customModeRefresh
+                       : output->output()->handle()->refresh);
+            outputConfig->setRefresh(refresh);
+            outputConfig->setTransform(static_cast<int>(state.transform));
+            outputConfig->setScale(state.scale);
+            outputConfig->setAdaptiveSyncEnabled(state.adaptiveSyncEnabled);
+        }
+    }
+
+    if (m_pendingOutputConfig.protocol)
+        m_pendingOutputConfig.protocol->sendResult(m_pendingOutputConfig.config,
+                                                   ok,
+                                                   m_pendingOutputConfig.states);
+    m_pendingOutputConfig = {};
+    Q_EMIT configurationChanged();
+
+    // Even a failed apply may have disabled outputs while copy mode was already
+    // torn down; re-applying the groups keeps the reported state truthful.
+    notifyOutputGroupsChanged();
+}
+
+bool OutputManager::restoreConfiguredSingleOutput(const QList<SurfaceWrapper *> &surfaces, bool updatePrimaryOutputConfig)
+{
+    if (!m_rootContainer || m_config->singleOutputId().isEmpty()) {
+        return false;
+    }
+
+    Output *singleOutput = findOutputById(m_config->singleOutputId());
+    if (!singleOutput) {
+        qCWarning(lcTlOutput) << "Cannot restore single-output display: output is not available"
+                              << m_config->singleOutputId();
+        return false;
+    }
+
+    for (auto *output : std::as_const(m_rootContainer->outputs())) {
+        if (!output || !output->output()) {
+            continue;
+        }
+        if (output == singleOutput) {
+            if (!output->output()->isEnabled()) {
+                output->enable();
+            }
+            if (auto *layout = m_rootContainer->outputLayout();
+                output->output()->isEnabled()
+                && layout
+                && !layout->outputs().contains(output->output())) {
+                layout->autoAdd(output->output());
+            }
+            continue;
+        }
+        if (output->output()->isEnabled()) {
+            WOutputStateGuard state;
+            wlr_output_state_set_enabled(state.get(), false);
+            const bool committed = wlr_output_commit_state(output->output()->handle(), state.get());
+            if (!committed) {
+                qCWarning(lcTlOutput) << "Failed to disable non-selected output while restoring single-output display"
+                                      << output->output()->name();
+            }
+        }
+        if (auto *layout = m_rootContainer->outputLayout();
+            !output->output()->isEnabled()
+            && layout
+            && layout->outputs().contains(output->output())) {
+            layout->remove(output->output());
+        }
+    }
+
+    m_rootContainer->setPrimaryOutput(singleOutput, updatePrimaryOutputConfig);
+    m_rootContainer->moveSurfacesToOutput(surfaces, singleOutput, nullptr);
+    return true;
+}
+
+void OutputManager::restorePrimaryOutput()
+{
+    if (!m_rootContainer) {
+        return;
+    }
+
+    Output *primaryOutput = findOutputById(m_config->primaryOutputId());
+    if (primaryOutput && primaryOutput->output() && primaryOutput->output()->isEnabled()) {
+        m_rootContainer->setPrimaryOutput(primaryOutput);
+        return;
+    }
+
+    if (auto *fallback = findFirstAvailableOutput(nullptr)) {
+        m_rootContainer->setPrimaryOutput(fallback);
+    }
+}
+
+void OutputManager::clearSingleOutputConfig()
+{
+    m_config->setSingleOutputId(QString());
+}
+
+void OutputManager::storeSingleOutputConfig()
+{
+    QString singleOutputId;
+    int enabledOutputCount = 0;
+    if (m_rootContainer) {
+        for (auto *output : std::as_const(m_rootContainer->outputs())) {
+            if (!output || !output->output() || !output->output()->isEnabled()) {
+                continue;
+            }
+
+            enabledOutputCount++;
+            if (enabledOutputCount == 1) {
+                singleOutputId = output->getOutputId();
+            } else {
+                singleOutputId.clear();
+                break;
+            }
+        }
+    }
+
+    m_config->setSingleOutputId(singleOutputId);
+}
+
+Output *OutputManager::findFirstAvailableOutput(Output *excludeOutput) const
+{
+    if (!m_rootContainer) {
+        return nullptr;
+    }
+
+    const auto &outputs = m_rootContainer->outputs();
+    for (auto *output : std::as_const(outputs)) {
+        if (output != excludeOutput && output && output->output() && output->output()->isEnabled()) {
+            return output;
+        }
+    }
+
+    return nullptr;
+}
+
+void OutputManager::markScreenAsPrimaryIntent(Output *output)
+{
+    const QString id = output->getOutputId();
+    if (!id.isEmpty()) {
+        m_primaryRestoreIntents[id] = true;
+    }
+}
+
+void OutputManager::restoreScreenAsPrimary(Output *output)
+{
+    if (!output || !m_rootContainer) {
+        return;
+    }
+
+    m_rootContainer->setPrimaryOutput(output);
+}
+
+void OutputManager::switchPrimaryOutput(Output *from,
+                                        Output *to,
+                                        const QList<SurfaceWrapper *> &surfaces)
+{
+    if (!m_rootContainer || !to) {
+        return;
+    }
+
+    m_rootContainer->setPrimaryOutput(to);
+    m_rootContainer->moveSurfacesToOutput(surfaces, to, from);
+}
+
+void OutputManager::onScreenAdded(Output *output, const QList<SurfaceWrapper *> &surfaces)
+{
+    if (!output || !m_rootContainer) {
+        return;
+    }
+
+    const QString id = output->getOutputId();
+    const bool wasPrimary = m_primaryRestoreIntents.value(id);
+    const bool hasPrimaryOutput = m_rootContainer->primaryOutput() != nullptr;
+
+    if (id == m_config->singleOutputId()) {
+        restoreConfiguredSingleOutput(surfaces);
+        m_primaryRestoreIntents.remove(id);
+        return;
+    }
+
+    if (wasPrimary && m_mode == Mode::Extension && hasPrimaryOutput) {
+        restoreScreenAsPrimary(output);
+    }
+
+    m_primaryRestoreIntents.remove(id);
+}
+
+bool OutputManager::onScreenRemoved(Output *output,
+                                    const QList<SurfaceWrapper *> &surfaces,
+                                    bool wasPrimary)
+{
+    if (!output || !m_rootContainer) {
+        return false;
+    }
+
+    const bool wasPrimaryBeforeRemoval = m_primaryRestoreIntents.value(output->getOutputId());
+
+    if (output->getOutputId() == m_config->singleOutputId()) {
+        return true;
+    }
+
+    // Only a screen that was primary *and* left no primary behind (it was the last
+    // output) is restored as primary when it comes back. A multi-screen primary
+    // removal keeps the remaining primary in charge, as it always did.
+    if (wasPrimary && !wasPrimaryBeforeRemoval && !m_rootContainer->primaryOutput()) {
+        markScreenAsPrimaryIntent(output);
+    }
+
+    // Windows of the removed screen move to the primary that is left. This must not
+    // depend on whether the removed screen was the primary: with other outputs still
+    // around, the primary has already moved to one of them and the windows have to
+    // follow it, or they end up outside every visible screen.
+    if (auto *primaryOutput = m_rootContainer->primaryOutput()) {
+        m_rootContainer->moveSurfacesToOutput(surfaces, primaryOutput, output);
+    }
+    return false;
+}
+
+void OutputManager::onScreenDisabled(Output *output,
+                                     const QList<SurfaceWrapper *> &surfaces)
+{
+    if (!output || !m_rootContainer) {
+        return;
+    }
+
+    const bool isCurrentPrimary = (m_rootContainer->primaryOutput() == output);
+
+    if (isCurrentPrimary) {
+        markScreenAsPrimaryIntent(output);
+    }
+
+    if (isCurrentPrimary && !m_rootContainer->outputs().isEmpty()) {
+        if (auto *nextPrimary = findFirstAvailableOutput(output)) {
+            switchPrimaryOutput(output, nextPrimary, surfaces);
+        }
+    } else if (!isCurrentPrimary) {
+        if (auto *primaryOutput = m_rootContainer->primaryOutput()) {
+            m_rootContainer->moveSurfacesToOutput(surfaces, primaryOutput, output);
+        }
+    }
+
+    notifyOutputGroupsChanged();
+}
+
+void OutputManager::onScreenEnabled(Output *output)
+{
+    if (!output || !m_rootContainer) {
+        return;
+    }
+
+    const QString id = output->getOutputId();
+    const bool wasPrimary = m_primaryRestoreIntents.value(id);
+    if (wasPrimary && m_mode == Mode::Extension && m_rootContainer->primaryOutput()) {
+        restoreScreenAsPrimary(output);
+    }
+
+    m_primaryRestoreIntents.remove(id);
+}

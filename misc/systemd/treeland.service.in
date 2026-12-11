@@ -1,0 +1,70 @@
+[Unit]
+Description=Treeland global wayland compositor service, only running on DDM.
+PartOf=graphical.target
+StartLimitIntervalSec=30
+StartLimitBurst=2
+
+Requires=dde-seatd.service
+After=dde-seatd.service
+
+[Service]
+User=dde
+# The debug socket lives in a directory of its own: its no-auth window widens that
+# directory to 0711, which must never be %t/treeland -- Qt requires XDG_RUNTIME_DIR
+# to stay 0700 and moves new sessions' wayland sockets to $TMPDIR otherwise.
+RuntimeDirectory=treeland treeland-debug
+RuntimeDirectoryMode=0700
+Environment="XDG_RUNTIME_DIR=%t/treeland"
+Environment=LIBSEAT_BACKEND=seatd
+Environment=SEATD_SOCK=/run/dde-seatd.sock
+Environment=DSG_APP_ID=org.deepin.dde.treeland
+Environment=ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer
+# For Debug: if enable asan, you can't get it's log from journalctl, so ensure the log to a file
+Environment=ASAN_OPTIONS=log_path=/tmp/treeland-asan:detect_leaks=0:abort_on_error=1:symbolize=1
+Environment=DDM_DISPLAY_MANAGER=1
+Environment=TREELAND_INPUT_ENHANCE=1
+# Kill orphaned Xwayland processes from previous treeland instance.
+# When treeland crashes, its Xwayland child processes may become orphans
+# because the cleanup code in Session::~Session() is not executed.
+ExecStartPre=-/usr/bin/pkill -9 -u dde -f '^Xwayland[[:space:]]+:[0-9]+'
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/treeland.sh --lockscreen
+Restart=on-failure
+RestartSec=1s
+# Disable logs from treeland.sh to avoid duplicate entries in journalctl
+# since exec replaces the process, logs would appear from both treeland.sh and treeland
+StandardOutput=null
+StandardError=null
+
+# NoNewPrivileges must stay false: treeland runs as user dde and the
+# NVIDIA driver relies on the setuid bit of nvidia-modprobe to
+# auto-create /dev/nvidia* nodes on demand. With NoNewPrivileges=true
+# the setuid bit is dropped, EGL init fails and treeland falls back to
+# software rendering.
+NoNewPrivileges=false
+OOMScoreAdjust=-1000
+Nice=-20
+CPUWeight=10000
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=20
+IOWeight=10000
+IOSchedulingClass=realtime
+IOSchedulingPriority=0
+
+# Enable MemoryDenyWriteExecute will cause Treeland crash in certain
+# condition (observed on arm64 virtual machine). The coredump indicate
+# that it happened in libgallium.so, which is involved by
+# qwoutput->commit_state() call inside Output::enable().
+#
+# TODO: check if it is an internal mistake that used W^X memory there.
+#
+# MemoryDenyWriteExecute=true
+
+PrivateIPC=false
+AmbientCapabilities=CAP_IPC_OWNER
+ProtectSystem=full
+ProtectHome=true
+ProtectClock=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true

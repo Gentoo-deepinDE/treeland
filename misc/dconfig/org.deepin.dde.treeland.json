@@ -1,0 +1,138 @@
+{
+    "magic": "dsg.config.meta",
+    "version": "1.0",
+    "contents": {
+        "quickSwitchTimeout": {
+            "value": 120,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Quick Switch Timeout (ms)",
+            "name[zh_CN]": "快速切换超时（毫秒）",
+            "description": "Timeout to distinguish a quick Alt+Tab toggle from the full task switcher",
+            "description[zh_CN]": "区分快速 Alt+Tab 切换与完整任务切换器的超时时长",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "forceSoftwareCursor": {
+            "value": false,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Force Software Cursor",
+            "name[zh_CN]": "强制软光标渲染",
+            "description": "Force software cursor rendering",
+            "description[zh_CN]": "强制使用软光标进行渲染",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "enablePrelaunchSplash": {
+            "value": false,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Enable Prelaunch Splash",
+            "name[zh_CN]": "启用预启动闪屏",
+            "description": "Enable showing prelaunch splash screens during application startup. Off by default; set to true to opt in.",
+            "description[zh_CN]": "启用应用程序启动期间显示预启动闪屏服务。默认关闭，需要时手动设为 true 开启。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "prelaunchSplashTimeoutMs": {
+            "value": 5000,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Prelaunch Splash Timeout (ms)",
+            "name[zh_CN]": "预启动闪屏超时（毫秒）",
+            "description": "Timeout before destroying unmatched prelaunch splash wrappers",
+            "description[zh_CN]": "在未匹配到窗口时销毁预启动闪屏的超时时长",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "remoteDebug": {
+            "value": false,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Allow Debugging",
+            "name[zh_CN]": "允许调试",
+            "description": "Allow debugging tools to connect. Off by default: debugging hands out window contents and input injection, which a session-level compositor must not offer unasked. While this is on, treeland publishes its debug socket and serves the window tree remote source on demand, collecting everything per call (the only session-scoped resource, input-event capture, is armed only while a client polls for events). Release builds only let root connect. Turn it on with `treeland-debug debug on`. A debug build (CMAKE_BUILD_TYPE=Debug) always publishes its `-dev` socket, ignores this key, and allows the compositor's UID to connect without polkit (root retains privileged access).",
+            "description[zh_CN]": "允许调试工具连接。默认关闭：调试会交出窗口内容与输入注入能力，会话级运行的合成器不应默认提供。开启时 treeland 会发布调试 socket，窗口树远程源按需提供服务、数据在每次调用时现场采集（唯一的会话级资源是输入事件捕获，只在客户端轮询事件时才挂上）；Release 构建仅允许 root 连接。用 `treeland-debug debug on` 打开。Debug 构建（CMAKE_BUILD_TYPE=Debug）始终发布自己的 `-dev` socket、忽略本开关，并且允许合成器所属 UID 无需 polkit 连接（root 仍具备特权访问能力）。",
+            "permissions": "readwrite",
+            "visibility": "private"
+        },
+        "showOtherUserOption": {
+            "value": true,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Show Other User Option",
+            "name[zh_CN]": "显示其他用户选项",
+            "description": "Show the 'Other...' entry in the login user list to allow logging in as an unlisted (e.g. LDAP/NSS) user",
+            "description[zh_CN]": "在登录用户列表中显示 Other... 选项，允许以未列出的用户（如 LDAP/NSS 用户）登录",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "showSessionSelection": {
+            "value": false,
+            "serial": 0,
+            "flags": ["global"],
+            "name": "Show Session Selection",
+            "name[zh_CN]": "显示会话选择",
+            "description": "Show the session selector on the login screen when there is no active session. Changes take effect immediately.",
+            "description[zh_CN]": "没有活动会话时在登录界面显示会话选择入口。配置变更即时生效。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "primaryOutputId": {
+            "value": "",
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Primary Output ID",
+            "name[zh_CN]": "主屏幕 ID",
+            "description": "Output id recorded as the primary output. Empty means no primary output has been saved.",
+            "description[zh_CN]": "记录为主屏幕的输出 ID。空字符串表示未保存主屏幕。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "keyboardNumLock": {
+            "value": true,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Keyboard Num Lock",
+            "name[zh_CN]": "键盘数字锁定",
+            "description": "Whether the Num Lock state is enabled by default on keyboards that have a numeric keypad. When enabled, the numeric keypad inputs numbers.",
+            "description[zh_CN]": "是否默认在带有数字小键盘的键盘上启用数字锁定。启用时数字小键盘输入数字。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "singleOutputId": {
+            "value": "",
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Single Output ID",
+            "name[zh_CN]": "单屏显示输出 ID",
+            "description": "Output ID used for single-output display. Empty means multiple outputs may be enabled. This selection is independent of copy and extension mode.",
+            "description[zh_CN]": "单屏显示时使用的输出 ID。空字符串表示可启用多个输出。此选择与复制和扩展模式相互独立。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "outputGroups": {
+            "value": "",
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Output Groups",
+            "name[zh_CN]": "输出分组列表",
+            "description": "Semicolon-separated list of persisted output group names. Group membership is stored on each output's own configuration.",
+            "description[zh_CN]": "持久化的输出分组名称列表，以分号分隔。分组成员信息存放在每个输出自己的配置中。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        },
+        "prelaunchSplashMaxMismatchCount": {
+            "value": 4,
+            "serial": 1,
+            "flags": ["global"],
+            "name": "Prelaunch Splash Max Mismatch Count",
+            "name[zh_CN]": "预启动闪屏最大不匹配次数",
+            "description": "Maximum consecutive splash match failures before disabling splash for an app. 0 means never auto-disable.",
+            "description[zh_CN]": "连续闪屏匹配失败达到此次数后禁用该应用的闪屏功能。0 表示永不自动禁用。",
+            "permissions": "readwrite",
+            "visibility": "public"
+        }
+    }
+}

@@ -1,0 +1,87 @@
+.vscode/
+.cache/
+build*/
+.qtcreator/
+
+*.user
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+
+# nix
+.direnv/
+result
+result-*
+
+# clangd
+compile_commands.json
+
+# executeable files
+*.qm
+
+# cmake
+CMakeLists.txt.user
+
+#ccls
+.ccls-cache
+
+# qtcreator
+*.autosave
+
+.qmlls.ini
+
+# dpkg-buildpackage
+debian/.debhelper/
+debian/tmp/
+debian/treeland*/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+obj-*-linux-gnu/
+
+# ai
+.cursor/
+.codex/
+.claude/
+.commandcode/
+.specstory/
+.windsurf/
+.workbuddy/
+.trae/
+.zed/
+.kiro/
+.kilo/
+.kilocode/
+.pi/
+.qwen/
+.gemini/
+.opencode/
+.qoder/
+.dsh/
+CLAUDE.local.md
+
+# local temp & trash
+.tmp/
+.Trash-0/
+
+# git worktrees
+.worktrees/
+.agents/worktrees/
+
+# CTest run state
+Testing/Temporary/
+
+# codegraph index
+.codegraph/

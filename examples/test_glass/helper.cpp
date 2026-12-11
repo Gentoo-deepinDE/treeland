@@ -1,0 +1,122 @@
+// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
+
+#include "helper.h"
+
+#include <WServer>
+#include <WSeat>
+#include <WBackend>
+#include <wquickcursor.h>
+#include <wquickoutputlayout.h>
+#include <wrenderhelper.h>
+#include <woutputrenderwindow.h>
+#include <woutputviewport.h>
+
+#include <wlr_all.h>
+
+GlassConfig::GlassConfig(QObject *parent)
+    : QObject(parent)
+{
+}
+
+Helper::Helper(QObject *parent)
+    : QObject(parent)
+    , m_server(new WServer(this))
+    , m_outputCreator(new WQmlCreator(this))
+    , m_outputLayout(new WQuickOutputLayout(m_server))
+    , m_cursor(new WCursor(this))
+{
+    m_seat = m_server->attach<WSeat>();
+    m_seat->setCursor(m_cursor);
+    m_cursor->setLayout(m_outputLayout);
+}
+
+QString Helper::wallpaperSource() const
+{
+    return m_wallpaperSource;
+}
+
+void Helper::setWallpaperSource(const QString &wallpaperSource)
+{
+    if (m_wallpaperSource == wallpaperSource)
+        return;
+
+    m_wallpaperSource = wallpaperSource;
+    Q_EMIT wallpaperSourceChanged();
+}
+
+void Helper::initProtocols(WOutputRenderWindow *window, QQmlEngine *qmlEngine)
+{
+    m_backend = m_server->attach<WBackend>();
+    m_server->start();
+
+    m_renderer = WRenderHelper::createRenderer(m_backend->handle());
+
+    if (!m_renderer) {
+        qFatal("Failed to create renderer");
+    }
+
+    connect(m_backend, &WBackend::outputAdded, this, [this, qmlEngine] (WOutput *output) {
+        auto initProperties = qmlEngine->newObject();
+        initProperties.setProperty("waylandOutput", qmlEngine->toScriptValue(output));
+        initProperties.setProperty("layout", qmlEngine->toScriptValue(m_outputLayout));
+        initProperties.setProperty("x", qmlEngine->toScriptValue(m_outputLayout->implicitWidth()));
+
+        m_outputCreator->add(output, initProperties);
+    });
+
+    connect(m_backend, &WBackend::outputRemoved, this, [this] (WOutput *output) {
+        m_outputCreator->removeByOwner(output);
+    });
+
+    connect(m_backend, &WBackend::inputAdded, this, [this] (WInputDevice *device) {
+        m_seat->attachInputDevice(device);
+    });
+
+    connect(m_backend, &WBackend::inputRemoved, this, [this] (WInputDevice *device) {
+        m_seat->detachInputDevice(device);
+    });
+
+    m_allocator = wlr_allocator_autocreate(m_backend->handle(), m_renderer);
+    wlr_renderer_init_wl_display(m_renderer, m_server->handle());
+
+    // free follow display
+    m_compositor = wlr_compositor_create(m_server->handle(), 6, m_renderer);
+    wlr_subcompositor_create(m_server->handle());
+
+    connect(window, &WOutputRenderWindow::outputViewportInitialized, this, [] (WOutputViewport *viewport) {
+        // Trigger QWOutput::frame signal in order to ensure WOutputHelper::renderable
+        // property is true, OutputRenderWindow when will render this output in next frame.
+        {
+            WOutput *output = viewport->output();
+
+            // Enable on default
+            // Don't care for WOutput::isEnabled, must do WOutput::commit here,
+            // In order to ensure the frame signal fires so WOutputRenderWindow
+            // renders this output in the next frame.
+            // Keep the "already enabled" marker on the WOutput object itself:
+            // it is released with the output, so a recycled wlr_output address
+            // is never mistaken for an already-enabled output.
+            if (!output->property("_Enabled").toBool()) {
+                output->setProperty("_Enabled", true);
+                auto *wlrOutput = output->handle();
+                wlr_output_state newState;
+                wlr_output_state_init(&newState);
+
+                if (!wlrOutput->current_mode) {
+                    auto mode = wlr_output_preferred_mode(wlrOutput);
+                    if (mode)
+                        wlr_output_state_set_mode(&newState, mode);
+                }
+                wlr_output_state_set_enabled(&newState, true);
+                if (!wlr_output_commit_state(wlrOutput, &newState)) {
+                    qCritical("commit failed on output %s", wlrOutput->name);
+                }
+                wlr_output_state_finish(&newState);
+            }
+        }
+    });
+    window->init(m_renderer, m_allocator);
+
+    wlr_backend_start(m_backend->handle());
+}
