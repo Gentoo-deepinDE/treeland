@@ -15,6 +15,7 @@
 #include "idle/idlemanager.h"
 #include "capture/capturemanager.h"
 #include "seat/dragcontroller.h"
+#include "portal/portalmanager.h"
 #include "pointerconstraintsmanager.h"
 #include "seatmanager.h"
 #include "common/treelandlogging.h"
@@ -68,7 +69,6 @@
 #include "wallpapershellinterfacev1.h"
 #include "workspace/workspace.h"
 
-#include <drm_fourcc.h>
 #include <xcb/xcb.h>
 #include <xcb/xproto.h>
 
@@ -99,6 +99,7 @@
 
 #include <DGuiApplicationHelper>
 
+#include <QGuiApplication>
 #include <QLoggingCategory>
 #include <QQmlContext>
 #include <QQuickWindow>
@@ -115,6 +116,7 @@ WaylandServer *WaylandServer::m_instance = nullptr;
 WaylandServer::WaylandServer(QObject *parent)
     : QObject(parent)
     , WObject()
+    , m_defaultApplicationFont(QGuiApplication::font())
     , m_sessionManager(new SessionManager(this))
     , m_renderWindow(new WOutputRenderWindow(this))
     , m_server(new WServer(this))
@@ -135,10 +137,14 @@ WaylandServer::WaylandServer(QObject *parent)
     m_rootSurfaceContainer->setFocusPolicy(Qt::StrongFocus);
 
     m_focusController = new FocusController(this);
+    connect(m_sessionManager, &SessionManager::sessionChanged,
+            m_renderWindow, &WOutputRenderWindow::invalidateOutputContents);
     connect(m_sessionManager, &SessionManager::sessionChanged, this, &WaylandServer::activeSessionChanged);
     connect(m_sessionManager, &SessionManager::sessionChanged, this, &WaylandServer::desktopChanged);
 
     m_lockScreenManager = new LockScreenManager(this);
+    connect(m_lockScreenManager, &LockScreenManager::sessionLockStateRequested,
+            m_renderWindow, &WOutputRenderWindow::invalidateOutputContents);
     connect(m_lockScreenManager, &LockScreenManager::lockScreenAvailableChanged,
             this, &WaylandServer::lockScreenAvailableChanged);
     m_surfaceProtocols = new SurfaceProtocolController(this);
@@ -150,6 +156,13 @@ WaylandServer::WaylandServer(QObject *parent)
     // configInitializeSucceed later -- so watch for changes first and only then
     // read the value: reading it now would publish the socket for a user who
     // stored `false`, until the value arrives.
+    // Global damage-tracking switch: off restores the full-redraw path of the
+    // renderer. Connect first so a stored value that arrives asynchronously
+    // still reaches the renderer.
+    WOutputRenderWindow::setDamageTrackingEnabled(m_globalConfig->damageTracking());
+    connect(m_globalConfig, &TreelandConfig::damageTrackingChanged, this, [this] {
+        WOutputRenderWindow::setDamageTrackingEnabled(m_globalConfig->damageTracking());
+    });
     connect(m_globalConfig,
             &TreelandConfig::remoteDebugChanged,
             this,
@@ -205,6 +218,8 @@ WaylandServer::~WaylandServer()
     DConfigManager::instance()->stopWatchingActiveUserConfig();
     delete std::exchange(m_lockScreenManager, nullptr);
     delete m_surfaceProtocols;
+    delete m_portalManager;
+    m_portalManager = nullptr;
     delete m_dragController;
     delete m_captureManager;
     delete m_idleManager;
@@ -273,6 +288,13 @@ void WaylandServer::onEffectConfigValueChanged(const QString &key, const QVarian
     if (!changed)
         return;
     it.value() = next;
+    if ((key == QLatin1String("effectWindowStackedAvoidance")
+         || key == QLatin1String("effectWindowCollisionPush")
+         || key == QLatin1String("effectWindowSlideFront")
+         || key == QLatin1String("effectWindowSlideBack"))
+        && m_rootSurfaceContainer) {
+        m_rootSurfaceContainer->refreshWindowAvoidance();
+    }
 }
 
 void WaylandServer::onEffectConfigInitialized()
@@ -573,11 +595,79 @@ void WaylandServer::initializeWallpaper()
 void WaylandServer::applyActiveSessionConfig()
 {
     auto *session = activeSession();
+    updateApplicationFontConfig();
     if (!session || !configurationReady(session->config()))
         return;
     auto *seatConfig = DConfigManager::instance()->userSeatConfig(session->uid(), seat()->name());
     applyCurrentUserConfig(session->username(), session->config(),
                            configurationReady(seatConfig) ? seatConfig : nullptr);
+}
+
+void WaylandServer::updateApplicationFontConfig()
+{
+#ifndef DISABLE_DDM
+    if (m_userModel) {
+        if (const auto user = m_userModel->currentUser()) {
+            setApplicationFontConfig(
+                DConfigManager::instance()->userConfig(static_cast<uint>(user->UID())));
+            return;
+        }
+    }
+#endif
+
+    auto *session = activeSession();
+    setApplicationFontConfig(session && session != m_sessionManager->globalSession().get()
+                                 ? session->config() : nullptr);
+}
+
+void WaylandServer::setApplicationFontConfig(TreelandUserConfig *config)
+{
+    if (config == m_applicationFontConfig)
+        return;
+
+    if (m_applicationFontConfig) {
+        disconnect(m_applicationFontConfig, &TreelandUserConfig::fontChanged,
+                   this, &WaylandServer::syncApplicationFont);
+        disconnect(m_applicationFontConfig, &TreelandUserConfig::fontSizeChanged,
+                   this, &WaylandServer::syncApplicationFont);
+        disconnect(m_applicationFontConfig, &TreelandUserConfig::configInitializeSucceed,
+                   this, &WaylandServer::syncApplicationFont);
+        disconnect(m_applicationFontConfig, &TreelandUserConfig::configInitializeFailed,
+                   this, &WaylandServer::syncApplicationFont);
+    }
+
+    m_applicationFontConfig = config;
+    if (config) {
+        connect(config, &TreelandUserConfig::fontChanged,
+                this, &WaylandServer::syncApplicationFont);
+        connect(config, &TreelandUserConfig::fontSizeChanged,
+                this, &WaylandServer::syncApplicationFont);
+        connect(config, &TreelandUserConfig::configInitializeSucceed,
+                this, &WaylandServer::syncApplicationFont);
+        connect(config, &TreelandUserConfig::configInitializeFailed,
+                this, &WaylandServer::syncApplicationFont);
+    }
+    syncApplicationFont();
+}
+
+void WaylandServer::syncApplicationFont()
+{
+    // Keep the font of the previous config until the selected user's stored
+    // values are loaded, so switching users does not flash the default font.
+    if (m_applicationFontConfig && !configurationReady(m_applicationFontConfig))
+        return;
+
+    QFont font = m_defaultApplicationFont;
+    if (m_applicationFontConfig && m_applicationFontConfig->isInitializeSucceeded()) {
+        const auto family = m_applicationFontConfig->font();
+        if (!family.isEmpty())
+            font.setFamily(family);
+
+        const auto size = m_applicationFontConfig->fontSize();
+        if (size > 0)
+            font.setPointSizeF(size / 10.0);
+    }
+    QGuiApplication::setFont(font);
 }
 
 void WaylandServer::applyCurrentUserConfig(const QString &userName,
@@ -668,10 +758,11 @@ void WaylandServer::initializeRendering()
 
     const bool vulkanRenderer =
         WRenderHelper::getGraphicsApi() == QSGRendererInterface::Vulkan;
-    if (vulkanRenderer && !wlr_renderer_is_vk(m_renderer.get())) {
+    const bool nativeVulkan = WRenderHelper::isVulkanRenderer(m_renderer.get());
+    if (vulkanRenderer && !nativeVulkan) {
         qCFatal(lcTlCore) << "The selected Qt graphics API is Vulkan, but wlroots created a non-Vulkan renderer";
     }
-    if (!vulkanRenderer && wlr_renderer_is_vk(m_renderer.get())) {
+    if (!vulkanRenderer && nativeVulkan) {
         qCFatal(lcTlCore) << "wlroots created a Vulkan renderer, but the selected Qt graphics API is not Vulkan";
     }
     if (vulkanRenderer) {
@@ -803,6 +894,10 @@ void WaylandServer::init(Treeland::Treeland *treeland, uint initialUid)
     m_lockScreenManager->setGreeterProxy(m_greeterProxy);
     m_userModel = engine->singletonInstance<UserModel *>("Treeland", "UserModel");
     m_sessionModel = engine->singletonInstance<SessionModel *>("Treeland", "SessionModel");
+    connect(m_userModel,
+            &UserModel::currentUserNameChanged,
+            this,
+            &WaylandServer::updateApplicationFontConfig);
     // The lockscreen shows one user at a time; switching the shown user changes
     // whether it is a locked session or the login screen.
     connect(m_userModel,
@@ -819,6 +914,12 @@ void WaylandServer::init(Treeland::Treeland *treeland, uint initialUid)
     createBackend();
     m_seatManager = new SeatManager(server(), this);
     m_dragController = new DragController(m_seatManager, this);
+    m_portalManager = new PortalManager(this, this);
+    connect(m_dragController, &DragController::dragStarted,
+            m_portalManager, &PortalManager::onDragStarted);
+    connect(m_dragController, &DragController::dragEnded,
+            m_portalManager, &PortalManager::onDragEnded);
+    m_bootstrapInputFilter->setPortalManager(m_portalManager);
 
     auto *xdgOutputManager = installDesktopProtocols(engine);
 
@@ -967,6 +1068,35 @@ bool WaylandServer::toggleDebugMenuBar()
     return ok;
 }
 
+QString WaylandServer::damageVisual() const
+{
+    if (!m_renderWindow)
+        return QStringLiteral("off");
+    switch (m_renderWindow->damageVisual()) {
+    case WOutputRenderWindow::DamageVisual::Highlight:
+        return QStringLiteral("highlight");
+    case WOutputRenderWindow::DamageVisual::Off:
+        break;
+    }
+    return QStringLiteral("off");
+}
+
+bool WaylandServer::setDamageVisual(const QString &mode)
+{
+    if (!m_renderWindow)
+        return false;
+    const QString v = mode.trimmed().toLower();
+    WOutputRenderWindow::DamageVisual visual = WOutputRenderWindow::DamageVisual::Off;
+    if (v == QLatin1String("highlight") || v == QLatin1String("1")
+        || v == QLatin1String("true") || v == QLatin1String("on"))
+        visual = WOutputRenderWindow::DamageVisual::Highlight;
+    else if (v != QLatin1String("off") && v != QLatin1String("none")
+             && v != QLatin1String("0") && v != QLatin1String("false"))
+        return false;
+    m_renderWindow->setDamageVisual(visual);
+    return true;
+}
+
 ShowDesktop::State WaylandServer::showDesktopState() const
 {
     return m_showDesktop->state();
@@ -1049,6 +1179,7 @@ void WaylandServer::prepareLockScreenTransition(bool isShutdownView)
         return;
     }
     setCurrentMode(CurrentMode::LockScreen);
+    cancelShowDesktop();
     setWorkspaceVisible(false);
 }
 
@@ -1521,6 +1652,7 @@ CompositorInputFilter *WaylandServer::createInputFilter(InputContext *context, G
                                               m_captureManager, m_outputManager);
     filter->setGestureManager(gestures);
     filter->setController(controller);
+    filter->setPortalManager(m_portalManager);
     configureInputFilter(filter);
     connect(filter, &CompositorInputFilter::modifierKeyReleased,
             this, &WaylandServer::modifierKeyReleased);

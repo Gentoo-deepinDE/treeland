@@ -69,6 +69,7 @@ void DragController::handleRequestDrag(WSeat *seat, WSurface *)
         std::erase_if(seatDragEntries, [drag](const auto &e) {
             return e.drag == drag;
         });
+        Q_EMIT dragEnded(seat);
     });
 
     // TODO: https://gitlab.freedesktop.org/wayland/wayland/-/work_items/444
@@ -100,4 +101,5 @@ void DragController::handleRequestDrag(WSeat *seat, WSurface *)
     if (m_notifyDdeShell)
         DDEActiveInterface::sendStartDrag(seat);
     ActiveNotifyV1::sendDragChanged(ActiveNotifyV1::Started, seat);
+    Q_EMIT dragStarted(seat);
 }

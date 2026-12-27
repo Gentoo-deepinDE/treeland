@@ -67,17 +67,7 @@ pkg_search_module(EGL REQUIRED IMPORTED_TARGET egl)
 # <wlr_all.h> through <wlr/render/vulkan.h>, so the loader must be linkable
 # whenever the renderer is compiled in.
 if(WLR_HAVE_VULKAN_RENDERER)
-    # The RenderBufferBlitter's direct backdrop path relies on
-    # QSGTexture::normalizedTextureSubRect() and the Qt 6.11 Vulkan offscreen
-    # render-pass self-dependency handling.  Distributions such as Ubuntu
-    # 26.04 still ship Qt 6.10, so fall back to the GLES2/pixman paths
-    # automatically instead of failing the configure step.
-    if(Qt6_VERSION VERSION_LESS 6.11)
-        message(STATUS "Disabling the Vulkan renderer: Qt ${Qt6_VERSION} < 6.11")
-        set(WLR_HAVE_VULKAN_RENDERER 0)
-    else()
-        find_package(Vulkan REQUIRED)
-    endif()
+    find_package(Vulkan REQUIRED)
 endif()
 
 find_package(TreelandProtocols REQUIRED)
@@ -183,10 +173,17 @@ set(SOURCES
     qtquick/private/wquicksocketattached.cpp
     qtquick/private/wqmlhelper.cpp
     qtquick/private/wbufferrenderer.cpp
+    qtquick/private/woutputbufferrenderer.cpp
     qtquick/private/wrenderbuffernode.cpp
     qtquick/scenegraph/wsgbatchrenderer.cpp
     qtquick/scenegraph/wsgrhivisualizer.cpp
     qtquick/scenegraph/wsgcontext.cpp
+    qtquick/scenegraph/wsgimagenode.cpp
+    qtquick/scenegraph/wsgdamagetracker.cpp
+    qtquick/scenegraph/wsgviewport.cpp
+    qtquick/scenegraph/wsgdamagenode.cpp
+    qtquick/scenegraph/wsgdamagelog.cpp
+    qtquick/wregionhighlightitem.cpp
 
     ${WAYLAND_PROTOCOLS_OUTPUTDIR}/text-input-unstable-v1-protocol.c
     ${WAYLAND_PROTOCOLS_OUTPUTDIR}/text-input-unstable-v2-protocol.c
@@ -196,12 +193,13 @@ set(SOURCES
     ${WAYLAND_PROTOCOLS_OUTPUTDIR}/ext-background-effect-v1-protocol.c
 
     utils/wtools.cpp
-    utils/wvulkantrace.cpp
+    utils/wpixmanregion.cpp
     utils/wthreadutils.cpp
     utils/wimagebuffer.cpp
     utils/wcursorimage.cpp
     utils/wextimagecapturesourcev1impl.cpp
     utils/wbufferdumper.cpp
+    utils/wvulkantrace.cpp
 
     platformplugin/qwlrootsintegration.cpp
     platformplugin/qwlrootscreen.cpp
@@ -230,6 +228,7 @@ set(SOURCES
     protocols/wcursorshapemanagerv1.cpp
     protocols/wpointerconstraintsv1.cpp
     protocols/wpointergesturesv1.cpp
+    protocols/wvirtualpointerv1.cpp
     protocols/wrelativepointermanagerv1.cpp
     protocols/woutputmanagerv1.cpp
     protocols/wextworkspacemanagerv1.cpp
@@ -255,6 +254,7 @@ set(HEADERS
     kernel/wlr_fwd.h
     kernel/wpointer.h
     utils/wscoplistener.h
+    utils/wresourcedestroylistener.h
     utils/wscopedvalue.h
     utils/wlogging.h
     kernel/wbackend.h
@@ -290,6 +290,7 @@ set(HEADERS
     qtquick/wquickoutputlayout.h
     qtquick/woutputrenderwindow.h
     qtquick/woutputviewport.h
+    qtquick/wbufferrenderer.h
     qtquick/woutputitem.h
     qtquick/wquickcursor.h
     qtquick/wquickobserver.h
@@ -306,6 +307,7 @@ set(HEADERS
     qtquick/wsgtextureprovider.h
     qtquick/wtextureproviderprovider.h
     qtquick/wbufferitem.h
+    utils/wpixmanregion.h
 
     utils/wtools.h
     utils/wthreadutils.h
@@ -344,6 +346,7 @@ set(HEADERS
     protocols/WPointerConstraintsV1
     protocols/wremotesubsurfacemanagerv1.h
     protocols/wpointergesturesv1.h
+    protocols/wvirtualpointerv1.h
     protocols/wrelativepointermanagerv1.h
     protocols/WRelativePointerManagerV1
     protocols/woutputmanagerv1.h
@@ -368,6 +371,7 @@ set(HEADERS
 )
 
 set(PRIVATE_HEADERS
+    utils/private/wvulkantrace_p.h
     platformplugin/qwlrootsintegration.h
     platformplugin/qwlrootscreen.h
     platformplugin/qwlrootswindow.h
@@ -388,10 +392,17 @@ set(PRIVATE_HEADERS
     qtquick/private/wbufferrenderer_p.h
     qtquick/private/wrenderbuffernode_p.h
     qtquick/private/wsurfaceitem_p.h
+    qtquick/private/wregionhighlightitem_p.h
     qtquick/scenegraph/wsgbatchrenderer_p.h
+    qtquick/scenegraph/wsgdamage_p.h
     qtquick/scenegraph/wsgdrawcallback_p.h
     qtquick/scenegraph/wsgrhivisualizer_p.h
     qtquick/scenegraph/wsgcontext_p.h
+    qtquick/scenegraph/wsgimagenode_p.h
+    qtquick/scenegraph/wsgdamagelog_p.h
+    qtquick/scenegraph/wsgdamagenode_p.h
+    qtquick/scenegraph/wsgdamagetracker_p.h
+    qtquick/scenegraph/wsgviewport_p.h
 
     ${WAYLAND_PROTOCOLS_OUTPUTDIR}/text-input-unstable-v1-protocol.h
     ${WAYLAND_PROTOCOLS_OUTPUTDIR}/text-input-unstable-v2-protocol.h
@@ -406,7 +417,6 @@ set(PRIVATE_HEADERS
     protocols/private/wtextinputv3_p.h
     protocols/private/wvirtualkeyboardv1_p.h
     protocols/private/wsecuritycontextmanager_p.h
-    utils/private/wvulkantrace_p.h
 )
 
 if(NOT DISABLE_XWAYLAND)
@@ -491,7 +501,7 @@ target_link_libraries(${TARGET}
         PkgConfig::EGL
 )
 
-if(TARGET Vulkan::Vulkan)
+if(WLR_HAVE_VULKAN_RENDERER)
     target_link_libraries(${TARGET}
         PRIVATE
         Vulkan::Vulkan
@@ -510,6 +520,7 @@ target_include_directories(${TARGET}
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kernel>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/qtquick>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/qtquick/private>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/qtquick/scenegraph>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/utils>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/protocols>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/protocols/private>

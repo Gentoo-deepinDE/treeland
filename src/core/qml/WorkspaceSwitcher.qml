@@ -27,8 +27,10 @@ Item {
             y: output.outputItem.y
             width: output.outputItem.width
             height: output.outputItem.height
+            visible: output.source
 
             Row {
+                id: movingPages
                 x: - root.workspaceManager.animationController.viewportPos * animationDelegate.localAnimationScaleFactor
                 spacing: root.workspaceManager.animationController.refGap * animationDelegate.localAnimationScaleFactor
                 Repeater {
@@ -38,15 +40,24 @@ Item {
                         height: animationDelegate.output.outputItem.height
                         id: workspaceDelegate
                         required property WorkspaceModel workspace
-                        Wallpaper {
+                        Loader {
                             anchors.fill: parent
-                            workspace: workspaceDelegate.workspace
-                            output: animationDelegate.output.outputItem.output
-                        }
+                            // Keep adjacent pages warm without rendering
+                            // distant workspaces during the transition.
+                            active: movingPages.x + workspaceDelegate.x > -2 * width
+                                && movingPages.x + workspaceDelegate.x < animationDelegate.width + width
+                            sourceComponent: Item {
+                                Wallpaper {
+                                    anchors.fill: parent
+                                    workspace: workspaceDelegate.workspace
+                                    output: animationDelegate.output.outputItem.output
+                                }
 
-                        WorkspaceProxy {
-                            workspace: workspaceDelegate.workspace
-                            output: animationDelegate.output
+                                WorkspaceProxy {
+                                    workspace: workspaceDelegate.workspace
+                                    output: animationDelegate.output
+                                }
+                            }
                         }
                     }
                 }

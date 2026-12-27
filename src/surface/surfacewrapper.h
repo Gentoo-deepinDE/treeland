@@ -11,12 +11,15 @@
 #include <wtoplevelsurface.h>
 
 #include <QColor>
+#include <QElapsedTimer>
 #include <QLatin1StringView>
 #include <QList>
+#include <QPointF>
 #include <QPointer>
 #include <QQuickItem>
 #include <QString>
 #include <QVariant>
+#include <QVector>
 
 #include <memory>
 #include <optional>
@@ -29,9 +32,6 @@ WAYLIB_SERVER_USE_NAMESPACE
 WAYLIB_SERVER_BEGIN_NAMESPACE
 class WSeat;
 class WSocket;
-#ifndef DISABLE_XWAYLAND
-class WXWaylandSurface;
-#endif
 WAYLIB_SERVER_END_NAMESPACE
 
 class QmlEngine;
@@ -40,6 +40,11 @@ class Session;
 class DesktopEnvironment;
 Q_MOC_INCLUDE("desktop/desktopenvironment.h")
 Q_MOC_INCLUDE("session/session.h")
+
+class QPropertyAnimation;
+class QTimer;
+class QVariantAnimation;
+class WobbleLayerEffect;
 
 class SurfaceContainer;
 class SurfaceWindowTransition;
@@ -223,14 +228,7 @@ public:
 
     Type type() const;
     SurfaceWrapper *parentSurface() const;
-
-    // Input-method popups are structurally attached to the surface that was
-    // focused when the panel was created, but their placement follows the
-    // text-input surface that currently owns the input method.  Keep both
-    // roles separately so a focus change between two windows of one client
-    // can re-anchor the candidate window without re-parenting its QML item.
-    SurfaceWrapper *inputPopupPlacementParent() const;
-    void setInputPopupPlacementParent(SurfaceWrapper *parent);
+    void updateInputPopupPosition();
 
     Output *ownsOutput() const;
     void setOwnsOutput(Output *newOwnsOutput);
@@ -289,11 +287,12 @@ public:
     // already committed 700x500) while the surface item still reports the real
     // size. Prefer the item's implicit size and fall back to normalGeometry().
     QSizeF placementSize() const;
+#ifndef DISABLE_XWAYLAND
     // X11 clients may commit a tiny placeholder window before their real size.
     // A size below the client's own minimum size cannot be the final size, so
-    // initial placement must not be consumed for it. Non-XWayland types have no
-    // X11 minimum and are always considered ready.
+    // initial placement must not be consumed for it.
     bool isInitialPlacementSizeReady() const;
+#endif
     // Whether this wrapper already consumed its one automatic initial
     // placement. This is per wrapper, not per Output: removing and re-adding a
     // surface while moving it between outputs, workspaces, or restore states
@@ -301,12 +300,14 @@ public:
     // wrapper and is never reset by the window lifecycle.
     bool initialPlacementDone() const;
     void setInitialPlacementDone(bool done);
+#ifndef DISABLE_XWAYLAND
     // Titlebar height seen when the automatic initial placement ran. XWayland
     // decorations can arrive after the first map, so a zero here followed by a
     // non-zero titlebar earns exactly one recenter; later decoration changes
     // only clamp.
     qreal initialPlacementTitlebarHeight() const;
     void setInitialPlacementTitlebarHeight(qreal height);
+#endif
     void moveNormalGeometryInOutput(const QPointF &position);
     // Migrate the remembered restore rect after the work area it was expressed
     // in moved: output hotplug, or a mode/transform change of its own output. A
@@ -366,12 +367,40 @@ public:
     bool isWindowAnimationRunning() const;
 
     bool supportsTileMode(TileMode mode) const;
+    TileMode tileMode() const;
     void applyTileMode(TileMode mode, Output *output);
     // Instantly restore `this` to Normal
     void cancelTileMode();
 
+    quint64 interactiveMoveResizeCount() const;
+    void incrementInteractiveMoveResizeCount();
+    // Interactive move/resize visual effects (drag translucency and wobble).
+    void beginInteractiveMoveResize(bool moving, const QPointF &grabLocal);
+    void endInteractiveMoveResize();
+    void restorePlacement(Output *targetOutput,
+                          State targetState,
+                          TileMode targetTileMode,
+                          const QRectF &targetGeometry,
+                          const QRectF &targetNormalGeometry,
+                          const QRectF &targetNormalArea,
+                          const QRectF &targetTilingGeometry,
+                          bool allowClearNormalGeometry = false);
+
     bool cornerRadiusEnabled() const;
     qreal radius() const;
+    bool dragEffectsEligible() const;
+    bool closeShatterEligible() const;
+    void updateDragTranslucency();
+    void animateDragOpacity(qreal target);
+    void updateMoveEffects();
+    void startWobble(const QPointF &grabLocal);
+    void cancelWobble();
+    void wobbleTick();
+    bool wobbleStep(qreal timeMs);
+    void wobbleUpdateOffsets();
+    void applyWobbleOffsets();
+    friend class WobbleLayerEffect;
+    void attachWobbleEffect(QQuickItem *effect);
     FrameGeometry frameGeometry() const { return m_frameGeometry; }
     FrameGeometry presentationFrameGeometry() const
     {
@@ -411,9 +440,6 @@ public:
     SurfaceWrapper *stackFirstSurface() const;
     SurfaceWrapper *stackLastSurface() const;
     bool hasChild(SurfaceWrapper *child) const;
-#ifndef DISABLE_XWAYLAND
-    void applyXWaylandStacking();
-#endif
 
     QQuickItem *titleBar() const;
     QQuickItem *decoration() const;
@@ -471,6 +497,10 @@ public:
     std::optional<QPoint> autoPlaceCursorOffset() const;
     void setAutoPlaceCursorOffset(QPoint offset);
 
+    // Kept fractional on purpose: an X11 position is in device pixels, and at a
+    // fractional output scale it maps to a fractional logical coordinate. Rounding
+    // it to a QPoint would snap the window by up to one device pixel once the
+    // placement converts it back to X coordinates.
     std::optional<QPointF> clientRequstPos() const;
     void setClientRequstPos(QPointF pos);
     // Placement hints only affect the initial placement, so the position
@@ -492,6 +522,27 @@ public:
     bool socketEnabled() const;
     void setXwaylandPositionFromSurface(bool value);
 
+    // True for an override-redirect X11 surface (menus, tooltips, dropdown menus,
+    // DND icons ...). X11 leaves both position and size to the client for those:
+    // there is no ConfigureRequest to answer and no WM role to play, so the
+    // placement path neither places nor clamps them and applies the one-shot
+    // initial request verbatim. What it does not suppress is the ordinary
+    // position synchronisation: a compositor-driven move is still written back
+    // to the X window, exactly as for a managed surface.
+    bool isXWaylandBypassManager() const;
+    bool isUndecoratedWaylandToplevel() const;
+    // Rewrites the pending X11 position request with the surface size ratio that
+    // is current now, for the case where it settled after setup() recorded it.
+    void resyncXWaylandClientRequstPos();
+    // Applies the capability and position updates that follow a bypass-manager
+    // change: an override-redirect window is positioned by its client alone.
+    void handleXWaylandBypassManagerChanged();
+    // Takes over the position the window has in X, dropping any pending request.
+    void adoptXWaylandClientPosition();
+    // Feeds the window types of the X11 surface into the dock, switcher and
+    // multi-task-view filters.
+    void updateXWaylandSkipFlags();
+
     bool hasInitializeContainer() const;
     void setHasInitializeContainer(bool value);
     void disableWindowAnimation(bool disable = true);
@@ -511,10 +562,6 @@ public:
     bool isSnapMask() const;
     void setSnapMask(bool snapMask);
     bool isInputPopupLike() const;
-    // Override-redirect X11 menu/tooltip/combo windows.  Their X11 root
-    // coordinates are client-owned; the compositor must only move the scene
-    // item and never echo that scene position back with a configure request.
-    bool isXWaylandPopupLike() const;
  
     static constexpr QLatin1StringView DesktopScope{"dde-shell/desktop"};
     static constexpr QLatin1StringView LaunchpadScope{"dde-shell/launchpad"};
@@ -531,10 +578,14 @@ public:
 
     void setPendingActivation(WSeat *seat);
     bool takePendingActivation(WSeat *&seat);
+#ifndef DISABLE_XWAYLAND
+    void raiseXWaylandStacking();
+#endif
 
 public Q_SLOTS:
     void minimize(bool onAnimation = true);
     void restoreFromMinimized(bool onAnimation = true);
+    void restoreFromMinimizedSilently(bool onAnimation = true);
     void maximize();
     void unmaximize();
     void toggleMaximized();
@@ -563,6 +614,8 @@ Q_SIGNALS:
     void positionAutomaticChanged();
     void previousSurfaceStateChanged();
     void surfaceStateChanged();
+    void tileModeChanged();
+    void interactiveMoveResizeCountChanged();
     void minimizedChanged();
     void radiusChanged();
     void frameGeometryChanged();
@@ -641,7 +694,7 @@ private:
                                 Type type); // Transition from pre-launch mode to normal mode
     void updateBoundingRect();
     void updateVisible();
-    bool shouldBeVisible() const;
+    bool shouldBeVisible(bool ignoreShowDesktop = false) const;
     void setRenderingEnabled(bool enabled);
     void syncRenderingState();
     void suspendAnimations();
@@ -665,11 +718,13 @@ private:
     bool applyGeometry(const QRectF &targetGeometry);
     bool applySurfaceState();
     bool checkSetSurfaceState(State newSurfaceState, bool allowRetarget = false);
+    void requestSurfaceState(State newSurfaceState, bool animate);
     bool shouldUpdateNormalGeometry() const;
     void abortGeometryAnimation();
     void resetXdgToplevelSize();
     void setSurfaceStateValue(State newSurfaceState);
     void applyShellSurfaceState();
+    void syncXWaylandShellState();
     Q_SLOT void onAnimationReady();
     Q_SLOT void onAnimationFinished();
     void syncPrelaunchMappedState();
@@ -677,6 +732,14 @@ private:
     Q_SLOT void onPrelaunchGeometryAnimationReady();
     Q_SLOT void onPrelaunchGeometryAnimationFinished();
     bool startStateChangeAnimation(const QRectF &targetGeometry);
+    // Restore an initially-maximized XdgToplevel whose normal size is not known
+    // yet: snapshot the maximized content, ask the client for its normal size,
+    // then animate to the committed rect.  Returns false if the normal path
+    // should be used.
+    bool startDeferredRestoreAnimation();
+    void finishDeferredRestoreAnimation();
+    void tryStartDeferredRestoreAnimation();
+    Q_SLOT void onDeferredRestoreSizeChanged();
     void onWindowAnimationFinished();
     Q_SLOT void onShowAnimationFinished();
     Q_SLOT void onHideAnimationFinished();
@@ -684,9 +747,16 @@ private:
     void updateStackingLayer();
 #ifndef DISABLE_XWAYLAND
     void updateXWaylandStackingState();
+    void onXWaylandRequestActivate();
+    void scheduleActiveXWaylandRaise();
+    void raiseActiveXWaylandStacking();
+    void restackXWaylandFamily();
+    SurfaceWrapper *lowestXWaylandSurfaceAbove() const;
 #endif
     void updateSizeCapabilities();
     void setModal(bool modal);
+    enum class MinimizeScope { WithTransients, SingleSurface };
+    void minimizeImpl(bool onAnimation, MinimizeScope scope);
     void startMinimizeAnimation(const QRectF &iconGeometry, uint direction);
     Q_SLOT void onMinimizeAnimationFinished();
     void startShowDesktopAnimation(bool show);
@@ -695,16 +765,13 @@ private:
     bool isEffectEnabled(EffectLevel::Feature feature) const;
     bool windowAnimationEnabled(uint direction) const;
     bool geometryAnimationEnabled(State state) const;
+    void doRestoreMinimized(bool onAnimation, bool requestActivation);
+    void setActiveCapabilitySilently(ActiveControlState state, bool value);
     void updateHasActiveCapability(ActiveControlState state, bool value);
     void updateFocusControlState(FocusControlState state, bool value);
     void updateActivateCapability();
     void updateFocusCapability();
     void completeSplashTransition(const QSizeF &targetImplicitSize, bool hideDecoration = false);
-#ifndef DISABLE_XWAYLAND
-    void lowerXWaylandStacking();
-    void scheduleXWaylandStackingUpdate();
-    void flushXWaylandStackingUpdate();
-#endif
 
     // wayland set by treeland-dde-shell, x11 set by bypassManager/windowTypes
     void setSkipDockPreView(bool skip);
@@ -717,7 +784,6 @@ private:
     QPointer<SurfaceContainer> m_container;
     QList<SurfaceWrapper *> m_subSurfaces;
     SurfaceWrapper *m_parentSurface = nullptr;
-    QPointer<SurfaceWrapper> m_inputPopupPlacementParent;
 
     QPointer<WToplevelSurface> m_shellSurface;
     WSurfaceItem *m_surfaceItem = nullptr;
@@ -730,7 +796,19 @@ private:
     bool m_effectMaskInitialized = false;
     QPointer<QQuickItem> m_titleBar;
     QPointer<QQuickItem> m_decoration;
+    // Resize-only band for client-side decorated toplevels (no compositor
+    // decoration item exists there). It must sit above the client surface so
+    // the decoration shadow can start an interactive resize even when the
+    // client does not report an edge hit-test.
+    QPointer<QQuickItem> m_resizeArea;
     QPointer<QQuickItem> m_geometryAnimation;
+    // A geometry animation created before the client's restore configure has
+    // committed its normal size.  It holds the maximized-content snapshot and
+    // is started from geometryChange() once m_normalGeometry is known.
+    bool m_pendingRestoreAnimation = false;
+    // Cancels a stale fallback timer when a new deferred restore starts before
+    // the previous one timed out.
+    quint64 m_deferredRestoreSerial = 0;
     QPointer<QQuickItem> m_coverContent;
     QPointer<QQuickItem> m_prelaunchSplash; // Pre-launch splash item
     QList<WOutput *> m_prelaunchOutputs;    // Outputs for pre-launch splash
@@ -749,6 +827,8 @@ private:
     // geometry animation is in flight: the shell surface is only notified at the
     // animation's first frame, so the two are intentionally allowed to differ.
     State m_appliedSurfaceState = State::Normal;
+    TileMode m_tileMode = TileMode::None;
+    quint64 m_interactiveMoveResizeCount = 0;
     QPointer<QQuickItem> m_windowAnimation;
     QPointer<QQuickItem> m_minimizeAnimation;
     QPointer<QQuickItem> m_showDesktopAnimation;
@@ -826,27 +906,44 @@ private:
 
     SurfaceRole m_surfaceRole = SurfaceRole::Normal;
     std::optional<QPoint> m_autoPlaceCursorOffset;
-    // Scene/logical coordinates.  Keep the fractional value: at 125% an X11
-    // pixel position does not necessarily map to an integer logical coordinate.
     std::optional<QPointF> m_clientRequstPos;
 
     bool m_initialPlacementDone{ false };
-    qreal m_initialPlacementTitlebarHeight{ -1.0 };
+#ifndef DISABLE_XWAYLAND
+    qreal m_initialPlacementTitlebarHeight{ 0.0 };
+#endif
     bool m_socketEnabled{ false };
     bool m_renderingEnabled{ false };
     bool m_sessionVisibilityChanging{ false };
     bool m_liveSuppressed{ false };
     bool m_windowAnimationEnabled{ true };
+    uint m_dragActive : 1 = 0;
+    uint m_dragMoving : 1 = 0;
+    uint m_wobbleActive : 1 = 0;
+    uint m_wobbleDragging : 1 = 0;
 #ifndef DISABLE_XWAYLAND
     // Outbound gate: true while applying client-driven implicitPosition so xChanged/yChanged
     // updates WXWaylandSurfaceItem::surfacePosition without echoing configure back to X11.
     bool m_applyingXwaylandImplicitPosition{ false };
-    // Custom scene/X11 stacking mirror: coalesce and replay native X11 restacks.
-    bool m_xwaylandStackingVisible{ false };
-    bool m_xwaylandStackingUpdateQueued{ false };
+    // A map-time raise is queued for this activation and not yet run.
+    bool m_xwaylandRaisePending{ false };
 #endif
 
     QPointer<WSeat> m_pendingActivationSeat;
+    QPropertyAnimation *m_dragOpacityAnimation = nullptr;
+    QPointer<QQuickItem> m_wobbleEffect;
+    QVector<QPointF> m_wobbleOffsets;
+    QVector<QPointF> m_wobbleControlPositions;
+    QVector<QPointF> m_wobbleControlVelocities;
+    QVector<QPointF> m_wobbleControlAccelerations;
+    QVector<QPointF> m_wobbleControlOrigins;
+    QVector<QPointF> m_wobbleControlBuffer;
+    QVector<quint8> m_wobbleConstraints;
+    QVariantAnimation *m_wobbleAnimation = nullptr;
+    QElapsedTimer m_wobbleClock;
+    QPointF m_wobbleGrabLocal;
+    qreal m_wobbleMargin = 0;
+    qreal m_wobbleAccumulator = 0;
     std::unique_ptr<SurfaceWindowTransition> m_windowTransition;
     const QString m_appId;
     // App icon buffer from the prelaunch splash request, owned (locked) by this wrapper.

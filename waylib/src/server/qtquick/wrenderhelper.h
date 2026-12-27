@@ -12,10 +12,8 @@
 #include <QSGRendererInterface>
 #include <QString>
 
-#include <memory>
-#ifdef ENABLE_VULKAN_RENDER
 #include <functional>
-#endif
+#include <memory>
 
 QT_BEGIN_NAMESPACE
 class QQuickRenderControl;
@@ -28,6 +26,9 @@ class QRhiTexture;
 class QRhiTextureRenderTarget;
 class QRhiCommandBuffer;
 QT_END_NAMESPACE
+
+struct wlr_drm_syncobj_timeline;
+
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WRenderHelperPrivate;
@@ -49,6 +50,9 @@ public:
     // this before changing the Qt graphics API so callers that queried the
     // default earlier (tests, embedders) cannot keep a stale backend.
     static void resetGraphicsApiCache();
+    static bool hasVulkanSupport();
+    static bool isVulkanRenderer(wlr_renderer *renderer);
+    static const wlr_drm_format_set *renderFormats(wlr_renderer *renderer);
 
     // Result of setupRendererBackend(), reported once by the compositor after
     // backend selection and before the real backend is created.
@@ -88,7 +92,8 @@ public:
     RenderTarget acquireRenderTarget(QQuickRenderControl *rc, wlr_buffer *buffer,
                                      WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare,
                                      bool useVulkanBackdrop = false,
-                                     bool withDepthStencil = true);
+                                     bool withDepthStencil = true,
+                                     bool retainBuffer = false);
     QQuickRenderTarget preserveRenderTarget(wlr_buffer *buffer,
                                             bool useVulkanBackdrop = false) const;
     QQuickRenderTarget vulkanBackdropResumeRenderTarget(wlr_buffer *buffer) const;
@@ -155,13 +160,11 @@ public:
     // No-op for non-Vulkan backends; \a key only deduplicates registrations.
     static void addVulkanTeardownSweep(QRhi *rhi, const void *key);
 
-#ifdef ENABLE_VULKAN_RENDER
     // Resource destruction must follow the frame slot whose submission last
-    // used the resource. On Qt 6.12, endOffscreenFrame() no longer waits for
-    // the GPU unless a readback was requested; on Qt 6.11 it does wait, but
-    // QRhi still defers native image-view release to the next
-    // executeDeferredReleases(). Keeping wlroots textures and buffers until
-    // that point is required on both versions. A cleanup retired while a
+    // used the resource. On Qt 6.12, endOffscreenFrame() does not wait for the
+    // GPU unless a readback was requested, and QRhi still defers native
+    // image-view release to the next executeDeferredReleases(). Keeping
+    // wlroots textures and buffers until that point is required. A cleanup retired while a
     // frame is recording is attached to the current slot and drained after the
     // next beginOffscreenFrame() that waits the same slot; one retired after
     // endOffscreenFrame() is attached to the slot that just ended. In both
@@ -182,7 +185,31 @@ public:
     // cleanup callback from the QHash being iterated). Safe only after QRhi is
     // gone.
     static void flushDeferredVulkanCleanups();
-#endif
+
+    // Per-frame scanout fence. The compositor submits a VkSemaphore with the
+    // Qt Quick offscreen frame, exports it as a sync_file and imports it into a
+    // wlroots DRM timeline. Output commits then wait on that timeline instead
+    // of blocking the CPU in QRhi::finish().
+    static bool ensureVulkanFrameFence(QRhi *rhi, wlr_renderer *renderer);
+    static bool beginVulkanFrameFence(QRhi *rhi);
+    static bool prepareVulkanFrameFenceSubmit(QRhi *rhi);
+    static bool importVulkanFrameFence(QRhi *rhi);
+    static bool vulkanFrameFenceReady(QRhi *rhi);
+    // Stop creating new frame fences without destroying resources that may
+    // still be referenced by an in-flight submission. resetVulkanFrameFence()
+    // performs the final teardown after the queue is idle.
+    static void disableVulkanFrameFence(QRhi *rhi);
+    static QByteArray vulkanFrameFenceDeviceName(QRhi *rhi);
+    static bool lastVulkanFrameFence(QRhi *rhi,
+                                     wlr_drm_syncobj_timeline **timeline,
+                                     quint64 *point);
+    // Already-signalled point used by wlr_output_test_state() so libliftoff
+    // checks the IN_FENCE_FD capability of layer/cursor planes before the
+    // compositor decides which layers need software composition.
+    static bool vulkanFrameFenceProbe(QRhi *rhi,
+                                      wlr_drm_syncobj_timeline **timeline,
+                                      quint64 *point);
+    static void resetVulkanFrameFence(QRhi *rhi);
 
     struct TextureEntry {
         wlr_buffer *buffer;
@@ -199,11 +226,9 @@ public:
                                        QRhiTexture *texture, QRhi *rhi, int rhiFlags);
     static wlr_buffer *lookupBuffer(const QRhiRenderTarget *rt);
     static wlr_buffer *lookupBuffer(const QRhiTexture *texture);
-    // VkImageUsageFlags of the wlroots render buffer behind \a texture, or 0
-    // when the texture is not a tracked output render target. The
-    // RenderBufferBlitter uses it to require VK_IMAGE_USAGE_SAMPLED_BIT before
-    // sampling the canvas directly instead of copying it.
-    static quint32 lookupBufferUsage(const QRhiTexture *texture);
+    // Direct backdrop sampling requires an imported image with sampled usage.
+    static bool canSampleRenderBuffer(const QRhiTexture *texture);
+    static int renderBufferVkFormat(const QRhiTexture *texture);
     // False when WAYLIB_VULKAN_DIRECT_BACKDROP=0. It gates both the wlroots
     // sampled-usage opt-in and the direct backdrop path, so disabling it also
     // removes the extra VkImage usage from every output buffer.

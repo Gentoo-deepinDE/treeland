@@ -69,12 +69,14 @@ extern "C" {
 #if defined(WLR_HAVE_GLES2_RENDERER)
 #include <wlr/render/gles2.h>
 #endif
+#include <wlr/render/drm_syncobj.h>
 #include <wlr/render/interface.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/swapchain.h>
-#if defined(WLR_HAVE_VULKAN_RENDERER)
+// wlr_renderer_is_vk() and the Vulkan buffer helpers are used outside
+// ENABLE_VULKAN_RENDER guards; dde-wlroots installs this header in every
+// renderer configuration, so include it even when the Vulkan renderer is off.
 #include <wlr/render/vulkan.h>
-#endif
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_alpha_modifier_v1.h>
@@ -125,6 +127,7 @@ extern "C" {
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xdg_foreign_v1.h>
 #include <wlr/types/wlr_xdg_foreign_v2.h>
 #include <wlr/types/wlr_xcursor_manager.h>

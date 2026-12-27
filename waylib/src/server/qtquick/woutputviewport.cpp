@@ -6,7 +6,7 @@
 #include "woutput.h"
 #include "woutputhelper.h"
 #include "wsgtextureprovider.h"
-#include "wbufferrenderer_p.h"
+#include "woutputbufferrenderer_p.h"
 
 #include <wlr_all.h>
 
@@ -20,7 +20,7 @@ void WOutputViewportPrivate::init()
     Q_ASSERT(!bufferRenderer);
     Q_Q(WOutputViewport);
 
-    bufferRenderer = new WBufferRenderer(q);
+    bufferRenderer = new WOutputBufferRenderer(q);
     QQuickItemPrivate::get(bufferRenderer)->anchors()->setFill(q);
     QObject::connect(bufferRenderer, &WBufferRenderer::cacheBufferChanged,
                      q, &WOutputViewport::cacheBufferChanged);
@@ -44,6 +44,7 @@ void WOutputViewportPrivate::initForOutput()
     QObject::connect(output, &WOutput::modeChanged, q, [this] {
         updateImplicitSize();
     });
+    QObject::connect(output, &WOutput::beforeDestroy, q, &WOutputViewport::invalidate);
 
     updateImplicitSize();
 }
@@ -76,28 +77,8 @@ void WOutputViewportPrivate::updateImplicitSize()
 
 void WOutputViewportPrivate::updateRenderBufferSource()
 {
-    QList<QQuickItem*> sources;
-
-    if (input) {
-        sources.append(input);
-    } else {
-        // the "nullptr" is on behalf of the window's contentItem
-        sources.append(nullptr);
-    }
-
-    if (extraRenderSource)
-        sources.append(extraRenderSource);
-
+    bufferRenderer->attachViewport(viewport, input, true);
     forceRender = true;
-    bufferRenderer->setSourceList(sources, true);
-}
-
-void WOutputViewportPrivate::setExtraRenderSource(QQuickItem *source)
-{
-    if (extraRenderSource == source)
-        return;
-    extraRenderSource = source;
-    updateRenderBufferSource();
 }
 
 WOutputViewport::WOutputViewport(QQuickItem *parent)
@@ -111,16 +92,27 @@ WOutputViewport::~WOutputViewport()
     invalidate();
 }
 
+WBufferRenderer *WOutputViewport::bufferRenderer() const
+{
+    W_DC(WOutputViewport);
+    return d->bufferRenderer;
+}
+
 void WOutputViewport::invalidate()
 {
     W_D(WOutputViewport);
-    if (d->componentComplete && d->output && d->window) {
+    if (d->attached && d->output && d->window) {
         // detach() can synchronously notify layer changes after removing this
         // viewport from the render window. Mark it detached first so slots
         // querying layers during that notification don't look it up again.
         d->attached = false;
         d->outputWindow()->detach(this);
+    }
+    if (d->output) {
+        d->output->disconnect(this);
         d->output = nullptr;
+        if (d->bufferRenderer)
+            d->bufferRenderer->setOutput(nullptr);
     }
 }
 
@@ -145,7 +137,7 @@ QSGTextureProvider *WOutputViewport::textureProvider() const
 WSGTextureProvider *WOutputViewport::wTextureProvider() const
 {
     W_DC(WOutputViewport);
-    return qobject_cast<WSGTextureProvider*>(d->bufferRenderer->textureProvider());
+    return d->bufferRenderer->wTextureProvider();
 }
 
 WOutputRenderWindow *WOutputViewport::outputRenderWindow() const
@@ -171,10 +163,17 @@ void WOutputViewport::setInput(QQuickItem *item)
     if (d->input == item)
         return;
 
+    // Reset both the projection and the renderer's source list before the
+    // next commit can revalidate a frame recorded from the disappearing item.
+    if (d->input)
+        disconnect(d->input, &QObject::destroyed, this, &WOutputViewport::resetInput);
     d->input = item;
+    if (item && item != this)
+        connect(item, &QObject::destroyed, this, &WOutputViewport::resetInput);
 
     if (d->output) {
         d->updateRenderBufferSource();
+        d->update();
     }
 
     Q_EMIT inputChanged();
@@ -195,6 +194,13 @@ void WOutputViewport::setOutput(WOutput *newOutput)
 {
     W_D(WOutputViewport);
 
+    if (d->output == newOutput)
+        return;
+    if (!newOutput) {
+        invalidate();
+        Q_EMIT outputChanged();
+        return;
+    }
     Q_ASSERT(!d->output || !newOutput);
 
     if (d->output && newOutput) {
@@ -204,10 +210,8 @@ void WOutputViewport::setOutput(WOutput *newOutput)
 
     d->output = newOutput;
 
-    if (d->componentComplete) {
-        if (newOutput)
-            d->initForOutput();
-    }
+    if (d->componentComplete)
+        d->initForOutput();
     Q_EMIT outputChanged();
 }
 
@@ -446,12 +450,12 @@ QMatrix4x4 WOutputViewport::mapToViewport(QQuickItem *item) const
 
 QRectF WOutputViewport::mapToOutput(QQuickItem *source, const QRectF &geometry) const
 {
-    return (mapToViewport(source) * sourceRectToTargetRectTransfrom()).mapRect(geometry);
+    return (sourceRectToTargetRectTransfrom() * mapToViewport(source)).mapRect(geometry);
 }
 
 QPointF WOutputViewport::mapToOutput(QQuickItem *source, const QPointF &position) const
 {
-    return (mapToViewport(source) * sourceRectToTargetRectTransfrom()).map(position);
+    return (sourceRectToTargetRectTransfrom() * mapToViewport(source)).map(position);
 }
 
 bool WOutputViewport::ignoreViewport() const
@@ -494,15 +498,17 @@ QList<WOutputLayer *> WOutputViewport::hardwareLayers() const
 QList<WOutputViewport *> WOutputViewport::depends() const
 {
     W_DC(WOutputViewport);
-    return d->depends;
+    // A destroyed producer remains an unsatisfied dependency until the
+    // consumer is reconfigured. Never match a new viewport at the same address.
+    return {d->depends.cbegin(), d->depends.cend()};
 }
 
 void WOutputViewport::setDepends(const QList<WOutputViewport *> &newDepends)
 {
     W_D(WOutputViewport);
-    if (d->depends == newDepends)
+    if (depends() == newDepends)
         return;
-    d->depends = newDepends;
+    d->depends = {newDepends.cbegin(), newDepends.cend()};
     Q_EMIT dependsChanged();
 }
 

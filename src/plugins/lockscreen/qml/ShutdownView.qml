@@ -10,11 +10,18 @@ FocusScope {
 
     signal switchUser()
 
+    Keys.onEscapePressed: function(event) {
+        GreeterProxy.showShutdownView = false
+        event.accepted = true
+    }
+
     // The menu focuses the button the caller asked for; with no preference and
     // when opened from the dock it is the lock button, the entry point when it
     // is shown at all. Focus does not come back on its own when an ancestor
     // only becomes visible later, so re-apply it then.
     function applyFocus() {
+        if (!visible || !enabled)
+            return
         if (powerList.focusPowerButton(GreeterProxy.shutdownMenuFocus))
             return
         powerList.focusItem(GreeterProxy.shutdownMenuFocus === WaylandServer.ShutdownMenuFocus.LogOut
@@ -24,6 +31,10 @@ FocusScope {
     Component.onCompleted: applyFocus()
     onVisibleChanged: {
         if (visible)
+            applyFocus()
+    }
+    onEnabledChanged: {
+        if (enabled)
             applyFocus()
     }
 
@@ -45,7 +56,7 @@ FocusScope {
     PowerList {
         id: powerList
         width: parent.width
-        height: 140
+        height: implicitHeight
         anchors {
             top: parent.top
             topMargin: parent.height / 5 * 2

@@ -98,6 +98,8 @@ public:
 
     void attachInputDevice(WInputDevice *device);
     void detachInputDevice(WInputDevice *device);
+    // Preserve the last advertised capabilities until device updates resume.
+    void setDeviceCapabilityUpdatesEnabled(bool enabled);
 
     void setXkbRuleNames(const struct xkb_rule_names &rules);
 
@@ -145,11 +147,13 @@ public:
     QByteArrayView interfaceName() const override;
 
 Q_SIGNALS:
+    void cursorChanged();
     void keyboardChanged();
     void keyboardFocusSurfaceChanged();
     void requestCursorShape(WAYLIB_SERVER_NAMESPACE::WGlobal::CursorShape shape);
     void requestCursorSurface(WAYLIB_SERVER_NAMESPACE::WSurface *surface, const QPoint &hotspot);
     void requestDrag(WAYLIB_SERVER_NAMESPACE::WSurface *surface);
+    void dragEnded();
     // The icon surface currently presented for a drag. Unlike requestDrag,
     // this is also cleared when the drag ends while the client keeps its icon
     // wl_surface alive.
@@ -202,7 +206,7 @@ protected:
     void notifyTouchUp(WCursor *cursor, WInputDevice *device, int32_t touch_id, uint32_t time_msec);
     void notifyTouchFrame(WCursor *cursor);
 
-    void setCursorShape(wlr_seat_client *client, WGlobal::CursorShape shape);
+    void setCursorShape(wlr_seat_client *client, uint32_t serial, WGlobal::CursorShape shape);
 };
 
 WAYLIB_SERVER_END_NAMESPACE

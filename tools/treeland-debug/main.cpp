@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -14,6 +15,8 @@
 #include <QLocalSocket>
 #include <QProcess>
 #include <QRemoteObjectNode>
+#include <QRemoteObjectReplica>
+#include <QUuid>
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -22,6 +25,8 @@
 
 #include <algorithm>
 #include <csignal>
+#include <fcntl.h>
+#include <iterator>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -34,94 +39,39 @@
 #include "debugsession.h"
 #include "debugswitch.h"
 #include "shellline.h"
+#include <QSaveFile>
 #ifdef TREELAND_DEBUG_LISTEN
 #include "debugserver.h"
 #endif
 
+#include "terminationsignals.h"
 #include "treelanddebugsocket.h"
 
 #include "rep_treeland_windowtree_replica.h"
 
 namespace {
 
-// Write-end of a self-pipe used by the SIGINT handler; the handler writes a
-// byte here so the Qt event loop (via QSocketNotifier) can react safely.
-int g_sigintWriteFd = -1;
-
-void sigintHandler(int)
+// Ctrl+C has to end the process even when SIGINT arrived ignored: an ignored
+// disposition survives execve, so a launcher that ignores it (the pkexec
+// re-exec below, a background job, some terminals) would leave a stalled
+// connect phase uninterruptible -- the tool never looked at SIGINT before the
+// shell ran.  Take the signal over at startup instead of trusting what we
+// inherited, and terminate the way the default disposition would.
+void terminateOnSigint(int)
 {
-    g_debugInterrupted = 1;
-    if (g_sigintWriteFd >= 0) {
-        char c = 0;
-        const ssize_t r = ::write(g_sigintWriteFd, &c, 1);
-        (void)r;
-    }
-}
-
-// RAII guard that, while alive, routes SIGINT (Ctrl+C) to
-// QCoreApplication::quit() instead of terminating the process. Used in the
-// shell so live commands (top/events/watch) can be interrupted back to the
-// REPL. Uses the self-pipe trick so the signal handler stays async-signal-safe.
-class SigIntInterrupt
-{
-    SigIntInterrupt(const SigIntInterrupt &) = delete;
-    SigIntInterrupt &operator=(const SigIntInterrupt &) = delete;
-
-public:
-    SigIntInterrupt() = default;
-    ~SigIntInterrupt() { restore(); }
-
-    bool install();
-    void restore();
-
-private:
-    int m_pipe[2] = {-1, -1};
-    QSocketNotifier *m_notifier = nullptr;
-    struct sigaction m_oldAction {};
-    bool m_installed = false;
-    QObject m_context;
-};
-
-bool SigIntInterrupt::install()
-{
-    g_debugInterrupted = 0;
-    if (::pipe(m_pipe) != 0)
-        return false;
-    g_sigintWriteFd = m_pipe[1];
-
-    m_notifier = new QSocketNotifier(m_pipe[0], QSocketNotifier::Read, &m_context);
-    QObject::connect(m_notifier, &QSocketNotifier::activated, &m_context, [this]() {
-        char buf[16];
-        while (::read(m_pipe[0], buf, sizeof(buf)) > 0) { }
-        QCoreApplication::quit();
-    });
-
     struct sigaction sa {};
-    sa.sa_handler = &sigintHandler;
-    sa.sa_flags = SA_RESTART;
+    sa.sa_handler = SIG_DFL;
     sigemptyset(&sa.sa_mask);
-    m_installed = (::sigaction(SIGINT, &sa, &m_oldAction) == 0);
-    return m_installed;
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::raise(SIGINT);
 }
 
-void SigIntInterrupt::restore()
+void ownSigintDisposition()
 {
-    g_debugInterrupted = 0;
-    if (m_installed) {
-        ::sigaction(SIGINT, &m_oldAction, nullptr);
-        m_installed = false;
-    }
-    g_sigintWriteFd = -1;
-    if (m_notifier)
-        m_notifier->setEnabled(false);
-    if (m_pipe[0] >= 0) {
-        ::close(m_pipe[0]);
-        m_pipe[0] = -1;
-    }
-    if (m_pipe[1] >= 0) {
-        ::close(m_pipe[1]);
-        m_pipe[1] = -1;
-    }
+    struct sigaction sa {};
+    sa.sa_handler = &terminateOnSigint;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGINT, &sa, nullptr);
 }
 
 // Verbosity of this client's own stderr diagnostics; --log-level selects it.
@@ -530,12 +480,20 @@ QString helpText()
         "  --url <url>          Remote object host URL (default: $TREELAND_DEBUG_SOCKET,\n"
         "                       else the build-specific socket found by probing)\n"        "  --name <name>        Remote object name (default: WindowTree)\n"
         "  --timeout-ms <n>     Request timeout in milliseconds (default: 30000)\n"
+        "  --connect-timeout-ms <n>\n"
+        "                       How long to wait for the compositor on startup, in\n"
+        "                       milliseconds (default: 25000)\n"
         "  --json               Emit machine-readable JSON for every inspection command\n"
         "                       (the same JSON the `listen` API returns)\n"
         "  --preview            Force inline image preview in terminal (auto-detected by default)\n"
         "  --no-preview         Disable inline image preview\n"
         "  --no-escalate        Do not attempt polkit privilege escalation; report the\n"
         "                       requirement instead (scripts, CI)\n"
+        "  --tui                Ask polkit for the password on this terminal instead of\n"
+        "                       through the desktop agent (the default in a tty or ssh\n"
+        "                       session)\n"
+        "  --gui                Ask polkit through the desktop agent (the default in a\n"
+        "                       wayland or x11 session)\n"
         "  --log-level <level>  Verbosity of this client's own stderr diagnostics:\n"
         "                       error, warning, info (default) or debug.  Only info\n"
         "                       and debug differ today; debug also names the socket\n"
@@ -576,19 +534,65 @@ QString helpText()
         "  event motion <x> <y>       Move the cursor to (x, y)\n"
         "  event button <btn> [act]   Send a pointer button; btn = left|right|middle|<code>,\n"
         "                             act = press|release|click (default click)\n"
+        "  event scroll <steps>       Scroll vertically (positive up, negative down)\n"
         "  event key <key> [act]      Send a keyboard event; key = name|<code>,\n"
         "                             name = Qt::Key enum (Escape, Return, Space, ...),\n"
         "                             act = press|release|tap (default tap)\n"
         "\n"
         "Image capture:\n"
-        "  screenshot output [name] [file]   Grab an output (name optional, primary by default)\n"
+        "  screenshot output [name] [file]   Grab an output's last committed primary buffer\n"
+        "                                    (name optional, primary by default)\n"
+        "  screenshot output [name] [file] --layer #<id>\n"
+        "                                    Grab one output layer's own buffer; the id is the\n"
+        "                                    scene item the layer hangs on, as the scene dump\n"
+        "                                    prints it\n"
+        "  screenshot output [name] [file] --compose\n"
+        "                                    Composite every layer onto the primary buffer first\n"
         "  screenshot window <id> [file]     Grab a single window\n"
+        "Damage diagnostics:\n"
+        "  damage highlight on|off     Toggle the compositor's damage-region overlay\n"
+        "  damage highlight color <c>  Solid fill = content (flush) damage; default red\n"
+        "  damage highlight outline-color <c>  Hollow outline = GPU redraw (render) damage;\n"
+        "                                      default blue (#aarrggbb, #rrggbb or a name)\n"
+        "  damage highlight fade <ms>  How long a damage rectangle stays visible (default 500)\n"
+        "  damage tracking on|off      Enable/disable damage tracking for this session\n"
+        "  damage record <output> <dir> Save each committed output frame as PNG plus per-frame damage JSON\n"
+        "                             Stop with Ctrl+C; existing non-empty directories are refused\n"
+        "  damage stop                Stop an active recorder (also auto-stops if its client disappears)\n"
+        "  buffernodes <dir> [win] [item]  Dump each backdrop blitter's cached texture (PNG) plus\n"
+        "                             the framebuffer region it copied (nodes.jsonl), written after\n"
+        "                             the next rendered frame; [win] and [item] scope it to one\n"
+        "                             window and one scene item (as in `scene`)\n"
+        "\n"
+        "Compositor logging (the running process only, nothing is persisted):\n"
+        "  log                        Show the rules treeland-debug applied to the\n"
+        "                             compositor, and the compositor's startup rules\n"
+        "  log <category> <level>     Hold one category at a level: debug, info, warning\n"
+        "                             or error, e.g. `log treeland.input debug`. The\n"
+        "                             name matches exactly; use `treeland.input.*` for a\n"
+        "                             whole subtree. Other categories keep their rules\n"
+        "  log <rule>                 Apply one Qt rule to its category, e.g.\n"
+        "                             `log treeland.input.debug=false`. Other categories\n"
+        "                             keep their rules\n"
+        "  log <rules>                Apply a whole rule set, e.g.\n"
+        "                             'treeland.*.debug=true;treeland.input.debug=true'.\n"
+        "                             Any ';'-separated or multi-argument list, and any\n"
+        "                             rule with a '*', replaces the rules in effect; a\n"
+        "                             rule the compositor cannot read fails the call\n"
+        "                             instead of being dropped\n"
+        "  log reset                  Drop the rules and go back to the compositor's\n"
+        "                             startup rules (QT_LOGGING_RULES, QT_LOGGING_CONF)\n"
+        "  log show <category>        Stream log messages of a category in real time,\n"
+        "                             temporarily enabling it at debug level if needed.\n"
+        "                             Ctrl+C restores the original logging rules and exits.\n"
+        "                             e.g. `log show treeland.input`\n"
         "\n"
 #ifdef TREELAND_DEBUG_LISTEN
         "Server:\n"
         "  listen [--port <port>] [--host <addr>]   Start HTTP/WebSocket server (default 0.0.0.0:8080)\n"
-        "                             Every CLI capability is available as JSON over HTTP,\n"
+        "                             Most CLI capabilities are available as JSON over HTTP,\n"
         "                             WebSocket and MCP; screenshots return raw PNG bytes.\n"
+        "                             Damage frame recording is CLI-only.\n"
         "                             `debug` writes without escalating: a switch that needs\n"
         "                             root is reported as an error instead of prompting.\n"
         "\n"
@@ -598,6 +602,15 @@ QString helpText()
         "                             30 minutes (needs the connection this command arrives\n"
         "                             on, and in a release build that is root alone); every later\n"
         "                             call extends the window, an idle half hour closes it.\n"
+        "                             Where that root prompt appears follows --tui/--gui.\n"
+        "\n"
+        "Session control (one-shot only):\n"
+        "  unlock                       Clear the Treeland lock state without authentication\n"
+        "  login <user> --password-stdin  Log in as a user with the selected session\n"
+        "  unlock is an explicit debug bypass; it does not contact DDM/PAM.\n"
+        "  Anyone with socket access can unlock; a `no-auth` window grants it to every local user.\n"
+        "  Login passwords come from one piped or redirected stdin line, never an argument.\n"
+        "  Login exit 0 means DDM accepted the asynchronous request, not that it succeeded.\n"
         "\n"
         "Switch (no connection needed):\n"
         "  debug [on|off|status]      Read or write treeland's `remoteDebug` switch\n"
@@ -612,12 +625,63 @@ QString helpText()
         "                             work inside the REPL; Ctrl+C interrupts a live\n"
         "                             view and returns to the prompt. Tab completes a\n"
         "                             command and its subcommands (event, screenshot,\n"
-        "                             debug, listen), Up/Down recall earlier lines, and\n"
-        "                             Ctrl+C discards the line at the prompt.\n"
+        "                             debug, log, listen), Up/Down recall earlier lines,\n"
+        "                             and Ctrl+C discards the line at the prompt.\n"
         "  help                       Show this help\n"
         "\n"
         "Backward compatibility: `--tree` and `--cursor` are accepted as aliases for\n"
         "the `tree` and `cursor` commands.\n");
+}
+
+// Re-executes this program as root through @p pkexec, forwarding the original
+// arguments so the elevated copy runs the same command.  A terminal prompt first
+// registers pkttyagent for our own pid: polkit prefers an agent bound to the
+// exact subject over the session-wide desktop agent, so the password is asked
+// for in this terminal even while a desktop agent is running.
+int escalateThroughPkexec(const QString &pkexec, const QStringList &selfArgs,
+                          PolkitPrompt prompt)
+{
+    // Only the escalation paths end up here, so --no-escalate, help and listen
+    // keep working without a terminal.
+    if (prompt == PolkitPrompt::NoTerminal)
+        return fail(QStringLiteral("a polkit prompt needs a terminal here, but there is none; "
+                                   "use --gui, or run it from a terminal (ssh -t for a "
+                                   "remote shell)"));
+
+    QProcess agent;
+    if (prompt == PolkitPrompt::Terminal) {
+        const QString ttyAgent = QStandardPaths::findExecutable(QStringLiteral("pkttyagent"));
+        if (ttyAgent.isEmpty())
+            return fail(QStringLiteral("the terminal polkit prompt needs pkttyagent, but it was "
+                                       "not found — install polkit or use --gui"));
+        // stdin is forwarded so the agent inherits our terminal; its stdout
+        // stays a pipe because --notify-fd closes it once polkitd knows the agent.
+        agent.setInputChannelMode(QProcess::ForwardedInputChannel);
+        agent.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        agent.start(ttyAgent,
+                    { QStringLiteral("--notify-fd=1"), QStringLiteral("-p"),
+                      QString::number(::getpid()) });
+        // Waiting for that EOF keeps pkexec from racing ahead and handing the
+        // challenge to a desktop agent already registered for the session.
+        QEventLoop registered;
+        QTimer::singleShot(3000, &registered, &QEventLoop::quit);
+        QObject::connect(&agent, &QProcess::readChannelFinished, &registered,
+                         &QEventLoop::quit);
+        registered.exec();
+        if (agent.state() == QProcess::NotRunning)
+            return fail(QStringLiteral("the terminal polkit prompt is unavailable here; "
+                                       "use --gui"));
+    }
+
+    QStringList pkArgs;
+    pkArgs << QCoreApplication::applicationFilePath() << selfArgs;
+    const int rc = QProcess::execute(pkexec, pkArgs);
+
+    if (agent.state() != QProcess::NotRunning) {
+        agent.terminate();
+        agent.waitForFinished(1000);
+    }
+    return rc;
 }
 
 // `debug [on|off|status]`: the only command that does not go through the debug
@@ -626,7 +690,8 @@ QString helpText()
 // running compositor decides which key matters, and another user's key can only
 // be written as root.  The key access itself lives in debugswitch.cpp, shared
 // with the `listen` HTTP API.
-int runDebugSwitch(const QStringList &args, const QStringList &selfArgs, bool noEscalate)
+int runDebugSwitch(const QStringList &args, const QStringList &selfArgs, bool noEscalate,
+                   PolkitPrompt prompt)
 {
     const QString action = args.isEmpty() ? QStringLiteral("status") : args.first().toLower();
     const bool on = action == QLatin1String("on") || action == QLatin1String("true");
@@ -659,9 +724,7 @@ int runDebugSwitch(const QStringList &args, const QStringList &selfArgs, bool no
                             .arg(treelandUserName(uid))
                             .arg(uid));
         }
-        QStringList pkArgs;
-        pkArgs << QCoreApplication::applicationFilePath() << selfArgs;
-        return QProcess::execute(pkexec, pkArgs);
+        return escalateThroughPkexec(pkexec, selfArgs, prompt);
     }
 
     bool enabled = false;
@@ -708,12 +771,6 @@ QString remoteDebugOffHint()
 
 } // namespace
 
-// Definition of the extern declared in debugsession.h. Must live at global
-// namespace scope (NOT inside the anonymous namespace above) so it denotes the
-// same entity as the extern declaration — otherwise unqualified references
-// would be ambiguous between the anonymous-namespace and global symbols.
-volatile sig_atomic_t g_debugInterrupted = 0;
-
 // Executes a single one-shot command. Returns a process exit code.
 static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt,
                       const QString &command, const QStringList &args);
@@ -726,6 +783,10 @@ static int runEvents(Session &session, int timeoutMs, int intervalMs);
 
 // `watch` monitors a single window's changes.
 static int runWatch(Session &session, int timeoutMs, qint64 id, int intervalMs);
+static int runDamageRecord(Session &session, int timeoutMs,
+                           const QString &outputName, const QString &directory);
+// `log show <category>` streams compositor log messages of a category.
+static int runLogShow(Session &session, int timeoutMs, const QString &category);
 // `shell` reads commands from stdin.
 static int runShell(Session &session, int timeoutMs, bool json, int previewOpt,
                     const QString &connectedUrl, const QStringList &candidateUrls);
@@ -795,8 +856,8 @@ static void printSocketNotes(const QStringList &leftover, const QStringList &ina
 // Without root, a release socket that is switched off is not merely "slower to
 // answer": it is mode 0000 inside a directory we may not traverse, so
 // `geteuid() != 0` can neither stat() it nor connect to it -- a probe on it just
-// burns the whole --timeout-ms (30 s by default) before the password prompt that
-// would make it reachable.  Keep only the candidates our own credentials can
+// burns the whole --connect-timeout-ms (25 s by default) before the password
+// prompt that would make it reachable.  Keep only the candidates our own credentials can
 // reach.  The mode is a sufficient test because the only socket modes here are
 // 0000 (root only) and 0666 (open to every user, either the no-auth window or a
 // debug build) -- see treelandDebugSetSocketAccess().
@@ -1008,6 +1069,7 @@ void printSourceNotice(const QString &connectedUrl, const QStringList &candidate
 
 int main(int argc, char *argv[])
 {
+    ownSigintDisposition();
     QCoreApplication application(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("treeland-debug"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
@@ -1021,11 +1083,15 @@ int main(int argc, char *argv[])
     QString name = QStringLiteral("WindowTree");
     int timeoutMs = 30000;
     bool timeoutOk = true;
+    int connectTimeoutMs = 25000;
+    bool connectTimeoutOk = true;
     bool json = false;
     bool previewOpt = 0; // 0=auto-detect, 1=force on, 2=force off
     bool compatTree = false;
     bool compatCursor = false;
     bool noEscalate = false;
+    bool forceTui = false;
+    bool forceGui = false;
     bool logLevelOk = true;
     QStringList rest;
 
@@ -1056,6 +1122,16 @@ int main(int argc, char *argv[])
             timeoutMs = arg.mid(13).toInt(&ok);
             if (!ok)
                 timeoutOk = false;
+        } else if (arg == QLatin1String("--connect-timeout-ms")) {
+            bool ok = false;
+            connectTimeoutMs = next().toInt(&ok);
+            if (!ok)
+                connectTimeoutOk = false;
+        } else if (arg.startsWith(QLatin1String("--connect-timeout-ms="))) {
+            bool ok = false;
+            connectTimeoutMs = arg.mid(21).toInt(&ok);
+            if (!ok)
+                connectTimeoutOk = false;
         }
         else if (arg == QLatin1String("--preview"))
             previewOpt = 1;
@@ -1065,6 +1141,10 @@ int main(int argc, char *argv[])
             json = true;
         else if (arg == QLatin1String("--no-escalate"))
             noEscalate = true;
+        else if (arg == QLatin1String("--tui"))
+            forceTui = true;
+        else if (arg == QLatin1String("--gui"))
+            forceGui = true;
         else if (arg == QLatin1String("--log-level")) {
             bool ok = false;
             g_logLevel = parseLogLevel(next(), &ok);
@@ -1094,11 +1174,34 @@ int main(int argc, char *argv[])
     if (!timeoutOk || timeoutMs < 0)
         return fail("--timeout-ms must be a non-negative integer");
 
+    if (!connectTimeoutOk || connectTimeoutMs < 0)
+        return fail("--connect-timeout-ms must be a non-negative integer");
+
     if (!logLevelOk)
         return fail("--log-level must be one of error, warning, info, debug");
 
     if (urlExplicit && url.isEmpty())
         return fail("--url requires a non-empty value");
+
+    if (forceTui && forceGui)
+        return fail("--tui and --gui are mutually exclusive");
+
+    // Where a polkit prompt can reach the caller: a text agent needs a
+    // controlling terminal, and a graphical session has its own agent.  The
+    // session type comes from logind via pam_systemd, so a VT login counts like
+    // an ssh session does.  --tui/--gui override the result.
+    bool hasTty = false;
+    {
+        QFile tty(QStringLiteral("/dev/tty"));
+        hasTty = tty.open(QIODevice::ReadWrite);
+    }
+    const PolkitPrompt prompt = polkitPromptMode(
+        forceTui, forceGui, hasTty,
+        qEnvironmentVariable("XDG_SESSION_TYPE").toLower(),
+        qEnvironmentVariableIsSet("SSH_CONNECTION") || qEnvironmentVariableIsSet("SSH_TTY"));
+    QStringList originalArgs;
+    for (int i = 1; i < argc; ++i)
+        originalArgs.append(QString::fromUtf8(argv[i]));
 
     // Resolution order: `--url` (already in `url`), then $TREELAND_DEBUG_SOCKET,
     // then the built-in probing below.  The variable is read only when the flag
@@ -1130,10 +1233,7 @@ int main(int argc, char *argv[])
     // The switch command runs without the socket -- it is what makes one exist --
     // so it is dispatched before any connection or escalation below.
     if (command == QLatin1String("debug")) {
-        QStringList selfArgs;
-        for (int i = 1; i < argc; ++i)
-            selfArgs.append(QString::fromUtf8(argv[i]));
-        return runDebugSwitch(commandArgs, selfArgs, noEscalate);
+        return runDebugSwitch(commandArgs, originalArgs, noEscalate, prompt);
     }
 
 #ifndef TREELAND_DEBUG_DEV_BUILD
@@ -1168,7 +1268,7 @@ int main(int argc, char *argv[])
         const ParseResult parsed = parseCommand(command, commandArgs);
         if (!parsed.ok)
             return fail(parsed.error);
-        DebugServer server(candidateUrls, name, timeoutMs);
+        DebugServer server(candidateUrls, name, timeoutMs, connectTimeoutMs);
         if (!server.listen(parsed.host, parsed.port))
             return fail(QStringLiteral("listen: failed to bind to %1:%2").arg(parsed.host).arg(parsed.port));
         QTextStream(stdout) << "treeland-debug listening on " << parsed.host << ":" << parsed.port << "\n";
@@ -1178,7 +1278,7 @@ int main(int argc, char *argv[])
 
     // A local candidate whose socket file is absent cannot connect, so skip it
     // instead of spending a probe timeout on it: with several runtime
-    // directories a short --timeout-ms would otherwise be exhausted before a
+    // directories a short --connect-timeout-ms would otherwise be exhausted before a
     // live socket later in the list is reached.  If none exists, keep the full
     // list so the diagnostics below still name every place that was searched.
     const QStringList connectUrls = treelandDebugExistingSocketUrls(candidateUrls);
@@ -1194,7 +1294,7 @@ int main(int argc, char *argv[])
 
     Session session;
     QString connectedUrl;
-    if (!connectSession(session, probeUrls, name, timeoutMs, &connectedUrl)) {
+    if (!connectSession(session, probeUrls, name, connectTimeoutMs, &connectedUrl)) {
 #ifndef TREELAND_DEBUG_DEV_BUILD
         // Only now, with the socket proven unreachable as ourselves, is a polkit
         // password prompt worth asking for.  --no-escalate never prompts: it
@@ -1215,14 +1315,10 @@ int main(int argc, char *argv[])
                                             "but pkexec was not found — install polkit "
                                             "or run as root"));
             }
-            // Re-exec ourselves through pkexec, forwarding every original
-            // argument so the elevated copy runs the same command.
-            const QString exe = QCoreApplication::applicationFilePath();
-            QStringList pkArgs;
-            pkArgs << exe;
-            for (int i = 1; i < argc; ++i)
-                pkArgs << QString::fromUtf8(argv[i]);
-            return QProcess::execute(pkexec, pkArgs);
+            // Re-exec ourselves through pkexec (or the terminal agent it needs),
+            // forwarding every original argument so the elevated copy runs the
+            // same command.
+            return escalateThroughPkexec(pkexec, originalArgs, prompt);
         }
 #endif
         if (!urlConfigured)
@@ -1241,6 +1337,35 @@ int main(int argc, char *argv[])
         rc = runCommand(session, timeoutMs, json, previewOpt, command, commandArgs);
     printSourceNotice(connectedUrl, candidateUrls, false);
     return rc;
+}
+
+static bool readPasswordFromStdin(QString *password, QString *error)
+{
+    if (::isatty(STDIN_FILENO)) {
+        *error = QStringLiteral("password input must be piped or redirected, not read from a terminal");
+        return false;
+    }
+
+    QFile input;
+    if (!input.open(STDIN_FILENO, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) {
+        *error = QStringLiteral("could not read password from stdin");
+        return false;
+    }
+
+    QByteArray secret = input.readAll();
+    if (secret.endsWith('\n'))
+        secret.chop(1);
+    if (secret.endsWith('\r'))
+        secret.chop(1);
+    if (secret.contains('\n') || secret.contains('\r')) {
+        secret.fill('\0');
+        *error = QStringLiteral("password input must contain exactly one line");
+        return false;
+    }
+
+    *password = QString::fromUtf8(secret);
+    secret.fill('\0');
+    return true;
 }
 
 static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt,
@@ -1327,6 +1452,49 @@ static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt
             printIdle(info);
         return EXIT_SUCCESS;
     }
+    case DebugCommand::Login: {
+        QString password;
+        QString inputError;
+        if (!readPasswordFromStdin(&password, &inputError))
+            return fail(inputError);
+
+        bool accepted = false;
+        const bool responded =
+            waitSlot(replica->requestLogin(parsed.target, password), timeoutMs, &accepted);
+        password.fill(QChar{});
+        if (!responded)
+            return fail("login request failed or timed out");
+        if (!accepted)
+            return fail("Treeland rejected the login request; the greeter or session may be unavailable");
+
+        if (json) {
+            printJson(QJsonDocument(QJsonObject{
+                { "requestSubmitted", true },
+                { "user", parsed.target },
+                { "authenticationIsAsynchronous", true },
+            }));
+        } else {
+            QTextStream(stdout) << "login request submitted to DDM; success is asynchronous\n";
+        }
+        return EXIT_SUCCESS;
+    }
+    case DebugCommand::Unlock: {
+        bool unlocked = false;
+        if (!waitSlot(replica->requestUnlock(), timeoutMs, &unlocked))
+            return fail("unlock request failed or timed out");
+        if (!unlocked)
+            return fail("Treeland refused: not locked, authentication pending, or greeter unavailable");
+
+        if (json) {
+            printJson(QJsonDocument(QJsonObject{
+                { "unlocked", true },
+                { "authenticationBypassed", true },
+            }));
+        } else {
+            QTextStream(stdout) << "Treeland lock state cleared without DDM/PAM authentication\n";
+        }
+        return EXIT_SUCCESS;
+    }
     case DebugCommand::NoAuth: {
         bool result = false;
         if (!waitSlot(replica->requestNoAuth(), timeoutMs, &result))
@@ -1350,6 +1518,54 @@ static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt
             printJson(QJsonDocument(shortcutsToJson(shortcuts)));
         else
             printShortcutsTable(shortcuts);
+        return EXIT_SUCCESS;
+    }
+    // ---- runtime logging ----
+    case DebugCommand::Log: {
+        if (parsed.action != QLatin1String("show")) {
+            QString rules = parsed.rules;
+            if (parsed.mergeRules) {
+                // Incremental form: the compositor owns the rules in effect, so
+                // read them back and fold this change into them.
+                QString current;
+                if (!waitSlot(replica->getLogRules(), timeoutMs, &current))
+                    return fail(QStringLiteral("getLogRules() failed"));
+                rules = mergeLogRules(current, rules);
+            }
+            bool result = false;
+            if (!waitSlot(replica->setLogRules(rules), timeoutMs, &result))
+                return fail(QStringLiteral("setLogRules() failed"));
+            if (!result) {
+                qWarning().noquote()
+                    << "the compositor rejected the rules; each line must read "
+                       "category[.type]=true|false (types: debug, info, warning, "
+                       "critical); the previous rules are still in effect, run "
+                       "`treeland-debug log` to see them";
+            }
+            QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+            return result ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+        QString rules, startupRules;
+        if (!waitSlot(replica->getLogRules(), timeoutMs, &rules))
+            return fail(QStringLiteral("getLogRules() failed"));
+        if (!waitSlot(replica->getStartupLogRules(), timeoutMs, &startupRules))
+            return fail(QStringLiteral("getStartupLogRules() failed"));
+        if (json) {
+            printJson(QJsonDocument(QJsonObject{
+                { QStringLiteral("rules"), rules },
+                { QStringLiteral("startupRules"), startupRules },
+            }));
+            return EXIT_SUCCESS;
+        }
+        QTextStream out(stdout);
+        out << fieldLine(QStringLiteral("Rules"),
+                         rules.isEmpty() ? QStringLiteral("(startup rules)")
+                                         : QString(rules).replace(QLatin1Char('\n'),
+                                                                  QStringLiteral("; ")));
+        out << fieldLine(QStringLiteral("Startup"),
+                         startupRules.isEmpty()
+                             ? QStringLiteral("(none; QT_LOGGING_RULES unset)")
+                             : startupRules);
         return EXIT_SUCCESS;
     }
     // ---- window control ----
@@ -1443,6 +1659,13 @@ static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt
         QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
         return result ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    case DebugCommand::EventScroll: {
+        bool result = false;
+        if (!waitSlot(replica->sendPointerScroll(parsed.steps), timeoutMs, &result))
+            return fail("sendPointerScroll() failed");
+        QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     case DebugCommand::EventKey: {
         bool result = false;
         const int code = parsed.code;
@@ -1455,9 +1678,10 @@ static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt
                 return fail("sendKey() failed");
         } else { // tap
             bool r1 = false, r2 = false;
-            if (!waitSlot(replica->sendKey(code, true), timeoutMs, &r1))
-                return fail("sendKey() failed");
-            if (!waitSlot(replica->sendKey(code, false), timeoutMs, &r2))
+            auto press = replica->sendKey(code, true);
+            auto release = replica->sendKey(code, false);
+            const bool pressReplied = waitSlot(press, timeoutMs, &r1);
+            if (!pressReplied || !waitSlot(release, timeoutMs, &r2))
                 return fail("sendKey() failed");
             result = r1 && r2;
         }
@@ -1467,7 +1691,7 @@ static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt
     // ---- image capture ----
     case DebugCommand::ScreenshotOutput: {
         QByteArray data;
-        replica->captureOutput(parsed.outputName);
+        replica->captureOutput(parsed.outputName, parsed.layerItemId, parsed.compose);
         if (!waitCaptureResult(replica, timeoutMs, &data))
             return fail("captureOutput() failed");
         if (data.isEmpty())
@@ -1498,6 +1722,68 @@ static int runCommand(Session &session, int timeoutMs, bool json, int previewOpt
         if (previewOpt != 2)
             previewImage(data, previewOpt == 1);
         return EXIT_SUCCESS;
+    }
+    case DebugCommand::DamageHighlight: {
+        const bool enabled = parsed.action == QLatin1String("on");
+        bool result = false;
+        if (!waitSlot(replica->setDamageHighlight(enabled), timeoutMs, &result))
+            return fail("setDamageHighlight() failed");
+        QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    case DebugCommand::DamageHighlightColor: {
+        bool result = false;
+        if (!waitSlot(replica->setDamageHighlightColor(parsed.color), timeoutMs, &result))
+            return fail("setDamageHighlightColor() failed");
+        QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    case DebugCommand::DamageHighlightOutlineColor: {
+        bool result = false;
+        if (!waitSlot(replica->setDamageHighlightOutlineColor(parsed.color), timeoutMs, &result))
+            return fail("setDamageHighlightOutlineColor() failed");
+        QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    case DebugCommand::DamageHighlightFadeMs: {
+        bool result = false;
+        if (!waitSlot(replica->setDamageHighlightFadeMs(parsed.fadeMs), timeoutMs, &result))
+            return fail("setDamageHighlightFadeMs() failed");
+        QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    case DebugCommand::DamageTracking: {
+        const bool enabled = parsed.action == QLatin1String("on");
+        bool result = false;
+        if (!waitSlot(replica->setDamageTrackingEnabled(enabled), timeoutMs, &result))
+            return fail("setDamageTrackingEnabled() failed");
+        QTextStream(stdout) << (result ? "ok" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    case DebugCommand::BufferNodes: {
+        qint64 id = 0;
+        if (!parsed.target.isEmpty()) {
+            bool ok = false;
+            id = resolveTarget(session, timeoutMs, parsed.target, &ok);
+            if (!ok)
+                return fail(QStringLiteral("no window matches '%1'").arg(parsed.target));
+        }
+        bool result = false;
+        if (!waitSlot(replica->dumpBufferNodes(parsed.filePath, id, parsed.item),
+                      timeoutMs, &result))
+            return fail("dumpBufferNodes() failed");
+        if (!result)
+            return fail("dumpBufferNodes: request rejected (window or item not found)");
+        QTextStream(stdout) << "dumped into " << parsed.filePath
+                            << " after the next frame" << Qt::endl;
+        return EXIT_SUCCESS;
+    }
+    case DebugCommand::DamageStop: {
+        bool result = false;
+        if (!waitSlot(replica->stopDamageRecording(), timeoutMs, &result))
+            return fail("stopDamageRecording() failed");
+        QTextStream(stdout) << (result ? "damage recording stopped" : "failed") << Qt::endl;
+        return result ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     case DebugCommand::Scene: {
         qint64 id = 0;
@@ -1572,7 +1858,7 @@ static int runTop(Session &session, int timeoutMs, int intervalMs)
             }
         }
         // Update prevFrames for next cycle.
-        for (const auto &r : rows)
+        for (const auto &r : std::as_const(rows))
             prevFrames[r.id] = r.frames;
 
         // Sort by framesDelta descending (most active first).
@@ -1629,6 +1915,84 @@ static int runTop(Session &session, int timeoutMs, int intervalMs)
     QCoreApplication::exec();
     return rc;
 }
+static int runDamageRecord(Session &session, int timeoutMs,
+                           const QString &outputName, const QString &directory)
+{
+    QDir outputDir(directory);
+    if (outputDir.exists()
+        && !outputDir.entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty()) {
+        return fail(QStringLiteral("damage record: refusing to overwrite non-empty directory '%1'")
+                        .arg(directory));
+    }
+    if (!QDir().mkpath(directory))
+        return fail(QStringLiteral("damage record: cannot create directory '%1'").arg(directory));
+
+    QObject context;
+    quint64 framesSaved = 0;
+    bool writeFailed = false;
+    QObject::connect(session.replica, &WindowTreeRemoteReplica::damageFrame, &context,
+                     [&](const QString &, quint64 sequence, const QByteArray &png,
+                         const QByteArray &metadata) {
+        const QString stem = QStringLiteral("frame-%1").arg(
+            QString::number(sequence).rightJustified(8, QLatin1Char('0')));
+        const auto save = [&](const QString &name, const QByteArray &bytes) {
+            QSaveFile file(outputDir.filePath(name));
+            if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()
+                || !file.commit()) {
+                writeFailed = true;
+                QTextStream(stderr) << "treeland-debug: damage record: failed to write "
+                                    << file.fileName() << Qt::endl;
+                QCoreApplication::quit();
+                return false;
+            }
+            return true;
+        };
+        if (!png.isEmpty() && !save(stem + QStringLiteral(".png"), png))
+            return;
+        if (!save(stem + QStringLiteral(".json"), metadata))
+            return;
+        ++framesSaved;
+    });
+
+    bool started = false;
+    if (!waitSlot(session.replica->startDamageRecording(outputName), timeoutMs, &started))
+        return fail("startDamageRecording() failed");
+    if (!started)
+        return fail(QStringLiteral("damage record: output '%1' not found").arg(outputName));
+
+    SigIntInterrupt interrupt;
+    if (!interrupt.install()) {
+        bool stopped = false;
+        waitSlot(session.replica->stopDamageRecording(), timeoutMs, &stopped);
+        return fail("damage record: cannot install Ctrl+C handler");
+    }
+    QTimer keepAlive;
+    QObject::connect(&keepAlive, &QTimer::timeout, &context,
+                     [replica = session.replica] { replica->keepDamageRecordingAlive(); });
+    keepAlive.start(1000);
+    // Another client may stop the recording (or the idle timeout may fire).
+    // Leave instead of waiting for frames that will never arrive; the final
+    // stop below is a no-op in that case.
+    QObject::connect(session.replica, &WindowTreeRemoteReplica::damageRecordingStopped,
+                     &context, [&keepAlive](const QString &) {
+                         keepAlive.stop();
+                         QCoreApplication::quit();
+                     });
+    QTextStream(stdout) << "Recording committed frames from " << outputName << " to "
+                        << outputDir.absolutePath() << " (Ctrl+C to stop)" << Qt::endl;
+    QCoreApplication::exec();
+    keepAlive.stop();
+    // The signal that stopped the loop must not abort the stop RPC below:
+    // waitSlot() treats g_debugInterrupted as "user wants out now".
+    g_debugInterrupted = 0;
+
+    bool stopped = false;
+    if (!waitSlot(session.replica->stopDamageRecording(), timeoutMs, &stopped) || !stopped)
+        return fail("stopDamageRecording() failed");
+    QTextStream(stdout) << "Saved " << framesSaved << " frames in "
+                        << outputDir.absolutePath() << Qt::endl;
+    return writeFailed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
 
 static bool dispatchLiveCommand(Session &session, int timeoutMs,
                                 const QString &command, const QStringList &commandArgs,
@@ -1636,10 +2000,14 @@ static bool dispatchLiveCommand(Session &session, int timeoutMs,
 {
     const ParseResult parsed = parseCommand(command, commandArgs);
 
-    // Only the live commands (top/events/watch) are handled here; everything
-    // else falls through to runCommand().
+    // Only the live commands (top/events/watch/log show) are handled here;
+    // everything else falls through to runCommand(). `log show <category>`
+    // streams until Ctrl+C and must restore logging rules on exit.
+    const bool isLogStream = parsed.command == DebugCommand::Log
+                             && parsed.action == QLatin1String("stream");
     if (parsed.command != DebugCommand::Top && parsed.command != DebugCommand::Events
-        && parsed.command != DebugCommand::Watch) {
+        && parsed.command != DebugCommand::Watch
+        && parsed.command != DebugCommand::DamageRecord && !isLogStream) {
         return false;
     }
 
@@ -1665,6 +2033,12 @@ static bool dispatchLiveCommand(Session &session, int timeoutMs,
         *rc = runWatch(session, timeoutMs, id, parsed.intervalMs);
         return true;
     }
+    case DebugCommand::DamageRecord:
+        *rc = runDamageRecord(session, timeoutMs, parsed.outputName, parsed.filePath);
+        return true;
+    case DebugCommand::Log:
+        *rc = runLogShow(session, timeoutMs, parsed.target);
+        return true;
     default:
         return false;
     }
@@ -1730,6 +2104,10 @@ static int runShell(Session &session, int timeoutMs, bool json, int previewOpt,
                 continue;
             }
         }
+        if (command == QLatin1String("login") || command == QLatin1String("unlock")) {
+            out << command << ": password-stdin is supported only by one-shot commands\n";
+            continue;
+        }
         if (command == QLatin1String("debug")) {
             // The switch is per user and may need polkit, which this REPL cannot
             // forward an escalation through: it is a pre-connection command.
@@ -1780,7 +2158,7 @@ static int runEvents(Session &session, int timeoutMs, int intervalMs)
             QCoreApplication::quit();
             return;
         }
-        for (const auto &e : events) {
+        for (const auto &e : std::as_const(events)) {
             lastSeq = std::max(lastSeq, e.seq());
             const QString time = QDateTime::fromMSecsSinceEpoch(e.timestampMs()).toString("HH:mm:ss.zzz");
             QString targetName;
@@ -1886,5 +2264,104 @@ static int runWatch(Session &session, int timeoutMs, qint64 id, int intervalMs)
     timer.start();
 
     QCoreApplication::exec();
+    return rc;
+}
+
+static int runLogShow(Session &session, int timeoutMs, const QString &category)
+{
+    QTextStream out(stdout);
+    out << "treeland-debug log show " << category << " — streaming (Ctrl+C to quit)\n\n";
+    out.flush();
+
+    auto *replica = session.replica;
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    int rc = EXIT_SUCCESS;
+    bool stopping = false;
+    QObject context;
+    QTimer keepAlive;
+
+    // Print each incoming log message belonging to this stream.
+    QObject::connect(replica, &WindowTreeRemoteReplica::logMessage, &context,
+                     [&out, token](const QString &msgToken, const QString &cat, int type,
+                                   const QString &msg, quint64 timestampMs) {
+                         if (msgToken != token)
+                             return;
+                         const QString time = QDateTime::fromMSecsSinceEpoch(timestampMs)
+                                                  .toString("HH:mm:ss.zzz");
+                         const char *typeName = "debug";
+                         switch (type) {
+                         case 0: typeName = "debug"; break;
+                         case 1: typeName = "info"; break;
+                         case 2: typeName = "warning"; break;
+                         case 3: typeName = "critical"; break;
+                         case 4: typeName = "fatal"; break;
+                         }
+                         out << time << "  " << QString(typeName).leftJustified(8)
+                             << "  " << cat << ": " << msg << "\n";
+                         out.flush();
+                     });
+
+    // The compositor may stop the stream on its own (lease timeout, source
+    // teardown) or lose the connection entirely.
+    QObject::connect(replica, &WindowTreeRemoteReplica::logStreamStopped, &context,
+                     [&rc, &keepAlive, &stopping, token](const QString &stoppedToken) {
+                         if (stopping || stoppedToken != token)
+                             return;
+                         QTextStream(stderr)
+                             << "treeland-debug: log stream stopped by the compositor\n";
+                         rc = EXIT_FAILURE;
+                         keepAlive.stop();
+                         QCoreApplication::quit();
+                     });
+    QObject::connect(replica, &QRemoteObjectReplica::stateChanged, &context,
+                     [&rc, &keepAlive, &stopping](QRemoteObjectReplica::State state,
+                                                  QRemoteObjectReplica::State oldState) {
+                         if (stopping || oldState != QRemoteObjectReplica::Valid
+                             || state == QRemoteObjectReplica::Valid) {
+                             return;
+                         }
+                         QTextStream(stderr)
+                             << "treeland-debug: lost connection to the compositor\n";
+                         rc = EXIT_FAILURE;
+                         keepAlive.stop();
+                         QCoreApplication::quit();
+                     });
+
+    // Start streaming from the compositor. It owns the temporary debug rules
+    // and restores them on stop or lease timeout.
+    bool started = false;
+    if (!waitSlot(replica->startLogStream(token, category), timeoutMs, &started))
+        return fail(QStringLiteral("startLogStream() failed"));
+    if (!started)
+        return fail(QStringLiteral("another log stream is already active or logging rules were rejected"));
+
+    // Install the SIGINT guard so Ctrl+C routes to QCoreApplication::quit()
+    // instead of terminating — we need the event loop to exit cleanly so the
+    // cleanup below runs.
+    SigIntInterrupt guard;
+    if (!guard.install()) {
+        g_debugInterrupted = 0;
+        bool stopped = false;
+        waitSlot(replica->stopLogStream(token), timeoutMs, &stopped);
+        return fail(QStringLiteral("log show: cannot install Ctrl+C handler"));
+    }
+    QObject::connect(&keepAlive, &QTimer::timeout, &context,
+                     [replica, token] { replica->keepLogStreamAlive(token); });
+    keepAlive.start(1000);
+
+    QCoreApplication::exec();
+    keepAlive.stop();
+    stopping = true;
+    g_debugInterrupted = 0;
+
+    if (replica->state() == QRemoteObjectReplica::Valid) {
+        bool stopped = false;
+        if (!waitSlot(replica->stopLogStream(token), timeoutMs, &stopped) || !stopped) {
+            QTextStream(stderr) << "treeland-debug: warning: failed to stop log stream\n";
+            if (rc == EXIT_SUCCESS)
+                rc = EXIT_FAILURE;
+        }
+    }
+
     return rc;
 }

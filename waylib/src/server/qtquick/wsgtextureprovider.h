@@ -33,9 +33,11 @@ public:
     void invalidate();
 
     QSGTexture *texture() const override;
-    bool hasTexture() const;
+    virtual bool hasTexture() const;
     virtual wlr_texture *qwTexture() const;
     virtual wlr_buffer *wlrBuffer() const;
+    static WSGTextureProvider *providerForTexture(const QSGTexture *texture);
+    static QList<WSGTextureProvider *> providersForWindow(WOutputRenderWindow *window);
 
     // Registers the owning surface item and its image node so the vendored
     // batch renderer can report a "drawn" event after that node is rendered.

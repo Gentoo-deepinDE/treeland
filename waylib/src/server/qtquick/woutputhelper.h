@@ -25,11 +25,11 @@ typedef QVarLengthArray<wlr_output_layer_state> wlr_output_layer_state_array;
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 class WOutputHelperPrivate;
+class WOutputViewport;
 class WAYLIB_SERVER_EXPORT WOutputHelper : public QObject, public WObject
 {
     Q_OBJECT
     W_DECLARE_PRIVATE(WOutputHelper)
-    Q_PROPERTY(bool contentIsDirty READ contentIsDirty NOTIFY contentIsDirtyChanged)
     Q_PROPERTY(bool needsFrame READ needsFrame FINAL)
 
 public:
@@ -53,9 +53,17 @@ public:
     void setDamage(const pixman_region32 *damage);
     const pixman_region32 *damage() const;
     void setLayers(const wlr_output_layer_state_array &layers);
+    bool hasHardwareLayers() const;
+    bool hasExtraState() const;
+    // Fence the next committed primary/cursor planes against the compositor
+    // frame. Only valid when this commit also attaches a primary buffer.
+    void setWaitTimeline(wlr_drm_syncobj_timeline *timeline, quint64 point);
+    void clearWaitTimeline();
     bool commit();
     bool testCommit();
-    bool testCommit(wlr_buffer *buffer, const wlr_output_layer_state_array &layers);
+    bool testCommit(wlr_buffer *buffer, wlr_output_layer_state_array &layers,
+                    wlr_drm_syncobj_timeline *probeTimeline = nullptr,
+                    quint64 probePoint = 0);
 
     enum CommitStage {
         BeforeCommitStage,
@@ -82,8 +90,10 @@ public:
         ExtraState(std::nullptr_t) : std::shared_ptr<wlr_output_state>(nullptr) {}
     };
 
-    using CommitJobWithState = std::function<void(bool success, ExtraState committedState)>;
+    using CommitJobWithState = std::function<void(bool success, ExtraState extraState,
+                                                  const wlr_output_state *totalState)>;
     void scheduleCommitJob(CommitJobWithState job, CommitStage stage);
+    void rejectPendingCommit();
     bool setExtraState(ExtraState state);
     ExtraState extraState() const;
     // Make the next real commit a full modeset.  Used when the kernel CRTC
@@ -93,20 +103,19 @@ public:
     // Non-DRM outputs and outputs whose CRTC cannot be queried return false.
     bool kernelModeOutOfSync() const;
 
-    bool contentIsDirty() const;
     bool needsFrame() const;
     bool framePending() const;
     bool willBeEnabled() const;
 
+    void invalidate();
     void resetState();
-    void update();
     void scheduleFrame();
 
 protected:
-    WOutputHelper(WOutput *output, bool contentIsDirty, QObject *parent = nullptr);
-
-Q_SIGNALS:
-    void contentIsDirtyChanged();
+    bool retryingLayersInSoftware() const;
+    void snapshotFrameConfig(WOutputViewport *viewport);
+    bool prepareCommit();
+    bool commitPrepared(wlr_buffer *expected, bool *accepted);
 };
 
 WAYLIB_SERVER_END_NAMESPACE

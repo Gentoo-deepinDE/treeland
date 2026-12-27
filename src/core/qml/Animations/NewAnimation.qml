@@ -18,7 +18,9 @@ Item {
 
     required property SurfaceWrapper target
     required property var direction
-    property int duration: 400 * WaylandServer.animationSpeed
+    property bool shatter: false
+    readonly property bool useShatter: shatter && direction === NewAnimation.Direction.Hide
+    property int duration: (useShatter ? 750 : 400) * WaylandServer.animationSpeed
     property var enableBlur: false
 
     x: target.x
@@ -44,7 +46,9 @@ Item {
     }
 
     Loader {
-        active: root.enableBlur
+        // A shattering window hides its source and draws only shards; keep the
+        // blurred backdrop disabled so no full-size blur rectangle lingers.
+        active: root.enableBlur && !root.useShatter
         anchors.fill: parent
         sourceComponent: Blur {
             anchors.fill: parent
@@ -65,6 +69,26 @@ Item {
         hideSource: true
         sourceItem: root.target
         sourceRect: Qt.rect(effect.x, effect.y, effect.width, effect.height)
+        visible: !root.useShatter
+    }
+
+    ShaderEffectSource {
+        id: shatterSource
+        anchors.fill: parent
+        live: false
+        hideSource: true
+        sourceItem: root.target
+        sourceRect: Qt.rect(0, 0, width, height)
+        visible: false
+    }
+
+    ShatterLayerEffect {
+        id: shatterEffect
+        anchors.fill: parent
+        visible: root.useShatter
+        source: shatterSource
+        progress: 0
+        opacity: 1
     }
 
     ParallelAnimation {
@@ -82,7 +106,7 @@ Item {
             property: "angle"
             duration: root.duration
             from: root.direction === NewAnimation.Direction.Show ? 75 : 0
-            to: root.direction !== NewAnimation.Direction.Show ? 75 : 0
+            to: root.direction === NewAnimation.Direction.Show ? 0 : (root.useShatter ? 0 : 75)
             easing.type: Easing.OutExpo
         }
         PropertyAnimation {
@@ -90,7 +114,7 @@ Item {
             property: "scale"
             duration: root.duration
             from: root.direction === NewAnimation.Direction.Show ? 0.3 : 1
-            to: root.direction !== NewAnimation.Direction.Show ? 0.3 : 1
+            to: root.direction === NewAnimation.Direction.Show ? 1 : (root.useShatter ? 1 : 0.3)
             easing.type: Easing.OutExpo
         }
         PropertyAnimation {
@@ -98,8 +122,24 @@ Item {
             property: "opacity"
             duration: root.duration
             from: root.direction === NewAnimation.Direction.Show ? 0 : 1
-            to: root.direction !== NewAnimation.Direction.Show ? 0 : 1
+            to: root.direction === NewAnimation.Direction.Show ? 1 : (root.useShatter ? 1 : 0)
             easing.type: root.direction === NewAnimation.Direction.Show ? Easing.Linear : Easing.OutExpo
+        }
+        NumberAnimation {
+            target: shatterEffect
+            property: "progress"
+            duration: root.duration
+            from: 0
+            to: 1
+            easing.type: Easing.Linear
+        }
+        NumberAnimation {
+            target: shatterEffect
+            property: "opacity"
+            duration: root.duration
+            from: 1
+            to: 0
+            easing.type: Easing.Linear
         }
     }
 }

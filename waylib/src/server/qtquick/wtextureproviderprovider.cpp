@@ -11,6 +11,7 @@
 
 #include <rhi/qrhi.h>
 #include <private/qsgplaintexture_p.h>
+#include <memory>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 class Q_DECL_HIDDEN WTextureCapturerPrivate : public WObjectPrivate
@@ -110,25 +111,27 @@ void WTextureCapturer::doGrabToImage()
     }
 
     if (texture && texture->rhiTexture()) {
-        // Perform rhi texture read back
         auto *rhiTexture = texture->rhiTexture();
         qCInfo(lcWlTextureProvider) << "Perform rhi texture read back for texture" << rhiTexture;
-        QRhiReadbackResult *rbResult = new QRhiReadbackResult;
-        QRhiCommandBuffer *cb;
-        d->renderWindow->rhi()->beginOffscreenFrame(&cb);
-        auto ub = d->renderWindow->rhi()->nextResourceUpdateBatch();
-        cb->beginComputePass(ub);
-        QRhiReadbackDescription rbd(rhiTexture);
-        ub->readBackTexture(rbd, rbResult);
-        cb->endComputePass(ub);
-        auto frameOpResult = d->renderWindow->rhi()->endOffscreenFrame();
-        if (frameOpResult == QRhi::FrameOpSuccess) {
-            d->imgPromise.addResult(QImage(reinterpret_cast<const uchar *>(rbResult->data.constData()),
-                                       rbResult->pixelSize.width(),
-                                       rbResult->pixelSize.height(),
-                                       QImage::Format_RGBA8888_Premultiplied,
-                                       cleanupRbResult,
-                                       rbResult)); // TODO: Automatically get data format.
+        QRhiCommandBuffer *cb = nullptr;
+        if (!rhi || rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {
+            d->imgPromise.setException(std::make_exception_ptr(std::runtime_error("Cannot begin texture readback.")));
+            d->imgPromise.finish();
+            return;
+        }
+        // QRhi consumes the batch on submission. Record the readback before
+        // handing it over, outside any graphics or compute pass.
+        auto result = std::make_unique<QRhiReadbackResult>();
+        auto *updates = rhi->nextResourceUpdateBatch();
+        updates->readBackTexture(QRhiReadbackDescription(rhiTexture), result.get());
+        cb->resourceUpdate(updates);
+        if (rhi->endOffscreenFrame() == QRhi::FrameOpSuccess && !result->pixelSize.isEmpty()
+            && result->data.size() == qsizetype(result->pixelSize.width()) * result->pixelSize.height() * 4) {
+            auto *pixels = result.release();
+            d->imgPromise.addResult(QImage(reinterpret_cast<const uchar *>(pixels->data.constData()),
+                                           pixels->pixelSize.width(), pixels->pixelSize.height(),
+                                           QImage::Format_RGBA8888_Premultiplied,
+                                           cleanupRbResult, pixels));
         } else {
             d->imgPromise.setException(std::make_exception_ptr(std::runtime_error("Offscreen frame operation failed.")));
         }

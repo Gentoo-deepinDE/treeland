@@ -9,6 +9,7 @@
 #include "scenegraph/wsgdrawcallback_p.h"
 #include "utils/private/wvulkantrace_p.h"
 #include "wayliblogging.h"
+#include <wpointer.h>
 
 #include <wlr_all.h>
 
@@ -16,14 +17,16 @@
 #include <QQuickRenderControl>
 #include <private/qsgplaintexture_p.h>
 
+#include <QGlobalStatic>
+#include <QHash>
+
 #include <memory>
 #include <utility>
 
-extern "C" {
-#include <wlr/types/wlr_buffer.h>
-}
-
 WAYLIB_SERVER_BEGIN_NAMESPACE
+
+using SamplingProviders = QHash<const QSGTexture *, WSGTextureProvider *>;
+Q_GLOBAL_STATIC(SamplingProviders, s_samplingProviders)
 
 class Q_DECL_HIDDEN BufferRef
 {
@@ -99,9 +102,13 @@ public:
         qtTexture.setOwnsTexture(false);
         qtTexture.setFiltering(smooth ? QSGTexture::Linear
                                       : QSGTexture::Nearest);
+        if (vulkanRhi)
+            s_samplingProviders->insert(&qtTexture, qq);
     }
 
     ~WSGTextureProviderPrivate() {
+        if (vulkanRhi && s_samplingProviders.exists())
+            s_samplingProviders->remove(&qtTexture);
         WSGBatchRenderer::unregisterNodeDrawCallback(surfaceNode, q_func());
         cleanTexture();
     }
@@ -152,7 +159,6 @@ public:
                     return;
 
                 if (rhiTexture) {
-#ifdef ENABLE_VULKAN_RENDER
                     QRhi *textureRhi = rhiTexture->rhi();
                     if (deleteRhiTextureImmediately && textureRhi
                         && textureRhi->backend() == QRhi::Vulkan) {
@@ -199,7 +205,6 @@ public:
                             textureRhi, [retirement] () mutable { retirement.reset(); });
                         return;
                     }
-#endif
                     if (tracePending) {
                         WVulkanTrace::cleanupRunning(cleanupToken);
                         tracePending = false;
@@ -288,6 +293,7 @@ public:
                 wlr_texture_destroy(texture);
             texture = nullptr;
             ownsTexture = false;
+            legacyBuffer = nullptr;
             return;
         }
 
@@ -296,8 +302,7 @@ public:
         const bool oldOwnsTexture = ownsTexture;
         auto oldBuffer = std::move(buffer);
 
-        if (isVulkanRhi())
-            qtTexture.setTexture(nullptr);
+        qtTexture.setTexture(nullptr);
         rhiTexture = nullptr;
         texture = nullptr;
         ownsTexture = false;
@@ -338,6 +343,13 @@ public:
         return vulkanRhi;
     }
 
+    wlr_buffer *currentBuffer() const
+    {
+        if (vulkanRhi)
+            return buffer.get();
+        return legacyBuffer;
+    }
+
     void updateMipmapFiltering()
     {
         // Only the Vulkan bridge states this explicitly: it wraps externally
@@ -357,10 +369,8 @@ public:
         if (!targetTexture)
             targetTexture = &qtTexture;
         const bool forceShaderReadOnlyLayout = isVulkanRhi();
-        const bool ok = WRenderHelper::makeTexture(window->rhi(),
-                                                   newTexture,
-                                                   targetTexture,
-                                                   forceShaderReadOnlyLayout);
+        const bool ok = WRenderHelper::makeTexture(window->rhi(), newTexture, targetTexture,
+                                          forceShaderReadOnlyLayout);
         if (Q_UNLIKELY(!ok)) {
             const QSize bufferSize = newBuffer
                                          ? QSize(newBuffer->width,
@@ -395,10 +405,13 @@ public:
     {
         Q_ASSERT(texture);
         const bool ok = WRenderHelper::makeTexture(window->rhi(), texture, &qtTexture);
-        if (Q_UNLIKELY(!ok)) {
+        if (Q_UNLIKELY(!ok || (window->rhi() && !qtTexture.rhiTexture()))) {
             qCWarning(lcWlQtQuickTexture) << "Failed to make texture:" << texture
                                         << ", width height:" << texture->width
                                         << texture->height;
+            // Never present an empty Qt wrapper as a usable image. Forget
+            // its owner too: the swapchain may return this very buffer next.
+            cleanTexture();
             return;
         }
 
@@ -410,20 +423,20 @@ public:
     QPointer<WOutputRenderWindow> window;
     QPointer<WSurfaceItemContent> surfaceContent;
     QSGNode *surfaceNode = nullptr;
-    const bool vulkanRhi = false;
+    const bool vulkanRhi;
+    BufferRef buffer;
+    wlr_buffer *failedBuffer = nullptr;
+    wlr_texture *failedTexture = nullptr;
 
     // wlroots resources
     wlr_texture *texture = nullptr;
     bool ownsTexture = false;
-    BufferRef buffer;
-    wlr_buffer *legacyBuffer = nullptr;
+    WPointer<wlr_buffer> legacyBuffer;
 
     // qt resources
     QSGPlainTexture qtTexture;
     QRhiTexture *rhiTexture = nullptr;
     bool smooth = true;
-    wlr_buffer *failedBuffer = nullptr;
-    wlr_texture *failedTexture = nullptr;
 };
 
 WSGTextureProvider::WSGTextureProvider(WOutputRenderWindow *window)
@@ -451,7 +464,6 @@ void WSGTextureProvider::setBuffer(wlr_buffer *buffer)
         }
 
         d->cleanTexture();
-        d->legacyBuffer = buffer;
 
         if (buffer) {
             Q_ASSERT(d->window);
@@ -472,6 +484,7 @@ void WSGTextureProvider::setBuffer(wlr_buffer *buffer)
                                               << buffer->height
                                               << ", n_locks:" << buffer->n_locks;
             } else {
+                d->legacyBuffer = buffer;
                 d->updateLegacyRhiTexture();
             }
         }
@@ -545,32 +558,8 @@ void WSGTextureProvider::setBuffer(wlr_buffer *buffer)
         return;
     }
 
-    // Immediately prepare a texture created during updatePaintNode() when a render
-    // pass is already active. Otherwise it would miss the preparation performed
-    // before renderNextFrame().
-    const bool prepareOk = d->window->prepareTextureForCurrentRenderPass(candidateTexture,
-                                                                         candidateBuffer.get(),
-                                                                         "setbuffer-immediate");
-    if (!prepareOk) {
-        qCWarning(lcWlQtQuickTexture)
-            << "Immediate texture preparation failed; keeping the previous Vulkan texture"
-            << "provider" << this
-            << "texture" << candidateTexture;
-        WVulkanTrace::providerDiscard(this, d->window, candidateTexture,
-                                      "sampling-prepare-failed");
-        auto *candidateRhiTexture = candidateQtTexture.rhiTexture();
-        candidateQtTexture.setOwnsTexture(false);
-        d->scheduleCleanup(candidateRhiTexture,
-                           candidateTexture,
-                           candidateOwnsTexture,
-                           std::move(candidateBuffer));
-        return;
-    }
-
-    // During an active pass publish the candidate only after wlroots
-    // sampling ownership has been acquired. Outside a pass it will be
-    // acquired by the normal prepass before the next draw. Until this point
-    // scene-graph nodes continue to see the old, valid texture.
+    // Publish only a complete wrapper. Acquire ownership when a prepared
+    // material actually samples it, before opening its Vulkan pass.
     auto *candidateRhiTexture = candidateQtTexture.rhiTexture();
     Q_ASSERT(candidateRhiTexture);
     candidateQtTexture.setOwnsTexture(false);
@@ -629,19 +618,7 @@ void WSGTextureProvider::setTexture(wlr_texture *texture, wlr_buffer *srcBuffer)
     }
 
     d->cleanTexture();
-    d->texture = texture;
     d->buffer.reset(srcBuffer);
-    d->ownsTexture = false;
-    if (texture) {
-        WVulkanTrace::providerBind(this, d->window, d->buffer.get(), d->texture);
-        if (!d->updateRhiTexture(d->texture, d->buffer.get())) {
-            d->cleanTexture();
-        } else {
-            d->rhiTexture = d->qtTexture.rhiTexture();
-            d->updateMipmapFiltering();
-        }
-    }
-
     Q_EMIT textureChanged();
 }
 
@@ -675,7 +652,7 @@ wlr_texture *WSGTextureProvider::qwTexture() const
 wlr_buffer *WSGTextureProvider::wlrBuffer() const
 {
     W_DC(WSGTextureProvider);
-    return d->isVulkanRhi() ? d->buffer.get() : d->legacyBuffer;
+    return d->currentBuffer();
 }
 
 bool WSGTextureProvider::smooth() const
@@ -734,6 +711,21 @@ void WSGTextureProvider::notifyTextureDrawn()
     W_D(WSGTextureProvider);
     if (d->surfaceContent)
         d->surfaceContent->markContentDrawn();
+}
+
+WSGTextureProvider *WSGTextureProvider::providerForTexture(const QSGTexture *texture)
+{
+    return s_samplingProviders->value(texture);
+}
+
+QList<WSGTextureProvider *> WSGTextureProvider::providersForWindow(WOutputRenderWindow *window)
+{
+    QList<WSGTextureProvider *> result;
+    for (auto *provider : std::as_const(*s_samplingProviders)) {
+        if (provider->window() == window && provider->hasTexture())
+            result.append(provider);
+    }
+    return result;
 }
 
 WAYLIB_SERVER_END_NAMESPACE

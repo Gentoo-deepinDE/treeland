@@ -12,7 +12,6 @@
 #include <sys/syscall.h>
 
 #include <climits>
-#include <cstring>
 
 #include <wlr_all.h>
 
@@ -52,8 +51,8 @@ void WXWaylandSurfacePrivate::init()
     W_Q(WXWaylandSurface);
 
     q->listeners()->add(&m_handle->events.associate, this, [this, q] (void *) {
-        Q_ASSERT(!WSurface::fromHandle(handle()->surface));
-        surface = new WSurface(handle()->surface);
+        Q_ASSERT(!WSurface::fromHandle(m_handle->surface));
+        surface = new WSurface(m_handle->surface);
         surface->setAttachedData<WXWaylandSurface>(q);
         Q_EMIT q->surfaceChanged();
         Q_EMIT q->associated();
@@ -66,7 +65,12 @@ void WXWaylandSurfacePrivate::init()
         Q_EMIT q->surfaceChanged();
     });
     q->listeners()->add(&m_handle->events.set_parent, this, &WXWaylandSurfacePrivate::updateParent);
+    q->listeners()->add(&m_handle->events.set_parent, this,
+                        &WXWaylandSurfacePrivate::updateAllowedActions);
     q->listeners()->add(&m_handle->events.request_activate, q, &WXWaylandSurface::requestActivate);
+    q->listeners()->add(&m_handle->events.request_demands_attention, this, [this, q](void *) {
+        Q_EMIT q->demandsAttentionChanged(m_handle->demands_attention);
+    });
     q->listeners()->add(&m_handle->events.request_configure, this,
                      [this, q] (wlr_xwayland_surface_configure_event *event) {
         lastRequestConfigureGeometry = QRect(event->x, event->y, event->width, event->height);
@@ -79,14 +83,14 @@ void WXWaylandSurfacePrivate::init()
         }
     });
     q->listeners()->add(&m_handle->events.request_fullscreen, this, [this, q] (void *) {
-        if (handle()->fullscreen) {
+        if (m_handle->fullscreen) {
             Q_EMIT q->requestFullscreen(nullptr);
         } else {
             Q_EMIT q->requestCancelFullscreen();
         }
     });
     q->listeners()->add(&m_handle->events.request_maximize, this, [this, q] (void *) {
-        if (handle()->maximized_horz && handle()->maximized_vert) {
+        if (m_handle->maximized_horz && m_handle->maximized_vert) {
             Q_EMIT q->requestMaximize();
         } else {
             Q_EMIT q->requestCancelMaximize();
@@ -108,17 +112,23 @@ void WXWaylandSurfacePrivate::init()
         Q_EMIT q->requestResize(xwayland->seat(), WTools::toQtEdge(event->edges), 0);
     });
     q->listeners()->add(&m_handle->events.request_above, this, [this, q] (void *) {
-        Q_EMIT q->aboveChanged(handle()->above);
+        Q_EMIT q->aboveChanged(m_handle->above);
     });
     q->listeners()->add(&m_handle->events.request_below, this, [this, q] (void *) {
-        Q_EMIT q->belowChanged(handle()->below);
+        Q_EMIT q->belowChanged(m_handle->below);
     });
     q->listeners()->add(&m_handle->events.set_override_redirect, q, &WXWaylandSurface::bypassManagerChanged);
+    q->listeners()->add(&m_handle->events.set_override_redirect, this,
+                        &WXWaylandSurfacePrivate::updateAllowedActions);
     q->listeners()->add(&m_handle->events.set_geometry, q, &WXWaylandSurface::geometryChanged);
     q->listeners()->add(&m_handle->events.set_input_shape, q, &WXWaylandSurface::inputShapeChanged);
     q->listeners()->add(&m_handle->events.set_clip_shape, this, &WXWaylandSurfacePrivate::updateClipShape);
     q->listeners()->add(&m_handle->events.set_size_hints, this, &WXWaylandSurfacePrivate::updateSizeHints);
+    q->listeners()->add(&m_handle->events.set_size_hints, this,
+                        &WXWaylandSurfacePrivate::updateAllowedActions);
     q->listeners()->add(&m_handle->events.set_window_type, this, &WXWaylandSurfacePrivate::updateWindowTypes);
+    q->listeners()->add(&m_handle->events.set_window_type, this,
+                        &WXWaylandSurfacePrivate::updateAllowedActions);
     q->listeners()->add(&m_handle->events.set_decorations, q, &WXWaylandSurface::decorationsFlagsChanged);
     q->listeners()->add(&m_handle->events.set_title, q, &WXWaylandSurface::titleChanged);
     q->listeners()->add(&m_handle->events.set_class, q, &WXWaylandSurface::appIdChanged);
@@ -127,6 +137,7 @@ void WXWaylandSurfacePrivate::init()
     updateSizeHints();
     updateWindowTypes();
     updateClipShape();
+    updateAllowedActions();
 }
 
 void WXWaylandSurfacePrivate::updateSizeHints()
@@ -136,14 +147,14 @@ void WXWaylandSurfacePrivate::updateSizeHints()
     QSize minimumSize;
     QSize maximumSize(INT_MAX, INT_MAX);
 
-    if (handle()->size_hints) {
-        if (handle()->size_hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
-            minimumSize = QSize(handle()->size_hints->min_width,
-                                handle()->size_hints->min_height);
+    if (m_handle->size_hints) {
+        if (m_handle->size_hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
+            minimumSize = QSize(m_handle->size_hints->min_width,
+                                m_handle->size_hints->min_height);
         }
-        if (handle()->size_hints->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
-            maximumSize = QSize(handle()->size_hints->max_width,
-                                handle()->size_hints->max_height);
+        if (m_handle->size_hints->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
+            maximumSize = QSize(m_handle->size_hints->max_width,
+                                m_handle->size_hints->max_height);
         }
     }
 
@@ -163,7 +174,7 @@ void WXWaylandSurfacePrivate::updateChildren()
     QList<WXWaylandSurface*> list;
 
     struct wlr_xwayland_surface *child, *next;
-    wl_list_for_each_safe(child, next, &handle()->children, parent_link) {
+    wl_list_for_each_safe(child, next, &m_handle->children, parent_link) {
         list << WXWaylandSurface::fromHandle(child);
     }
 
@@ -185,7 +196,7 @@ void WXWaylandSurfacePrivate::updateParent()
 {
     W_Q(WXWaylandSurface);
 
-    auto newParent = WXWaylandSurface::fromHandle(handle()->parent);
+    auto newParent = WXWaylandSurface::fromHandle(m_handle->parent);
     if (parent == newParent)
         return;
 
@@ -213,8 +224,8 @@ void WXWaylandSurfacePrivate::updateWindowTypes()
 {
     WXWaylandSurface::WindowTypes types = {0};
 
-    for (size_t i = 0; i < handle()->window_type_len; ++i) {
-        auto atomType = xwayland->atomType(handle()->window_type[i]);
+    for (size_t i = 0; i < m_handle->window_type_len; ++i) {
+        auto atomType = xwayland->atomType(m_handle->window_type[i]);
         
         switch (atomType) {
         case WXWayland::_NET_WM_WINDOW_TYPE_NORMAL:
@@ -250,6 +261,15 @@ void WXWaylandSurfacePrivate::updateWindowTypes()
         case WXWayland::_NET_WM_WINDOW_TYPE_DIALOG:
             types |= WXWaylandSurface::NET_WM_WINDOW_TYPE_DIALOG;
             break;
+        case WXWayland::_NET_WM_WINDOW_TYPE_DESKTOP:
+            types |= WXWaylandSurface::NET_WM_WINDOW_TYPE_DESKTOP;
+            break;
+        case WXWayland::_NET_WM_WINDOW_TYPE_DOCK:
+            types |= WXWaylandSurface::NET_WM_WINDOW_TYPE_DOCK;
+            break;
+        case WXWayland::_NET_WM_WINDOW_TYPE_TOOLBAR:
+            types |= WXWaylandSurface::NET_WM_WINDOW_TYPE_TOOLBAR;
+            break;
         default:
             break;
         }
@@ -260,6 +280,138 @@ void WXWaylandSurfacePrivate::updateWindowTypes()
 
     windowTypes = types;
     Q_EMIT q_func()->windowTypesChanged();
+}
+
+bool WXWaylandSurfacePrivate::isSpecialWindow() const
+{
+    return windowTypes.testAnyFlags(WXWaylandSurface::NET_WM_WINDOW_TYPE_DESKTOP
+                                    | WXWaylandSurface::NET_WM_WINDOW_TYPE_DOCK
+                                    | WXWaylandSurface::NET_WM_WINDOW_TYPE_SPLASH
+                                    | WXWaylandSurface::NET_WM_WINDOW_TYPE_TOOLBAR
+                                    | WXWaylandSurface::NET_WM_WINDOW_TYPE_NOTIFICATION);
+}
+
+bool WXWaylandSurfacePrivate::isNormalOrDialog() const
+{
+    if (windowTypes.testAnyFlags(WXWaylandSurface::NET_WM_WINDOW_TYPE_MENU
+                                 | WXWaylandSurface::NET_WM_WINDOW_TYPE_UTILITY))
+        return false;
+    return !isSpecialWindow();
+}
+
+bool WXWaylandSurfacePrivate::isTransient() const
+{
+    return m_handle->parent != nullptr;
+}
+
+bool WXWaylandSurfacePrivate::isMovable() const
+{
+    if (m_handle->override_redirect || m_handle->fullscreen)
+        return false;
+    if (isSpecialWindow()
+        && !windowTypes.testAnyFlags(WXWaylandSurface::NET_WM_WINDOW_TYPE_SPLASH
+                                     | WXWaylandSurface::NET_WM_WINDOW_TYPE_TOOLBAR))
+        return false;
+    return true;
+}
+
+bool WXWaylandSurfacePrivate::isResizable() const
+{
+    if (m_handle->override_redirect || m_handle->fullscreen)
+        return false;
+    if (isSpecialWindow())
+        return false;
+    return minimumSize.width() < maximumSize.width()
+        || minimumSize.height() < maximumSize.height();
+}
+
+bool WXWaylandSurfacePrivate::isMinimizable() const
+{
+    if (m_handle->override_redirect)
+        return false;
+    if (isSpecialWindow() && !isTransient()
+        && !windowTypes.testFlag(WXWaylandSurface::NET_WM_WINDOW_TYPE_SPLASH))
+        return false;
+    return windowTypes.testFlag(WXWaylandSurface::NET_WM_WINDOW_TYPE_SPLASH)
+        || isNormalOrDialog();
+}
+
+bool WXWaylandSurfacePrivate::isMaximizable() const
+{
+    if (m_handle->override_redirect)
+        return false;
+    return isResizable();
+}
+
+bool WXWaylandSurfacePrivate::isFullScreenable() const
+{
+    if (m_handle->override_redirect)
+        return false;
+    if (!isNormalOrDialog())
+        return false;
+    return minimumSize.width() < maximumSize.width()
+        || minimumSize.height() < maximumSize.height();
+}
+
+bool WXWaylandSurfacePrivate::isCloseable() const
+{
+    if (m_handle->override_redirect)
+        return false;
+    return !isSpecialWindow();
+}
+
+uint32_t WXWaylandSurfacePrivate::allowedActions() const
+{
+    if (m_handle->override_redirect)
+        return 0;
+
+    uint32_t actions = 0;
+    if (isMovable())
+        actions |= ActionMove;
+    if (isResizable())
+        actions |= ActionResize;
+    if (isMinimizable())
+        actions |= ActionMinimize;
+    if (isMaximizable())
+        actions |= ActionMaximize;
+    if (isFullScreenable())
+        actions |= ActionFullscreen;
+    if (isCloseable())
+        actions |= ActionClose;
+    return actions;
+}
+
+void WXWaylandSurfacePrivate::updateAllowedActions()
+{
+    W_Q(WXWaylandSurface);
+
+    if (!xwayland || !m_handle->xwm)
+        return;
+
+    const uint32_t actions = allowedActions();
+    uint32_t wlrootsActions = 0;
+    if (actions & ActionMove)
+        wlrootsActions |= WLR_XWAYLAND_ALLOWED_ACTION_MOVE;
+    if (actions & ActionResize)
+        wlrootsActions |= WLR_XWAYLAND_ALLOWED_ACTION_RESIZE;
+    if (actions & ActionMinimize)
+        wlrootsActions |= WLR_XWAYLAND_ALLOWED_ACTION_MINIMIZE;
+    if (actions & ActionMaximize) {
+        wlrootsActions |= WLR_XWAYLAND_ALLOWED_ACTION_MAXIMIZE_HORZ
+            | WLR_XWAYLAND_ALLOWED_ACTION_MAXIMIZE_VERT;
+    }
+    if (actions & ActionFullscreen)
+        wlrootsActions |= WLR_XWAYLAND_ALLOWED_ACTION_FULLSCREEN;
+    if (actions & ActionClose)
+        wlrootsActions |= WLR_XWAYLAND_ALLOWED_ACTION_CLOSE;
+
+    if (allowedActionsInitialized && lastAllowedActions == wlrootsActions)
+        return;
+
+    allowedActionsInitialized = true;
+    lastAllowedActions = wlrootsActions;
+    wlr_xwayland_surface_set_allowed_actions(m_handle, wlrootsActions);
+    Q_EMIT q->allowedActionsChanged();
 }
 
 WXWaylandSurface::WXWaylandSurface(wlr_xwayland_surface *handle, WXWayland *xwayland)
@@ -313,7 +465,7 @@ wlr_xwayland_surface *WXWaylandSurface::handle() const
 {
     W_DC(WXWaylandSurface);
 
-    return d->handle();
+    return d->m_handle;
 }
 
 WXWaylandSurface *WXWaylandSurface::parentXWaylandSurface() const
@@ -354,14 +506,12 @@ const QList<WXWaylandSurface*> &WXWaylandSurface::children() const
 
 bool WXWaylandSurface::isToplevel() const
 {
-    W_DC(WXWaylandSurface);
-    return !d->handle()->parent;
+    return !handle()->parent;
 }
 
 bool WXWaylandSurface::hasChild() const
 {
-    W_DC(WXWaylandSurface);
-    return wl_list_empty(&d->handle()->children) == 0;
+    return wl_list_empty(&handle()->children) == 0;
 }
 
 bool WXWaylandSurface::isMaximized() const
@@ -394,27 +544,18 @@ bool WXWaylandSurface::hasCapability(Capability cap) const
     switch (cap) {
         using enum Capability;
     case Resize:
-        return !isBypassManager() && (minSize().width() < maxSize().width()
-                                      || minSize().height() < maxSize().height());
+        return d->isResizable();
     case Maximized:
-        if (isBypassManager()) {
-            return false;
-        }
-        return (minSize().width() < maxSize().width() && minSize().height() < maxSize().height())
-            && !(d->windowTypes
-                 & (NET_WM_WINDOW_TYPE_UTILITY | NET_WM_WINDOW_TYPE_TOOLTIP | NET_WM_WINDOW_TYPE_DND
-                    | NET_WM_WINDOW_TYPE_DROPDOWN_MENU | NET_WM_WINDOW_TYPE_POPUP_MENU
-                    | NET_WM_WINDOW_TYPE_COMBO | NET_WM_WINDOW_TYPE_MENU
-                    | NET_WM_WINDOW_TYPE_NOTIFICATION | NET_WM_WINDOW_TYPE_SPLASH));
+        return d->isMaximizable();
     // TODO(xwayland): To implement ICCCM focus model, refer to
     // https://github.com/labwc/labwc/blob/9ba3303246b1b1bf4dbf13793faa62ec74872e3b/src/xwayland.c#L108
     case Activate: [[fallthrough]];
     case Focus:
         return !isBypassManager()
-            && wlr_xwayland_surface_override_redirect_wants_focus(d->handle())
-            && wlr_xwayland_surface_icccm_input_model(d->handle()) != WLR_ICCCM_INPUT_MODEL_NONE;
+            && wlr_xwayland_surface_override_redirect_wants_focus(handle())
+            && wlr_xwayland_surface_icccm_input_model(handle()) != WLR_ICCCM_INPUT_MODEL_NONE;
     case FullScreen:
-        return !isBypassManager();
+        return d->isFullScreenable();
     default:
         break;
     }
@@ -435,10 +576,8 @@ QSize WXWaylandSurface::maxSize() const
 
 QRect WXWaylandSurface::geometry() const
 {
-    W_DC(WXWaylandSurface);
-
     QRect geometry = getContentGeometry();
-    geometry.moveTopLeft(QPoint(d->handle()->x, d->handle()->y));
+    geometry.moveTopLeft(QPoint(handle()->x, handle()->y));
 
     return geometry;
 }
@@ -463,8 +602,8 @@ void WXWaylandSurfacePrivate::updateClipShape()
 {
     W_Q(WXWaylandSurface);
 
-    const QRegion region = WTools::fromPixmanRegion(&handle()->clip_shape);
-    const bool hasShape = handle()->has_clip_shape;
+    const QRegion region = WTools::fromPixmanRegion(&m_handle->clip_shape);
+    const bool hasShape = m_handle->has_clip_shape;
     const bool regionChanged = region != clipShapeRegion;
     if (!regionChanged && hasShape == hasClipShape)
         return;
@@ -493,31 +632,24 @@ void WXWaylandSurfacePrivate::updateClipShape()
 
 QRect WXWaylandSurface::getContentGeometry() const
 {
-    W_DC(WXWaylandSurface);
-
-    return QRect(0, 0, d->handle()->width, d->handle()->height);
+    return QRect(0, 0, handle()->width, handle()->height);
 }
 
 QString WXWaylandSurface::title() const
 {
-    W_DC(WXWaylandSurface);
-
-    return QString::fromUtf8(d->handle()->title);
+    return QString::fromUtf8(handle()->title);
 }
 
 QString WXWaylandSurface::appId() const
 {
-    W_DC(WXWaylandSurface);
     // https://www.x.org/releases/X11R7.7/doc/xproto/x11protocol.html#requests:InternAtom
     // The string should use the ISO Latin-1 encoding.
-    return QString::fromLatin1(d->handle()->instance);
+    return QString::fromLatin1(handle()->instance);
 }
 
 pid_t WXWaylandSurface::pid() const
 {
-    W_DC(WXWaylandSurface);
-
-    return d->handle()->pid;
+    return handle()->pid;
 }
 
 int WXWaylandSurface::pidFD() const
@@ -537,13 +669,13 @@ QRect WXWaylandSurface::requestConfigureGeometry() const
 
     QRect rect = d->lastRequestConfigureGeometry;
     if (!d->lastRequestConfigureFlags.testFlag(XCB_CONFIG_WINDOW_X))
-        rect.moveLeft(d->handle()->x);
+        rect.moveLeft(handle()->x);
     if (!d->lastRequestConfigureFlags.testFlag(XCB_CONFIG_WINDOW_Y))
-        rect.moveTop(d->handle()->y);
+        rect.moveTop(handle()->y);
     if (!d->lastRequestConfigureFlags.testFlag(XCB_CONFIG_WINDOW_WIDTH))
-        rect.setWidth(d->handle()->width);
+        rect.setWidth(handle()->width);
     if (!d->lastRequestConfigureFlags.testFlag(XCB_CONFIG_WINDOW_HEIGHT))
-        rect.setHeight(d->handle()->height);
+        rect.setHeight(handle()->height);
 
     return rect;
 }
@@ -556,8 +688,7 @@ WXWaylandSurface::ConfigureFlags WXWaylandSurface::requestConfigureFlags() const
 
 bool WXWaylandSurface::hasPositionHint() const
 {
-    W_DC(WXWaylandSurface);
-    const auto *hints = d->handle()->size_hints;
+    const auto *hints = handle()->size_hints;
     if (!hints)
         return false;
     // PPosition is set by the program, USPosition by the user; both mean the
@@ -570,37 +701,27 @@ bool WXWaylandSurface::hasPositionHint() const
 
 bool WXWaylandSurface::isBypassManager() const
 {
-    W_DC(WXWaylandSurface);
-    return d->handle()->override_redirect;
+    return handle()->override_redirect;
 }
 
 bool WXWaylandSurface::isAbove() const
 {
-    W_DC(WXWaylandSurface);
-    return d->handle()->above;
+    return handle()->above;
 }
 
 bool WXWaylandSurface::isBelow() const
 {
-    W_DC(WXWaylandSurface);
-    return d->handle()->below;
+    return handle()->below;
 }
 
-bool WXWaylandSurface::isX11Mapped() const
+bool WXWaylandSurface::demandsAttention() const
 {
-    W_DC(WXWaylandSurface);
-    const auto *handle = d->handle();
-    // wlroots owns the map/stack state: MapNotify links the managed window
-    // into surfaces_in_stack_order, while UnmapNotify dissociates it and
-    // unlinks it. Do not keep a second map state in waylib.
-    return handle && !handle->override_redirect && !handle->withdrawn
-        && !wl_list_empty(&handle->stack_link);
+    return handle()->demands_attention;
 }
 
 bool WXWaylandSurface::isModal() const
 {
-    W_DC(WXWaylandSurface);
-    return d->handle()->modal;
+    return handle()->modal;
 }
 
 WXWaylandSurface::WindowTypes WXWaylandSurface::windowTypes() const
@@ -616,64 +737,15 @@ bool WXWaylandSurface::isPopupLike() const
         | NET_WM_WINDOW_TYPE_POPUP_MENU
         | NET_WM_WINDOW_TYPE_COMBO
         | NET_WM_WINDOW_TYPE_TOOLTIP;
-
-    // updateWindowTypes() may have run before _NET_WM_WINDOW_TYPE was set:
-    // wlroots can create the native surface at CreateNotify, while the client
-    // sets the property just before mapping it.  XWayland then leaves
-    // window_type_len at zero for an override-redirect menu.  Read the native
-    // property as a fallback so classification does not depend on that race.
-    WindowTypes types = d->windowTypes;
-    auto addType = [&types](WXWayland::XcbAtom type) {
-        switch (type) {
-        case WXWayland::_NET_WM_WINDOW_TYPE_DROPDOWN_MENU:
-            types |= NET_WM_WINDOW_TYPE_DROPDOWN_MENU;
-            break;
-        case WXWayland::_NET_WM_WINDOW_TYPE_POPUP_MENU:
-            types |= NET_WM_WINDOW_TYPE_POPUP_MENU;
-            break;
-        case WXWayland::_NET_WM_WINDOW_TYPE_COMBO:
-            types |= NET_WM_WINDOW_TYPE_COMBO;
-            break;
-        case WXWayland::_NET_WM_WINDOW_TYPE_TOOLTIP:
-            types |= NET_WM_WINDOW_TYPE_TOOLTIP;
-            break;
-        default:
-            break;
-        }
-    };
-
-    if (auto *handle = d->handle()) {
-        // Fast path: an override-redirect transient is a popup even when XWM
-        // has not parsed _NET_WM_WINDOW_TYPE yet.  This also keeps xChanged()
-        // from doing an XCB round-trip on every menu move.
-        if (isBypassManager() && handle->parent)
-            return true;
-
-        for (size_t i = 0; i < handle->window_type_len; ++i)
-            addType(d->xwayland->atomType(handle->window_type[i]));
-
-        if (handle->window_type_len == 0 && (handle->parent || handle->override_redirect)) {
-            const QByteArray data = d->xwayland->windowProperty(
-                handle->window_id,
-                d->xwayland->atom(QByteArrayLiteral("_NET_WM_WINDOW_TYPE")),
-                XCB_ATOM_ATOM);
-            const qsizetype count = data.size() / qsizetype(sizeof(xcb_atom_t));
-            for (qsizetype i = 0; i < count; ++i) {
-                xcb_atom_t value = XCB_ATOM_NONE;
-                memcpy(&value, data.constData() + i * sizeof(xcb_atom_t), sizeof(value));
-                addType(d->xwayland->atomType(value));
-            }
-            if (types != d->windowTypes)
-                const_cast<WXWaylandSurfacePrivate *>(d)->windowTypes = types;
-        }
-    }
-    return types & popupTypes;
+    // Some override-redirect menus only set WM_TRANSIENT_FOR. A later
+    // window type takes precedence through updateWindowTypes().
+    return (d->windowTypes & popupTypes)
+        || (!d->windowTypes && isBypassManager() && d->isTransient());
 }
 
 WXWaylandSurface::DecorationsFlags WXWaylandSurface::decorationsFlags() const
 {
-    W_DC(WXWaylandSurface);
-    return WXWaylandSurface::DecorationsFlags::fromInt(d->handle()->decorations);
+    return WXWaylandSurface::DecorationsFlags::fromInt(handle()->decorations);
 }
 
 WXWaylandSurface::DecorationsFlags
@@ -729,8 +801,7 @@ bool WXWaylandSurface::checkNewSize(const QSize &size, QSize *clipedSize)
 
 void WXWaylandSurface::resize(const QSize &size)
 {
-    W_DC(WXWaylandSurface);
-    wlr_xwayland_surface_configure(handle(), d->handle()->x, d->handle()->y, size.width(), size.height());
+    wlr_xwayland_surface_configure(handle(), handle()->x, handle()->y, size.width(), size.height());
 }
 
 void WXWaylandSurface::configure(const QRect &geometry)
@@ -742,7 +813,7 @@ void WXWaylandSurface::setMaximize(bool on)
 {
     W_D(WXWaylandSurface);
 
-    if (d->maximized == on && d->isMaximized() == on)
+    if (d->maximized == on && (handle()->maximized_horz && handle()->maximized_vert) == on)
         return;
 
     d->maximized = on;
@@ -754,7 +825,7 @@ void WXWaylandSurface::setMinimize(bool on)
 {
     W_D(WXWaylandSurface);
 
-    if (d->minimized == on && d->handle()->minimized == on)
+    if (d->minimized == on && handle()->minimized == on)
         return;
 
     d->minimized = on;
@@ -766,11 +837,12 @@ void WXWaylandSurface::setFullScreen(bool on)
 {
     W_D(WXWaylandSurface);
 
-    if (d->fullscreen == on && d->handle()->fullscreen == on)
+    if (d->fullscreen == on && handle()->fullscreen == on)
         return;
 
     d->fullscreen = on;
     wlr_xwayland_surface_set_fullscreen(handle(), on);
+    d->updateAllowedActions();
     Q_EMIT fullscreenChanged();
 }
 
@@ -791,8 +863,20 @@ void WXWaylandSurface::close()
     wlr_xwayland_surface_close(handle());
 }
 
+bool WXWaylandSurface::isInStack() const
+{
+    // Wayland map/unmap and X11 MapNotify/UnmapNotify can arrive separately.
+    // wlroots links only managed, mapped windows into the XWM stack.
+    auto *native = handle();
+    return native && !native->override_redirect && !native->withdrawn
+        && !wl_list_empty(&native->stack_link);
+}
+
 void WXWaylandSurface::restack(WXWaylandSurface *sibling, StackMode mode)
 {
+    if (!isInStack() || (sibling && (!sibling->isInStack() || sibling->xwayland() != xwayland())))
+        return;
+
     if (sibling) {
         wlr_xwayland_surface_restack(handle(), sibling->handle(), static_cast<xcb_stack_mode_t>(mode));
         return;

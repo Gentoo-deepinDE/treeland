@@ -23,6 +23,7 @@ class CaptureManager;
 class OutputManager;
 class ShortcutManagerV3;
 class KeyboardShortcutsInhibitManagerV1;
+class PortalManager;
 
 WAYLIB_SERVER_USE_NAMESPACE
 
@@ -41,6 +42,7 @@ public:
     void installRelativePointer(WServer *server, SeatManager *seatManager);
     void setShortcutProtocols(ShortcutManagerV3 *shortcuts,
                               KeyboardShortcutsInhibitManagerV1 *inhibitor);
+    void setPortalManager(PortalManager *portal) { m_portalManager = portal; }
     WSeat *currentEventSeat() const { return m_currentEventSeat; }
 
 Q_SIGNALS:
@@ -72,4 +74,5 @@ private:
     ShortcutManagerV3 *m_shortcutManager = nullptr;
     KeyboardShortcutsInhibitManagerV1 *m_keyboardShortcutsInhibitManagerV1 = nullptr;
     WSeat *m_currentEventSeat = nullptr;
+    PortalManager *m_portalManager = nullptr;
 };

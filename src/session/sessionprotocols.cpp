@@ -7,6 +7,7 @@
 #include "core/waylandserver.h"
 #include "core/rootsurfacecontainer.h"
 #include "surface/surfacewrapper.h"
+#include "surface/surfaceproxy.h"
 #include "output/output.h"
 #include "common/treelandlogging.h"
 #include "modules/appearance/appearanceinterfacev1.h"
@@ -37,7 +38,9 @@ constexpr uint32_t ExtDataControlManagerVersion = 1;
 template<auto Create, auto Destroy>
 class NativeSessionProtocol : public QObject, public WServerInterface
 {
+protected:
     using Native = std::remove_pointer_t<std::invoke_result_t<decltype(Create), wl_display *>>;
+
 public:
     explicit NativeSessionProtocol(QByteArrayView name) : m_name(name) {}
     QByteArrayView interfaceName() const override { return m_name; }
@@ -59,6 +62,37 @@ private:
     const QByteArrayView m_name;
 };
 
+template<auto Create, auto Destroy, auto SetPaused>
+class SessionCaptureProtocol final : public NativeSessionProtocol<Create, Destroy>
+{
+    using Protocol = NativeSessionProtocol<Create, Destroy>;
+    using Native = typename Protocol::Native;
+
+public:
+    SessionCaptureProtocol(Session *owner, QByteArrayView name)
+        : Protocol(name)
+        , m_owner(owner)
+    {
+        QObject::connect(owner, &Session::activeChanged, this, &SessionCaptureProtocol::setActive);
+    }
+
+protected:
+    void create(WServer *server) override
+    {
+        Protocol::create(server);
+        setActive(m_owner && m_owner->isActive());
+    }
+
+private:
+    void setActive(bool active)
+    {
+        if (auto *manager = this->template nativeInterface<Native>())
+            SetPaused(manager, !active);
+    }
+
+    const QPointer<Session> m_owner;
+};
+
 wlr_ext_data_control_manager_v1 *createExtDataControl(wl_display *display)
 {
     return wlr_ext_data_control_manager_v1_create(display, ExtDataControlManagerVersion);
@@ -78,6 +112,36 @@ wlr_ext_foreign_toplevel_image_capture_source_manager_v1 *createToplevelCaptureS
 {
     return wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create(display, 1);
 }
+
+class ToplevelCaptureSource final : public WExtImageCaptureSourceV1Impl
+{
+public:
+    ToplevelCaptureSource(SurfaceWrapper *surface, WOutput *output)
+        : WExtImageCaptureSourceV1Impl(surface->surfaceItem(), output)
+        , m_surface(surface)
+    {
+        connect(surface, &SurfaceWrapper::aboutToBeInvalidated, this, &QObject::deleteLater);
+        connect(surface, &SurfaceWrapper::ownsOutputChanged, this, &ToplevelCaptureSource::updateOutput);
+    }
+
+private:
+    void updateOutput()
+    {
+        if (auto *output = m_surface->ownsOutput())
+            setOutput(output->output());
+        else
+            qCWarning(lcTlCapture) << "Cannot update capture output because the window has no owning output";
+    }
+
+    QQuickItem *createRenderRoot(QQuickItem *parent) override
+    {
+        auto *proxy = new SurfaceProxy(SurfaceProxy::Purpose::Capture, parent);
+        proxy->setSurface(m_surface);
+        return proxy;
+    }
+
+    const QPointer<SurfaceWrapper> m_surface;
+};
 
 class SessionToplevelCapture final
     : public NativeSessionProtocol<createToplevelCaptureSource, wlr_ext_foreign_toplevel_image_capture_source_manager_v1_destroy>, public WObject
@@ -119,25 +183,6 @@ void SessionToplevelCapture::capture(wlr_ext_foreign_toplevel_image_capture_sour
         return;
     }
 
-    WSurfaceItem *surfaceItem = surfaceWrapper->surfaceItem();
-    if (!surfaceItem) {
-        qCWarning(lcTlCapture) << "Could not get WSurfaceItem from SurfaceWrapper";
-        wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(request, nullptr);
-        return;
-    }
-
-    WSurfaceItemContent *surfaceContent = surfaceItem->findItemContent();
-    if (!surfaceContent) {
-        qCWarning(lcTlCapture) << "Could not find WSurfaceItemContent";
-        wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(request, nullptr);
-        return;
-    }
-
-    qCDebug(lcTlCapture) << "Found WSurfaceItemContent for capture:"
-             << "size=" << surfaceContent->size()
-             << "implicitSize=" << QSizeF(surfaceContent->implicitWidth(), surfaceContent->implicitHeight())
-             << "isTextureProvider=" << surfaceContent->isTextureProvider();
-
     auto *output = surfaceWrapper->ownsOutput() ? surfaceWrapper->ownsOutput()->output() : nullptr;
     if (!output) {
         qCWarning(lcTlCapture) << "Could not get WOutput from SurfaceWrapper";
@@ -145,14 +190,8 @@ void SessionToplevelCapture::capture(wlr_ext_foreign_toplevel_image_capture_sour
         return;
     }
 
-    auto *imageCaptureSource = new WExtImageCaptureSourceV1Impl(surfaceContent, output);
-
-    imageCaptureSource->setParent(surfaceWrapper);
-
-    bool success = wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(
-        request, imageCaptureSource->handle());
-
-    if (!success) {
+    auto *imageCaptureSource = new ToplevelCaptureSource(surfaceWrapper, output);
+    if (!imageCaptureSource->accept(request)) {
         qCWarning(lcTlCapture) << "Failed to accept foreign toplevel image capture request";
         delete imageCaptureSource;
     }
@@ -239,16 +278,25 @@ SessionProtocols::SessionProtocols(Session *session)
     : SessionComponent(session)
 {
     session->sessionWorkspace()->installProtocol();
-    session->attachInterface(new NativeSessionProtocol<wlr_data_device_manager_create, wlr_data_device_manager_destroy>("wl_data_device_manager"));
-    session->attachInterface(new NativeSessionProtocol<wlr_primary_selection_v1_device_manager_create, wlr_primary_selection_v1_device_manager_destroy>("zwp_primary_selection_device_manager_v1"));
-    session->attachInterface(new NativeSessionProtocol<wlr_data_control_manager_v1_create, wlr_data_control_manager_v1_destroy>("zwlr_data_control_manager_v1"));
-    session->attachInterface(new NativeSessionProtocol<createExtDataControl, wlr_ext_data_control_manager_v1_destroy>("ext_data_control_manager_v1"));
+    session->attachInterface(new NativeSessionProtocol<wlr_data_device_manager_create,
+                                                       wlr_data_device_manager_destroy>("wl_data_device_manager"));
+    session->attachInterface(new NativeSessionProtocol<wlr_primary_selection_v1_device_manager_create,
+                                                       wlr_primary_selection_v1_device_manager_destroy>("zwp_primary_selection_device_manager_v1"));
+    session->attachInterface(new NativeSessionProtocol<wlr_data_control_manager_v1_create,
+                                                       wlr_data_control_manager_v1_destroy>("zwlr_data_control_manager_v1"));
+    session->attachInterface(new NativeSessionProtocol<createExtDataControl,
+                                                       wlr_ext_data_control_manager_v1_destroy>("ext_data_control_manager_v1"));
     auto foreignRegistry = std::make_shared<SessionForeignRegistry>();
     session->attachInterface(new SessionForeignInterface(foreignRegistry, SessionForeignInterface::Exporter));
     session->attachInterface(new SessionForeignInterface(foreignRegistry, SessionForeignInterface::Importer));
-    session->attachInterface(new NativeSessionProtocol<wlr_screencopy_manager_v1_create, wlr_screencopy_manager_v1_destroy>("zwlr_screencopy_manager_v1"));
-    session->attachInterface(new NativeSessionProtocol<createImageCopyCapture, wlr_ext_image_copy_capture_manager_v1_destroy>("ext_image_copy_capture_manager_v1"));
-    session->attachInterface(new NativeSessionProtocol<createOutputCaptureSource, wlr_ext_output_image_capture_source_manager_v1_destroy>("ext_output_image_capture_source_manager_v1"));
+    session->attachInterface(new SessionCaptureProtocol<wlr_screencopy_manager_v1_create,
+                                                        wlr_screencopy_manager_v1_destroy,
+                                                        wlr_screencopy_manager_v1_set_paused>(session, "zwlr_screencopy_manager_v1"));
+    session->attachInterface(new SessionCaptureProtocol<createImageCopyCapture,
+                                                        wlr_ext_image_copy_capture_manager_v1_destroy,
+                                                        wlr_ext_image_copy_capture_manager_v1_set_paused>(session, "ext_image_copy_capture_manager_v1"));
+    session->attachInterface(new NativeSessionProtocol<createOutputCaptureSource,
+                                                       wlr_ext_output_image_capture_source_manager_v1_destroy>("ext_output_image_capture_source_manager_v1"));
     session->attachInterface(new SessionToplevelCapture(session));
 
     m_xdgShell = new WXdgShell(5);

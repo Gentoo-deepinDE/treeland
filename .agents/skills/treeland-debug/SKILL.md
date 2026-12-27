@@ -47,7 +47,7 @@ WLR_BACKENDS=wayland ./build/src/treeland.sh
 WLR_BACKENDS=x11 ./build/src/treeland.sh
 ```
 
-`treeland.sh` 包装 `treeland`：先以 `--try-exec` 探测，输出里出现 `failed to create dri2 screen` 时就以 `WLR_RENDERER=pixman` 软件渲染重跑（与 service 行为一致）。
+仅当 `WLR_RENDERER`、`QSG_RHI_BACKEND` 和 `QT_QUICK_BACKEND` 都为空时，`treeland.sh` 才运行 `--try-exec` 子进程。子进程失败且输出含 `failed to create dri2 screen` 时，脚本为正式进程设置 `WLR_RENDERER=pixman`。常规的 Vulkan → GLES2 → Pixman 自动选择由合成器执行；NVIDIA 设备（无论闭源驱动还是 Nouveau/NVK）报告的 Vulkan API 低于 1.3 时跳过自动 Vulkan，显式设置仍可用。查看正式进程的 `renderer backend:` 行，确认实际后端、选择原因和 Qt Quick 使用的 API。
 
 - **debug source**：Release 构建默认关闭（会话级运行时不默认暴露窗口内容与输入注入），先 `treeland-debug debug on` 打开；**Debug 构建始终开启、不看开关**，直接跑 `treeland-debug` 即可。
 - **不需要 `sudo -u dde`**：以**当前用户**运行 `treeland-debug`，与实例处于同一会话；dev socket 仅当前 UID 可访问。
@@ -100,6 +100,8 @@ treeland-debug event button left click
 
 # 截图
 treeland-debug screenshot output DP-1 /tmp/ss.png   # 语法：screenshot output [name] [file]
+treeland-debug screenshot output DP-1 /tmp/layer.png --layer '#42'  # 截某个 layer（#42 为 scene 输出里的项 id）
+treeland-debug screenshot output DP-1 /tmp/all.png --compose   # 所有 layer 合成后再截
 treeland-debug screenshot window 93824992268800
 ```
 
@@ -172,9 +174,28 @@ sudo journalctl -u treeland.service -f
 
 若某问题只在硬件渲染下复现，注意 `treeland.sh` 的 pixman 回退可能掩盖它。
 
+### 运行中改日志规则（不重启）
+
+排查时不必重启合成器：`treeland-debug log` 给运行中的合成器设规则，立即生效。
+
+```bash
+treeland-debug log                         # 当前覆盖规则 + 启动规则（环境变量）
+treeland-debug log treeland.surface debug  # 只把某个分类开到 debug（精确匹配，子树用 treeland.surface.*）
+treeland-debug log 'treeland.*.debug=true;waylib.input.debug=true'
+treeland-debug log reset                   # 回到启动时的规则
+```
+
+规则只影响运行中的进程、不写盘，重启即失效。单条规则（一个参数、不带 `*`、不带 `;`）和
+`log <分类> <等级>` 只改它们点名的分类，其余分类保持原样；`;` 分隔、多个参数或含 `*` 的写法
+是整组替换。要把单条规则强制当成整组，末尾加一个 `;`，或先 `log reset`。合成器读不懂的规则
+会让整次调用失败（不是静默丢弃），所以 `log ...` 打印 `ok` 就说明规则已经生效。环境变量里的
+规则优先级更高：drop-in 里关掉的分类无法在运行时打开，那种情况只能改 drop-in 后重启。
+`log` 同时是“为何日志这么少”的第一手证据：先看 `Startup` 行是不是 drop-in 写死的规则。
+
 ## 规则
 - 需要解析的状态用 `--json`；控制窗口前先用 `windows`/`clients`/`top` 查到稳定的窗口 id。
 - 改 `treeland-debug` 的命令动词或某个命令的固定首参时，**必须同步** `tools/treeland-debug/completions/` 下的三份脚本（`treeland-debug`、`_treeland-debug`、`treeland-debug.fish`）和 `debughelpers.cpp` 里的 `debugCommandNames()`/`firstArgumentCandidates()`：`tests/test_treeland_debug` 的 `testCompletionScriptsMatchCommandTable()` 会逐项比对，漏改即测试失败。
+- `log` 的分类候选项只有一份：`completions/treeland-debug-categories.txt`（脚本读它、REPL 内嵌它），改分类后用它文件头的 grep 重新生成，不要在四处各改一遍；该文件是快照，不在里面的分类手写照样可用。
 - 截图是强证据：布局 `tree` 正确但图像不对，问题在渲染/QtQuick 场景，不在布局。
 - 优先修根因；实时工具用于观察与复现，不能替代阅读拥有该状态的那段代码路径。
 - 修改权限/提权相关的理解前，先读 [references/access.md](references/access.md)，不要凭"root 能连任何 socket"类推到会话模式。

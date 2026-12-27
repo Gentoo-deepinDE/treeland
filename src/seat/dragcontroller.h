@@ -31,6 +31,10 @@ public:
 
     void initialize(bool notifyDdeShell);
 
+Q_SIGNALS:
+    void dragStarted(WAYLIB_SERVER_NAMESPACE::WSeat *seat);
+    void dragEnded(WAYLIB_SERVER_NAMESPACE::WSeat *seat);
+
 private:
     void trackSeat(WSeat *seat);
     void handleRequestDrag(WSeat *seat, WSurface *surface);

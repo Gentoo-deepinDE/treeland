@@ -31,6 +31,10 @@ public:
     }
 
     void setImage(const QImage &image) {
+        // The image cursor uses the provider's own texture; do not let a
+        // stale client-surface proxy override hasTexture()/texture().
+        if (proxy)
+            setProxy(nullptr);
         if (image.isNull()) {
             resetBuffer();
             return;
@@ -70,6 +74,11 @@ public:
         setProxy(nullptr);
     }
 
+    bool hasTexture() const override {
+        if (proxy)
+            return proxy->hasTexture();
+        return WSGTextureProvider::hasTexture();
+    }
     QSGTexture *texture() const override {
         if (proxy)
             return proxy->texture();
@@ -141,7 +150,11 @@ public:
     void setHotSpot(const QPoint &newHotSpot);
 
     inline quint32 getCursorSize() const {
-        return qMax(cursorSize.width(), cursorSize.height());
+        // A zero size (e.g. the cursor DConfig could not be read for the
+        // session user) makes wlroots hand back its built-in 10x16 fallback
+        // cursor, which is unusable on a scaled output. Never forward it.
+        const int size = qMax(cursorSize.width(), cursorSize.height());
+        return size > 0 ? quint32(size) : 24u;
     }
 
     Q_DECLARE_PUBLIC(WQuickCursor)
@@ -188,9 +201,14 @@ void WQuickCursorPrivate::cleanTextureProvider()
             QObject *m_object;
         };
 
-        // Delay clean the textures on the next render after.
-        window->scheduleRenderJob(new WQuickCursorCleanupJob(textureProvider),
-                                  QQuickWindow::AfterRenderingStage);
+        // Delay clean the textures on the next render after. During item/window
+        // teardown the window pointer may already be gone; delete directly then.
+        if (window) {
+            window->scheduleRenderJob(new WQuickCursorCleanupJob(textureProvider),
+                                      QQuickWindow::AfterRenderingStage);
+        } else {
+            delete textureProvider;
+        }
         textureProvider = nullptr;
     }
 }
@@ -225,6 +243,11 @@ void WQuickCursorPrivate::setSurface(WSurface *surface)
         if (q->isVisible())
             enterOutput(output);
     } else {
+        // The image cursor path uses the provider's own texture. Drop any
+        // proxy from a previous client cursor surface so texture()/hasTexture()
+        // cannot keep forwarding to a stale or not-yet-committed surface.
+        if (textureProvider)
+            textureProvider->setProxy(nullptr);
         if (cursorSurfaceItem) {
             leaveOutput(output);
             cursorSurfaceItem->deleteLater();
@@ -471,6 +494,11 @@ void WQuickCursor::setSourceSize(const QSize &size)
     Q_EMIT sourceSizeChanged();
     if (isComponentComplete())
         QMetaObject::invokeMethod(this, "updateXCursorManager", Qt::QueuedConnection);
+}
+
+bool WQuickCursor::directLayerRendering() const
+{
+    return QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan;
 }
 
 QPointF WQuickCursor::hotSpot() const

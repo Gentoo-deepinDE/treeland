@@ -19,15 +19,10 @@ OutputItem {
         id: cursorItem
 
         required property QtObject outputCursor
-        // When the cursor is carried by a hardware/output layer on the Vulkan
-        // path, detach its geometry from the live pointer position so that moving
-        // the cursor does not dirty the main QML scene. The layer placement is
-        // then computed from wlroots cursor/output coordinates during layer
-        // rendering (see OutputHelper::renderLayer). GLES2 keeps the legacy
-        // scene-bound cursor geometry.
-        readonly property bool detachedCursorLayer: OutputLayer.enabled
-                                                    && GraphicsInfo.api === GraphicsInfo.Vulkan
-        readonly property point rawPosition: detachedCursorLayer
+        // A directly rendered layer is positioned by OutputHelper::renderLayer.
+        // Pointer motion can then move the plane without dirtying the canvas.
+        readonly property bool detachedCursorLayer: OutputLayer.enabled && directLayerRendering
+        readonly property point rawPosition: detachedCursorLayer || !cursor || !parent
                                              ? Qt.point(0, 0)
                                              : parent.mapFromGlobal(cursor.position.x, cursor.position.y)
         readonly property real effectiveScale: rootOutputItem.devicePixelRatio || 1.0
@@ -42,12 +37,12 @@ OutputItem {
             alignToPixelGrid(rawPosition.y)
         )
 
-        cursor: outputCursor.cursor
-        output: outputCursor.output.output
+        cursor: outputCursor?.cursor ?? null
+        output: outputCursor?.output?.output ?? null
         x: detachedCursorLayer ? 0 : position.x - hotSpot.x
         y: detachedCursorLayer ? 0 : position.y - hotSpot.y
-        visible: valid && outputCursor.visible
-        OutputLayer.enabled: !outputCursor.output.forceSoftwareCursor
+        visible: valid && (outputCursor?.visible ?? false)
+        OutputLayer.enabled: !(outputCursor?.output?.forceSoftwareCursor ?? true)
         OutputLayer.keepLayer: true
         OutputLayer.outputs: [screenViewport]
         OutputLayer.flags: OutputLayer.Cursor
@@ -103,6 +98,14 @@ OutputItem {
 
         function rotationOutput(orientation) {
             setTransform.stop()
+
+            // A resolution/scale-only request (or a rollback) must also
+            // cancel any transform still queued for the animation midpoint.
+            if (orientation === output?.orientation) {
+                rotationAnimator.complete()
+                rotation = rotationAngle(orientation)
+                return
+            }
 
             if (!(WaylandServer.config?.animationOutputRotation ?? true)) {
                 // Apply the visual value and the real transform together instead

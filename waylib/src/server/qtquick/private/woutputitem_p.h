@@ -21,6 +21,7 @@ class WAYLIB_SERVER_EXPORT WOutputCursor : public QObject
 
 public:
     explicit WOutputCursor(WOutputItem *parent);
+    ~WOutputCursor() override;
 
     inline WOutputItem *output() const {
         return m_output;
@@ -46,7 +47,7 @@ private:
 
     QPointer<WCursor> m_cursor;
     QPointer<WOutputItem> m_output;
-    QQuickItem *item = nullptr;
+    QPointer<QQuickItem> item;
     bool m_visible = true;
 };
 

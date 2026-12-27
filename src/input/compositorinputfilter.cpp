@@ -18,6 +18,7 @@
 #include "modules/dde-shell/ddeshellmanagerinterfacev1.h"
 #include "modules/active-notify/activenotifymanagerinterfacev1.h"
 #include "common/treelandlogging.h"
+#include "portal/portalmanager.h"
 
 #include <wrelativepointermanagerv1.h>
 #include <wserver.h>
@@ -58,6 +59,10 @@ bool CompositorInputFilter::beforeDisposeEvent(WSeat *seat, QWindow *targetWindo
 
     if (Q_UNLIKELY(!targetWindow || !event)) {
         return false;
+    }
+
+    if (m_portalManager && m_portalManager->handleInputEvent(seat, event)) {
+        return true;
     }
 
     if (event->isInputEvent()) {
@@ -274,7 +279,9 @@ bool CompositorInputFilter::afterHandleEvent(WSeat *seat,
     if (!m_context->available())
         return false;
 
-    if (event->isSinglePointEvent() && static_cast<QSinglePointEvent *>(event)->isBeginEvent()) {
+    // ScrollBegin is also a begin event, but scrolling must preserve keyboard focus.
+    if (event->type() != QEvent::Wheel && event->isSinglePointEvent()
+        && static_cast<QSinglePointEvent *>(event)->isBeginEvent()) {
         // surfaceItem is qml type: XdgSurfaceItem or LayerSurfaceItem
         auto *item = qobject_cast<WSurfaceItem *>(surfaceItem);
         auto *toplevelSurface = item ? item->shellSurface() : nullptr;
@@ -295,7 +302,9 @@ bool CompositorInputFilter::unacceptedEvent(WSeat *seat, QWindow *, QInputEvent 
     if (!m_context->available())
         return false;
 
-    if (event->isSinglePointEvent() && static_cast<QSinglePointEvent *>(event)->isBeginEvent()) {
+    // ScrollBegin is also a begin event, but scrolling must preserve keyboard focus.
+    if (event->type() != QEvent::Wheel && event->isSinglePointEvent()
+        && static_cast<QSinglePointEvent *>(event)->isBeginEvent()) {
         m_context->activateSurface(nullptr, seat, Qt::OtherFocusReason);
     }
 
@@ -425,6 +434,14 @@ bool CompositorInputFilter::beforeHandleEvent(WSeat *seat, WSurface *watched, QO
 {
     if (!acceptsEvent(seat, event))
         return true;
+    // Qt Quick may synthesize hover events straight to surface items after
+    // the window-level portal filter already consumed the pointer motion.
+    // Let the portal consume those too, otherwise a synthesized HoverLeave
+    // clears the drag focus the portal just redirected to a target window.
+    if (m_context->available() && m_portalManager
+        && m_portalManager->handleInputEvent(seat, event)) {
+        return true;
+    }
     if (watched && !seat->ownsClient(watched->waylandClient()))
         return true;
     return watched && !m_context->surface(watched);

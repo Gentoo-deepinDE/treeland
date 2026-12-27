@@ -15,7 +15,6 @@
 #include "shortcutmanager.h"
 #include "treelandconfig.hpp"
 #include "workspace/workspace.h"
-#include "workspaceanimationcontroller.h"
 #include "woutputrenderwindow.h"
 
 #include <optional>
@@ -151,7 +150,7 @@ void ShortcutRunner::stop()
     disconnect(m_inputFilter, &CompositorInputFilter::modifierKeyReleased,
                this, &ShortcutRunner::onModifierReleased);
     resetQuickSwitch();
-    m_slideEnable = false;
+    m_workspace->finishSwipe();
 }
 
 void ShortcutRunner::onActionTrigger(ShortcutAction action, const QString &name, bool isGesture, ShortcutController::KeyFlags keyFlags)
@@ -196,10 +195,10 @@ void ShortcutRunner::onActionProgress(ShortcutAction action, qreal progress, con
     Q_UNUSED(name);
     switch (action) {
     case ShortcutAction::PrevWorkspace:
-        updateWorkspaceSwipe(-progress);
+        m_workspace->updateSwipe(-progress);
         break;
     case ShortcutAction::NextWorkspace:
-        updateWorkspaceSwipe(progress);
+        m_workspace->updateSwipe(progress);
         break;
     case ShortcutAction::OpenMultiTaskView:
     {
@@ -241,7 +240,7 @@ void ShortcutRunner::onActionFinish(ShortcutAction action, const QString &name, 
     switch (action) {
     case ShortcutAction::PrevWorkspace:
     case ShortcutAction::NextWorkspace:
-        finishWorkspaceSwipe();
+        m_workspace->finishSwipe();
         break;
     case ShortcutAction::OpenMultiTaskView:
     {
@@ -276,58 +275,6 @@ void ShortcutRunner::onActionFinish(ShortcutAction action, const QString &name, 
         }
         break;
     }
-}
-
-void ShortcutRunner::updateWorkspaceSwipe(qreal cb)
-{
-    if (qFuzzyCompare(cb, m_desktopOffset))
-        return;
-
-    Q_ASSERT(m_workspace);
-
-    WorkspaceAnimationController *controller = m_workspace->animationController();
-    Q_ASSERT(controller);
-
-    m_desktopOffset = cb;
-
-    if (!m_slideEnable) {
-        m_slideEnable = true;
-        m_fromId = m_workspace->currentIndex();
-        controller->slideNormal(m_fromId);
-        m_workspace->createSwitcher();
-        controller->setRunning(true);
-    }
-
-    controller->startGestureSlide(
-        cb,
-        isWorkspaceBounce(cb, m_workspace->currentIndex(), m_workspace->count()));
-}
-
-void ShortcutRunner::finishWorkspaceSwipe()
-{
-    if (!m_slideEnable)
-        return;
-    m_slideEnable = false;
-    int currentIdx = m_workspace->currentIndex();
-    int wsCount = m_workspace->count();
-
-    // determine target based on offset threshold, but never cross boundary
-    m_toId = currentIdx;
-    if (m_desktopOffset > 0.3) {
-        if (!isWorkspaceBounce(m_desktopOffset, currentIdx, wsCount))
-            m_toId = currentIdx + 1;
-    } else if (m_desktopOffset <= -0.3) {
-        if (!isWorkspaceBounce(m_desktopOffset, currentIdx, wsCount))
-            m_toId = currentIdx - 1;
-    }
-
-    // final safety bounds check
-    m_toId = qBound(0, m_toId, wsCount - 1);
-
-    auto controller = m_workspace->animationController();
-    controller->slideRunning(m_toId);
-    controller->startSlideAnimation();
-    m_workspace->switchTo(m_toId, false);
 }
 
 void ShortcutRunner::resetQuickSwitch()
@@ -370,7 +317,20 @@ void ShortcutRunner::performQuickSwitch()
 void ShortcutRunner::taskswitchAction(ShortcutAction action, bool isRepeat)
 {
     const auto mode = m_runtime->currentMode();
-    if (mode != WaylandServer::CurrentMode::Normal && mode != WaylandServer::CurrentMode::WindowSwitch)
+    const bool isMultitaskView = mode == WaylandServer::CurrentMode::Multitaskview;
+    const bool isSameAppSwitch = action == ShortcutAction::TaskSwitchSameAppNext
+        || action == ShortcutAction::TaskSwitchSameAppPrev;
+    const bool isPrev = action == ShortcutAction::TaskSwitchPrev
+        || action == ShortcutAction::TaskSwitchSameAppPrev;
+
+    if (mode != WaylandServer::CurrentMode::Normal
+        && mode != WaylandServer::CurrentMode::WindowSwitch
+        && !isMultitaskView)
+        return;
+
+    // The registered shortcut is consumed here, so the multitask view never
+    // sees the key press; move its selection for the same-app actions.
+    if (isMultitaskView && (!m_multitaskView || !isSameAppSwitch))
         return;
 
     if (mode == WaylandServer::CurrentMode::Normal && !m_quickSwitchPending) {
@@ -383,20 +343,23 @@ void ShortcutRunner::taskswitchAction(ShortcutAction action, bool isRepeat)
         }
     }
 
+    // One throttle for both modes, so holding the key does not cycle past the
+    // windows on every auto-repeat.
     if (isRepeat && ++m_taskAltCount < 3)
         return;
     m_taskAltCount = 0;
+
+    if (isMultitaskView) {
+        m_multitaskView->switchSameApp(isPrev);
+        return;
+    }
 
     if (m_quickSwitchPending) {
         resetQuickSwitch();
         stepTaskSwitcher(false, false);
     }
 
-    const bool isSameApp = (action == ShortcutAction::TaskSwitchSameAppNext
-                            || action == ShortcutAction::TaskSwitchSameAppPrev);
-    const bool isPrev = (action == ShortcutAction::TaskSwitchPrev
-                         || action == ShortcutAction::TaskSwitchSameAppPrev);
-    stepTaskSwitcher(isSameApp, isPrev);
+    stepTaskSwitcher(isSameAppSwitch, isPrev);
 }
 
 void ShortcutRunner::onQuickSwitchTimeout()

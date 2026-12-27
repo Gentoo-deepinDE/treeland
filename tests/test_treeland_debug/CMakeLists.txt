@@ -6,6 +6,7 @@ set(debug_helpers_dir "${PROJECT_SOURCE_DIR}/tools/treeland-debug")
 add_executable(test_treeland_debug
     main.cpp
     "${debug_helpers_dir}/debughelpers.cpp"
+    "${debug_helpers_dir}/terminationsignals.cpp"
     "${PROJECT_SOURCE_DIR}/src/modules/resource/treelanddebugsocket.cpp"
 )
 
@@ -18,6 +19,14 @@ target_include_directories(test_treeland_debug PRIVATE
 # with the command table reads them from the source tree.
 target_compile_definitions(test_treeland_debug PRIVATE
     TREELAND_DEBUG_SOURCE_DIR="${debug_helpers_dir}"
+)
+
+# completionCandidates() reads the `log` category list from the resource the tool
+# embeds; the test needs the same one.
+qt_add_resources(test_treeland_debug "log_categories"
+    PREFIX "/treeland-debug"
+    BASE "${debug_helpers_dir}"
+    FILES "${debug_helpers_dir}/completions/treeland-debug-categories.txt"
 )
 
 target_link_libraries(test_treeland_debug

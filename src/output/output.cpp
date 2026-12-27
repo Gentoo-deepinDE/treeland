@@ -32,7 +32,6 @@
 #include <wxdgpopupsurface.h>
 #include <wxdgpopupsurfaceitem.h>
 #ifndef DISABLE_XWAYLAND
-#include <wxwaylandsurface.h>
 #include <wxwaylandsurfaceitem.h>
 #endif
 
@@ -168,6 +167,7 @@ Output *Output::createCopy(WOutput *output, Output *proxy, QQmlEngine *engine, Q
 Output::Output(WOutput *output, QObject *parent)
     : SurfaceListModel(parent)
     , m_backlight(Backlight::createForOutput(output))
+    , m_active(output->isEnabled())
 {
     QString outputName = Output::getOutputId(output->handle());
     m_config = DConfigManager::instance()->outputConfig(outputName);
@@ -181,6 +181,18 @@ Output::Output(WOutput *output, QObject *parent)
     // deleteLater() while the backend tears the native output down. The primary
     // point is ~Output(), so this covers only the window before that.
     connect(output, &WOutput::beforeDestroy, this, &Output::invalidate, Qt::DirectConnection);
+    // Backend-driven mode changes (hotplug renegotiation, external tools)
+    // bypass the request paths that call applyPendingGeometry explicitly.
+    // Resync the QML item/viewport from the committed state so consumers
+    // sizing from the viewport (e.g. the damage highlight) don't keep the
+    // pre-change size. The rotation animation owns the viewport rotation,
+    // so leave it alone here.
+    connect(output, &WOutput::modeChanged, this, [this] {
+        if (!m_item)
+            return;
+        applyPendingGeometry(false);
+    });
+
 }
 
 void Output::setOutputItem(WOutputItem *item)
@@ -197,16 +209,6 @@ Output::~Output()
     // Doing it here makes the invariant part of the type: every deletion path gets
     // it, including the ones that only delete later or run at shutdown.
     invalidate();
-
-    // Mirror outputs reuse the source output's hardware layers. Detach them
-    // explicitly before destroying the viewport so that the output gets a new
-    // frame and stale hardware-plane contents (notably the cursor) are cleared.
-    if (m_type == Type::Mirror && m_outputViewport) {
-        for (auto *layer : std::as_const(m_hardwareLayersOfSourceOutput)) {
-            WaylandServer::instance()->window()->detach(layer, m_outputViewport);
-        }
-        m_hardwareLayersOfSourceOutput.clear();
-    }
 
     if (m_debugMenuBar) {
         delete m_debugMenuBar;
@@ -505,7 +507,8 @@ void Output::rotationOutput(WOutput::Transform transform)
     }
 
     setViewportRotation(transform);
-    setTransform(transform);
+    if (auto *native = output(); native && native->orientation() != transform)
+        setTransform(transform);
 }
 
 void Output::applyPendingGeometry(bool rotateViewport)
@@ -547,8 +550,27 @@ bool Output::setExtraState(WOutputHelper::ExtraState state)
 {
     auto *window = m_outputViewport ? m_outputViewport->outputRenderWindow() : nullptr;
     auto *helper = window ? window->getOutputHelper(m_outputViewport) : nullptr;
-    if (!helper || !helper->setExtraState(state))
+    if (!helper)
         return false;
+    const bool newState = state && helper->extraState() != state;
+    if (!helper->setExtraState(state))
+        return false;
+    // Geometry is applied before drawing, including for changes from the
+    // output menu and saved settings. Undo it if this state never reached
+    // the output, but never overwrite a replacement staged by a callback.
+    if (newState) {
+        helper->scheduleCommitJob([self = QPointer<Output>(this), state](
+                                      bool ok, WOutputHelper::ExtraState committed,
+                                      const wlr_output_state *) {
+            if (ok || state != committed || !self || !self->output() || self->extraState())
+                return;
+            if (!(state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
+                                      | WLR_OUTPUT_STATE_TRANSFORM)))
+                return;
+            self->rotationOutput(self->output()->orientation());
+            self->applyPendingGeometry();
+        }, WOutputHelper::AfterCommitStage);
+    }
     if (auto *woutput = output())
         woutput->scheduleFrame();
     return true;
@@ -559,11 +581,31 @@ WOutputHelper::ExtraState Output::extraState() const
     auto *window = m_outputViewport ? m_outputViewport->outputRenderWindow() : nullptr;
     auto *helper = window ? window->getOutputHelper(m_outputViewport) : nullptr;
     if (!helper)
-        return {};
+        return nullptr;
     return helper->extraState();
 }
 
-void Output::enable()
+bool Output::isActive() const
+{
+    return output() && m_active;
+}
+
+bool Output::isEnabled() const
+{
+    auto *native = output();
+    return native && native->isEnabled();
+}
+
+void Output::setActive(bool active)
+{
+    if (m_active == active)
+        return;
+
+    m_active = active;
+    Q_EMIT activeChanged();
+}
+
+void Output::activate()
 {
     // Nothing left to enable once the native output is gone.
     auto *native = output();
@@ -578,6 +620,11 @@ void Output::enable()
     // needs this signal to render next frame. Because the frame signal
     // may be emitted before WOutputRenderWindow::attach, if no commit here,
     // WOutputRenderWindow will ignore this output on render.
+    // _Enabled records that treeland has driven this WOutput at least once: it
+    // lives on the WOutput, not on this wrapper, so it survives a mirror/extension
+    // rebuild. It is deliberately not isActive(): a replacement wrapper starts out
+    // active when the WOutput is already lit, yet its fresh viewport still needs
+    // this commit to get attached.
     const bool cachedEnabled = native->property("_Enabled").toBool();
     const bool outputEnabled = wlrOutput->enabled;
     if (!cachedEnabled || !outputEnabled) {
@@ -605,10 +652,63 @@ void Output::enable()
                            << "cached:" << cachedEnabled
                            << "was enabled:" << outputEnabled;
     }
+
+    // Recorded last, so a failed commit leaves the output out of the desktop
+    // instead of claiming a state the hardware never reached.
+    setActive(true);
+}
+
+void Output::deactivate()
+{
+    auto *native = output();
+    if (!native) {
+        setActive(false);
+        return;
+    }
+
+    // Mirror image of activate(): the panel goes off before the output leaves the
+    // desktop, so a failed commit never leaves a lit screen that the compositor
+    // treats as absent. It also keeps the documented invariant true on failure:
+    // !isActive() implies !isEnabled().
+    if (native->isEnabled()) {
+        WOutputStateGuard newState;
+        wlr_output_state_set_enabled(newState.get(), false);
+        if (!wlr_output_commit_state(native->handle(), newState.get())) {
+            qCWarning(lcTlOutput) << "Failed to disable output" << native->name()
+                                  << "- keeping it in the desktop";
+            return;
+        }
+    }
+
+    setActive(false);
+}
+
+bool Output::setPoweredOn(bool on)
+{
+    auto *native = output();
+    if (!native)
+        return false;
+
+    if (native->isEnabled() == on)
+        return true;
+
+    WOutputStateGuard state;
+    wlr_output_state_set_enabled(state.get(), on);
+    if (!wlr_output_commit_state(native->handle(), state.get())) {
+        qCWarning(lcTlOutput) << "Failed to power" << (on ? "on" : "off")
+                              << "output" << native->name();
+        return false;
+    }
+
+    qCInfo(lcTlOutput) << "Powered" << (on ? "on" : "off") << "output" << native->name();
+    return true;
 }
 
 void Output::updateOutputHardwareLayers()
 {
+    if (m_invalidated || !m_proxy || !m_proxy->screenViewport() || !m_outputViewport)
+        return;
+
     WOutputViewport *viewportPrimary = m_proxy->screenViewport();
     std::pair<WOutputViewport *, QQuickItem *> copyOutput = getOutputItemProperty();
     const auto layers = viewportPrimary->hardwareLayers();
@@ -647,44 +747,33 @@ void Output::addSurface(SurfaceWrapper *surface)
                 &SurfaceWrapper::hasInitializeContainerChanged,
                 this,
                 &Output::handleSurfaceContainerReady);
-        layoutSurface(surface, ArrangeReason::InitialPlacement);
-
         if (surface->type() == SurfaceWrapper::Type::XdgPopup) {
             auto xdgPopupSurfaceItem = qobject_cast<WXdgPopupSurfaceItem *>(surface->surfaceItem());
             connect(xdgPopupSurfaceItem, &WXdgPopupSurfaceItem::implicitPositionChanged, this, [surface, this] {
-                // Reposition should ignore positionAutomatic.  A retargeted
-                // popup may still emit through the item connection owned by its
-                // previous output; only the owning output may arrange it.
-                if (surface->ownsOutput() != this)
-                    return;
+                // Reposition should ignore positionAutomatic
                 arrangePopupSurface(surface);
             });
+            if (auto *xdgPopup = qobject_cast<WXdgPopupSurface *>(surface->shellSurface())) {
+                connect(xdgPopup, &WXdgPopupSurface::reposition, this, [surface, this] {
+                    unconstrainPopupSurface(surface);
+                });
+                if (auto *wSurface = xdgPopup->surface()) {
+                    connect(wSurface, &WSurface::commit, this, [surface, xdgPopup, this] {
+                        if (xdgPopup->isInitialCommit())
+                            unconstrainPopupSurface(surface);
+                    });
+                }
+            }
         } else if (surface->type() == SurfaceWrapper::Type::InputPopup) {
             auto inputPopupSurfaceItem = qobject_cast<WInputPopupSurfaceItem *>(surface->surfaceItem());
             connect(inputPopupSurfaceItem, &WInputPopupSurfaceItem::referenceRectChanged, this, [surface, this] {
-                // Reposition should ignore positionAutomatic.  See the xdg
-                // popup case above for the cross-output retarget guard.
-                if (surface->ownsOutput() != this)
-                    return;
+                // Reposition should ignore positionAutomatic
                 arrangePopupSurface(surface);
             });
         }
-#ifndef DISABLE_XWAYLAND
-        else if (surface->type() == SurfaceWrapper::Type::XWayland) {
-            auto *x11PopupSurfaceItem = qobject_cast<WXWaylandSurfaceItem *>(surface->surfaceItem());
-            connect(x11PopupSurfaceItem, &WXWaylandSurfaceItem::implicitPositionChanged, this, [surface, this] {
-                // X11 override-redirect geometry is client-owned.  Re-arrange
-                // from the new parent-relative anchor instead of applying the
-                // raw X11 root position to the scene.  The window type may only
-                // be published after this connection is made, so classify here.
-                if (!surface->isXWaylandPopupLike() || surface->ownsOutput() != this
-                    || !surface->parentSurface()) {
-                    return;
-                }
-                arrangePopupSurface(surface);
-            });
-        }
-#endif
+        // Initial placement can transfer the popup to another output.
+        // Install connections first so removeSurface() disconnects all of them.
+        layoutSurface(surface, ArrangeReason::InitialPlacement);
     }
 }
 
@@ -697,9 +786,15 @@ void Output::removeSurface(SurfaceWrapper *surface)
         desktop->outputs()->outputState(this)->removeSurface(surface);
     surface->disconnect(this);
 
+    if (auto *item = surface->surfaceItem())
+        item->disconnect(this);
+    if (auto *shell = surface->shellSurface()) {
+        shell->disconnect(this);
+        if (auto *wSurface = shell->surface())
+            wSurface->disconnect(this);
+    }
+
     if (surface->type() == SurfaceWrapper::Type::Layer) {
-        if (auto *shell = surface->shellSurface())
-            shell->disconnect(this);
         arrangeLayerSurfaces();
     }
 }
@@ -729,6 +824,21 @@ void Output::invalidate()
     const auto owned = surfaces(); // copy: setOwnsOutput() mutates this list
     for (auto *surface : owned)
         surface->setOwnsOutput(nullptr);
+
+    // Mirror outputs reuse the source output's hardware layers. Detach them
+    // before invalidating the viewport (while its OutputHelper is still
+    // attached) so the output schedules a frame and clears stale plane state.
+    if (m_type == Type::Mirror && m_outputViewport && !m_hardwareLayersOfSourceOutput.isEmpty()) {
+        if (auto *window = m_outputViewport->outputRenderWindow()) {
+            for (auto *layer : std::as_const(m_hardwareLayersOfSourceOutput)) {
+                window->detach(layer, m_outputViewport);
+            }
+        }
+        m_hardwareLayersOfSourceOutput.clear();
+    }
+
+    if (m_outputViewport)
+        m_outputViewport->invalidate();
 }
 
 WOutputItem *Output::outputItem() const
@@ -776,19 +886,23 @@ void Output::layoutSurface(SurfaceWrapper *surface, ArrangeReason reason)
     if (!surface->hasInitializeContainer())
         return;
     if (!surface->initialPlacementDone() && !surface->normalGeometry().isEmpty()) {
-        // An XWayland client can commit a placeholder window before its real
-        // size.  Centering that placeholder immediately would be visible, but
-        // consuming InitialPlacement would leave the grown window anchored at
-        // the placeholder's center.  Keep placing the current size on every
-        // change and only mark the initial placement done once the size can be
-        // the final one.  For client-positioned windows the request position is
-        // independent of the size, so they are ready immediately.
-        if (!surface->positionAutomatic() || surface->isInitialPlacementSizeReady()) {
-            surface->setInitialPlacementDone(true);
-            surface->setInitialPlacementTitlebarHeight(surface->titlebarGeometry().height());
+        // Leave the one-shot marker unset until the wrapper has a surface item.
+        bool ready = surface->surfaceItem() != nullptr;
+#ifndef DISABLE_XWAYLAND
+        // Recenter an automatic X11 placeholder until its size can be final.
+        // Explicit positions are independent of the size.
+        if (ready && surface->type() == SurfaceWrapper::Type::XWayland) {
+            ready = !surface->positionAutomatic() || surface->isInitialPlacementSizeReady();
+            if (ready)
+                surface->setInitialPlacementTitlebarHeight(surface->titlebarGeometry().height());
         }
+#endif
+        if (ready)
+            surface->setInitialPlacementDone(true);
         reason = ArrangeReason::InitialPlacement;
+#ifndef DISABLE_XWAYLAND
     } else if (surface->initialPlacementDone()
+               && surface->type() == SurfaceWrapper::Type::XWayland
                && qFuzzyIsNull(surface->initialPlacementTitlebarHeight())
                && surface->titlebarGeometry().height() > 0.0) {
         // XWayland decorations can arrive after the first map, so the first
@@ -801,14 +915,13 @@ void Output::layoutSurface(SurfaceWrapper *surface, ArrangeReason reason)
         // Re-apply that corrected position now: Qt/Gtk X11 clients position the
         // client area, so keeping the old undecorated position would push the
         // content down by the titlebar height after the frame appears.
-        if (surface->type() == SurfaceWrapper::Type::XWayland
-            && !surface->isXWaylandPopupLike()
-            && !surface->positionAutomatic()) {
+        if (!surface->isXWaylandBypassManager() && !surface->positionAutomatic()) {
             if (auto *item = qobject_cast<WXWaylandSurfaceItem *>(surface->surfaceItem()))
                 surface->setClientRequstPos(item->implicitPosition());
         }
         surface->setInitialPlacementTitlebarHeight(surface->titlebarGeometry().height());
         reason = ArrangeReason::InitialPlacement;
+#endif
     } else {
         // Still hand an empty geometry to arrangeNonLayerSurface(): a window may
         // request maximize/fullscreen before its first commit, and its state
@@ -853,6 +966,26 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
     surface->setFullscreenGeometry(fullGeometry);
     const auto validGeo = validGeometryForSurface(surface);
     surface->setMaximizedGeometry(validGeo);
+    if (surface->tileMode() != SurfaceWrapper::TileMode::None) {
+        const auto tileGeo = tileGeometry(surface->tileMode(), surface);
+        if (tileGeo.isValid())
+            surface->setTilingGeometry(tileGeo);
+    }
+
+    // An override-redirect X11 surface (menu, tooltip, dropdown, DND icon ...) is
+    // positioned by its client alone. X11 gives the compositor neither a
+    // ConfigureRequest nor a WM role for it, so placing, clamping or migrating it
+    // here moves a window that was never handed to the compositor for management;
+    // and since a compositor-driven move is synchronised back to X, the window
+    // really jumps (on a scaled output by position * scale, because the initial
+    // request was recorded before the size ratio was known). Only the one-shot
+    // initial request is applied here, verbatim, and every later client move is
+    // tracked by WXWaylandSurfaceItem::implicitPositionChanged().
+    if (surface->isXWaylandBypassManager()) {
+        if (const auto pos = surface->takeClientRequstPos())
+            surface->moveNormalGeometryInOutput(*pos);
+        return;
+    }
 
     // A mode or transform change maps the content into a different work area, so
     // the restore rect has to move together with the area it was laid out in; a
@@ -933,16 +1066,6 @@ void Output::arrangeNonLayerSurface(SurfaceWrapper *surface,
                 surface->setNormalGeometryArea(area);
         }
     } areaRecord{ surface, validGeo, !preMigrationPass };
-
-    // X11 menu/tooltip/combo windows are override-redirect surfaces.  Their
-    // parent is already recorded by ShellHandler; place them through the same
-    // parent-relative anchor + output-clamp path as xdg popups, so the parent's
-    // compositor-side titlebar and the on-screen constraint are both applied.
-    if (surface->isXWaylandPopupLike() && surface->parentSurface()) {
-        areaRecord.discard();
-        arrangePopupSurface(surface);
-        return;
-    }
 
     if (surface->positionAutomatic()) {
         if (normalGeo.isEmpty())
@@ -1135,7 +1258,7 @@ namespace {
 // Both popup kinds report surface coordinates: implicitPosition comes from
 // wlr_xdg_popup_get_position(), and cursorRect is the IME client's raw surface
 // rect. calculateBasePosition() maps that space onto the parent wrapper.
-std::optional<QPointF> popupDPos(SurfaceWrapper *surface, SurfaceWrapper *placementParent)
+std::optional<QPointF> popupDPos(SurfaceWrapper *surface)
 {
     using Type = SurfaceWrapper::Type;
     if (surface->type() == Type::XdgPopup) {
@@ -1150,50 +1273,21 @@ std::optional<QPointF> popupDPos(SurfaceWrapper *surface, SurfaceWrapper *placem
             return shell->cursorRect().bottomLeft();
     }
 
-#ifndef DISABLE_XWAYLAND
-    if (surface->type() == Type::XWayland) {
-        auto *popup = qobject_cast<WXWaylandSurface *>(surface->shellSurface());
-        auto *parent = placementParent
-            ? qobject_cast<WXWaylandSurface *>(placementParent->shellSurface())
-            : nullptr;
-        if (popup && popup->isPopupLike() && parent) {
-            // X11 override-redirect windows use X11 root coordinates.  Their
-            // parent is another X11 surface, so the delta is the client's
-            // anchor in the parent's surface space.  Scale it into scene space;
-            // WSurfaceItem::mapFromSurface() assumes ratio 1 for XWayland.
-            const auto *parentItem = placementParent->surfaceItem();
-            if (!parentItem)
-                return std::nullopt;
-            const qreal ratio = parentItem->surfaceSizeRatio();
-            if (ratio <= 0)
-                return std::nullopt;
-            return QPointF(popup->geometry().topLeft() - parent->geometry().topLeft()) / ratio;
-        }
-    }
-#endif
-
     qCWarning(lcTlOutput) << " Invalid popup surface type:" << surface->type();
     return std::nullopt;
 }
 
-SurfaceWrapper *inputPopupPlacementParent(SurfaceWrapper *popup)
-{
-    if (auto *placementParent = popup->inputPopupPlacementParent())
-        return placementParent;
-    return popup->parentSurface();
-}
 } // namespace
 
-QPointF Output::calculateBasePosition(SurfaceWrapper *surface,
-                                      SurfaceWrapper *placementParent,
-                                      const QPointF &dPos) const
+std::optional<QPointF> Output::calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const
 {
-    if (!surface || !placementParent || !placementParent->surfaceItem()) {
+    auto *parent = surface->parentSurface();
+    if (!parent || !parent->surfaceItem()) {
         qCWarning(lcTlOutput) << " Invalid parent surface or surface item!";
-        return QPointF();
+        return std::nullopt;
     }
 
-    // dPos is expressed in the placement parent's surface coordinates: xdg-shell
+    // dPos is expressed in the parent's surface coordinates: xdg-shell
     // positions a popup relative to the parent's window geometry, and wlr
     // reports it with the popup's own window geometry offset subtracted, so
     // dPos carries both the parent's CSD margins and the popup's. The wrapper is
@@ -1201,7 +1295,7 @@ QPointF Output::calculateBasePosition(SurfaceWrapper *surface,
     // geometry offset (CSD margins) and paddings (SSD titlebar) to land the
     // anchor on the parent's content area, and the popup's own offsets are
     // cancelled below so the wrapper lands on the anchor the client requested.
-    const QPointF parentContentPos = placementParent->mapFromSurface(dPos);
+    const QPointF parentContentPos = parent->mapFromSurface(dPos);
 
     QPointF ownContentOffset;
     if (auto *shell = surface->shellSurface())
@@ -1209,8 +1303,42 @@ QPointF Output::calculateBasePosition(SurfaceWrapper *surface,
     if (auto *item = surface->surfaceItem())
         ownContentOffset -= QPointF(item->leftPadding(), item->topPadding());
 
-    return QPointF(placementParent->x() + parentContentPos.x() + ownContentOffset.x(),
-                   placementParent->y() + parentContentPos.y() + ownContentOffset.y());
+    return QPointF(parent->x() + parentContentPos.x() + ownContentOffset.x(),
+                   parent->y() + parentContentPos.y() + ownContentOffset.y());
+}
+
+void Output::unconstrainPopupSurface(SurfaceWrapper *surface)
+{
+    auto *xdgPopup = qobject_cast<WXdgPopupSurface *>(surface->shellSurface());
+    if (!xdgPopup || !xdgPopup->isInitialized())
+        return;
+
+    // Walk up the popup chain to its non-popup root (Layer or XdgToplevel).
+    SurfaceWrapper *root = surface->parentSurface();
+    while (root && root->type() == SurfaceWrapper::Type::XdgPopup)
+        root = root->parentSurface();
+    if (!root) {
+        qCWarning(lcTlOutput) << "Skip unconstraining popup: missing root surface"
+                              << "surface=" << surface;
+        return;
+    }
+
+    auto *rootContainer = WaylandServer::instance()->rootSurfaceContainer();
+    Output *targetOutput = rootContainer ? rootContainer->outputForPopup(surface) : nullptr;
+    if (!targetOutput)
+        targetOutput = this;
+    if (targetOutput->geometry().isEmpty())
+        return;
+
+    // Convert the output rect into coordinates relative to the root surface.
+    const QPointF rootOrigin = root->position() + root->mapFromSurface(QPointF(0, 0));
+    const QRectF localOutput = targetOutput->geometry().translated(-rootOrigin);
+    xdgPopup->unconstrainFromBox(localOutput.toRect());
+
+    // Keep ownsOutput in sync when a cross-output reposition moves the popup
+    // onto another output so wl_surface.enter / scale match its actual output.
+    if (targetOutput != this && surface->ownsOutput() == this)
+        surface->setOwnsOutput(targetOutput);
 }
 
 void Output::adjustToOutputBounds(QPointF &pos, const QRectF &normalGeo, const QRectF &outputRect) const
@@ -1227,151 +1355,57 @@ void Output::adjustToOutputBounds(QPointF &pos, const QRectF &normalGeo, const Q
     pos.setY(maxY < minY ? outputRect.top() : qBound(minY, pos.y(), maxY));
 }
 
-void Output::handleLayerShellPopup(SurfaceWrapper *surface,
-                                   SurfaceWrapper *placementParent,
-                                   const QRectF &normalGeo)
-{
-    if (!placementParent || !placementParent->ownsOutput()) {
-        qCWarning(lcTlOutput) << " Invalid LayerShell parent surface!";
-        return;
-    }
-
-    auto parentOutput = placementParent->ownsOutput()->outputItem();
-    auto dPos = popupDPos(surface, placementParent);
-    if (!dPos.has_value())
-        return;
-
-    // (0,0) is a valid scene position; do not use QPointF::isNull() here.
-    QPointF pos = calculateBasePosition(surface, placementParent, dPos.value());
-
-    QRectF outputRect(parentOutput->position(), parentOutput->size());
-    adjustToOutputBounds(pos, normalGeo, outputRect);
-    surface->moveNormalGeometryInOutput(pos);
-}
-
-void Output::handleRegularPopup(SurfaceWrapper *surface,
-                                SurfaceWrapper *placementParent,
-                                const QRectF &normalGeo,
-                                WOutputItem *targetOutput)
-{
-    if (normalGeo.isEmpty()) {
-        return;
-    }
-
-    auto dPos = popupDPos(surface, placementParent);
-    if (!dPos.has_value())
-        return;
-
-    // (0,0) is a valid scene position; do not use QPointF::isNull() here.
-    QPointF pos = calculateBasePosition(surface, placementParent, dPos.value());
-
-    QRectF outputRect(targetOutput->position(), targetOutput->size());
-
-    // TODO: Use xdg_positioner::constraint_adjustment to properly respect client's positioning constraints
-    if (pos.x() < outputRect.left()) {
-        pos.setX(outputRect.left());
-    }
-    if (pos.x() + normalGeo.width() > outputRect.right()) {
-        pos.setX(outputRect.right() - normalGeo.width());
-    }
-
-    adjustToOutputBounds(pos, normalGeo, outputRect);
-
-    QRectF newGeo = normalGeo;
-    newGeo.moveTopLeft(pos);
-    m_positionCache[surface] = qMakePair(pos, newGeo);
-    surface->moveNormalGeometryInOutput(pos);
-}
-
 void Output::clearPopupCache(SurfaceWrapper *surface)
 {
     if (!surface || m_positionCache.isEmpty()) {
         return;
     }
 
-    if (surface->type() == SurfaceWrapper::Type::XdgPopup || surface->isInputPopupLike()
-        || surface->isXWaylandPopupLike()) {
+    if (surface->type() == SurfaceWrapper::Type::XdgPopup || surface->isInputPopupLike()) {
         m_positionCache.remove(surface);
     }
 }
 
 void Output::arrangePopupSurface(SurfaceWrapper *surface)
 {
-    SurfaceWrapper *placementParent = surface->parentSurface();
-    if (surface->type() == SurfaceWrapper::Type::InputPopup)
-        placementParent = inputPopupPlacementParent(surface);
-    arrangePopupSurfaceWith(surface, placementParent);
-}
-
-void Output::arrangePopupSurfaceWith(SurfaceWrapper *surface, SurfaceWrapper *placementParent)
-{
-    if (!placementParent || !placementParent->surfaceItem()) {
-        //  When an input popup is still alive while its parent text-input client is being torn down,
-        //  arrangePopupSurface() can run in a transient state where parentSurface is temporarily unavailable.
-        qCWarning(lcTlSurface) << "[popup] skip arrangePopupSurface: missing parent surface"
-                                << "surface=" << surface;
+    const bool inputPopup = surface->type() == SurfaceWrapper::Type::InputPopup;
+    auto *parent = surface->parentSurface();
+    auto normalGeo = surface->normalGeometry();
+    if (!parent || !parent->surfaceItem() || normalGeo.isEmpty())
         return;
-    }
-
-    QRectF normalGeo = surface->normalGeometry();
-    if (normalGeo.isEmpty()) {
-        return;
-    }
-
-    WOutputItem *targetOutput = nullptr;
-    // TODO： Consider determining the targetOutput based on the upper left corner or overlapping area
-    if (surface->type() == SurfaceWrapper::Type::XdgPopup) {
-        auto *outputAtCursor = WaylandServer::instance()->getOutputAtCursor();
-        targetOutput = outputAtCursor ? outputAtCursor->outputItem() : nullptr;
-    } else if (surface->isInputPopupLike() || surface->isXWaylandPopupLike()) {
-        auto *parentOutput = placementParent->ownsOutput();
-        targetOutput = parentOutput ? parentOutput->outputItem() : nullptr;
-    }
-
-    if (!targetOutput) {
-        qCInfo(lcTlSurface) << "[popup] skip arrangePopupSurface: missing target output"
-                                << "surface=" << surface
-                                << "parentSurface=" << placementParent;
-        return;
-    }
-
-    if (placementParent->type() == SurfaceWrapper::Type::Layer) {
-        handleLayerShellPopup(surface, placementParent, normalGeo);
-    } else {
-        handleRegularPopup(surface, placementParent, normalGeo, targetOutput);
-    }
-}
-
-void Output::retargetInputPopupSurface(SurfaceWrapper *popup, SurfaceWrapper *placementParent)
-{
-    if (!popup || popup->type() != SurfaceWrapper::Type::InputPopup)
+    const auto dPos = popupDPos(surface);
+    if (!dPos)
         return;
 
-    popup->setInputPopupPlacementParent(placementParent);
-
-    if (placementParent) {
-        if (auto *placementOutput = placementParent->ownsOutput();
-            placementOutput && placementOutput != popup->ownsOutput()) {
-            // Detaches the popup from this output (dropping its cached position)
-            // and registers it with the new one.
-            popup->setOwnsOutput(placementOutput);
+    const bool layerParent = parent->type() == SurfaceWrapper::Type::Layer;
+    if (layerParent && !parent->ownsOutput())
+        return;
+    if (inputPopup) {
+        auto *target = parent->ownsOutput();
+        if (!layerParent) {
+            auto *root = WaylandServer::instance()->rootSurfaceContainer();
+            if (root)
+                target = root->outputForAnchor(parent->position() + parent->mapFromSurface(*dPos));
+        }
+        if (!target)
+            return;
+        if (target != this) {
+            // addSurface() lays out on the new output, with its DPR and cache.
+            surface->setOwnsOutput(target);
+            return;
         }
     }
 
-    qCDebug(lcTlSurface) << "[popup] retarget input popup"
-                          << "popup=" << popup
-                          << "placementParent=" << placementParent
-                          << "ownsOutput=" << popup->ownsOutput();
-
-    // The popup may have just moved to another output.  Arrange it there: this
-    // output no longer owns it, and arranging it here would write the position
-    // cache of an output the popup has already been detached from.
-    if (auto *owner = popup->ownsOutput(); owner && owner != this) {
-        owner->retargetInputPopupSurface(popup, placementParent);
+    auto pos = calculateBasePosition(surface, *dPos);
+    if (!pos)
         return;
+    if (inputPopup)
+        adjustToOutputBounds(*pos, normalGeo, geometry());
+    if (!layerParent) {
+        normalGeo.moveTopLeft(*pos);
+        m_positionCache[surface] = qMakePair(*pos, normalGeo);
     }
-
-    arrangePopupSurfaceWith(popup, placementParent);
+    surface->moveNormalGeometryInOutput(*pos);
 }
 
 void Output::arrangeNonLayerSurfaces(ArrangeReason reason, bool outputGeometryChanged)
@@ -1612,7 +1646,7 @@ void Output::setOutputColor(qreal brightness,
     // Everything below talks to the native output; without one there is nothing
     // to commit, and output() may already report null here.
     auto *native = output();
-    if (!native) {
+    if (!native || !targetConfig) {
         if (resultCallback)
             resultCallback(CommitColorResult::Failed);
         return;
@@ -1702,7 +1736,13 @@ void Output::setOutputColor(qreal brightness,
     if (!newState)
         newState = WOutputHelper::ExtraState();
     auto *viewport = screenViewport();
-    auto *renderWindow = screenViewport()->outputRenderWindow();
+    auto *renderWindow = viewport ? viewport->outputRenderWindow() : nullptr;
+    auto *outputHelper = renderWindow ? renderWindow->getOutputHelper(viewport) : nullptr;
+    if (!outputHelper || !outputHelper->output()) {
+        if (resultCallback)
+            resultCallback(CommitColorResult::Failed);
+        return;
+    }
     auto *tr = wlr_color_transform_init_lut_3x1d(gammaSize,
                                                    r.constData(),
                                                    g.constData(),
@@ -1716,35 +1756,42 @@ void Output::setOutputColor(qreal brightness,
     wlr_output_state_set_color_transform(newState.get(), tr);
     wlr_color_transform_unref(tr);
 
-    auto *outputHelper = renderWindow->getOutputHelper(viewport);
-    outputHelper->setExtraState(newState);
-
-    outputHelper->scheduleCommitJob([this, targetConfig, outputName, brightness, colorTemperature, newState, resultCallback](bool success, WOutputHelper::ExtraState state) {
-        if (state == newState) {
-            if (config() != targetConfig) {
-                if (resultCallback)
-                    resultCallback(CommitColorResult::Failed);
-                applyOutputColorConfig();
-                return;
-            }
+    if (!setExtraState(newState)) {
+        if (resultCallback)
+            resultCallback(CommitColorResult::Failed);
+        return;
+    }
+    outputHelper->scheduleCommitJob(
+        [self = QPointer<Output>(this), target = QPointer<OutputConfig>(targetConfig),
+         brightness, colorTemperature, newState, resultCallback = std::move(resultCallback)](
+            bool success, WOutputHelper::ExtraState state, const wlr_output_state *) {
+            const auto result = self && target && state == newState
+                ? self->finishColorCommit(target, success, brightness, colorTemperature)
+                : CommitColorResult::Failed;
             if (resultCallback)
-                resultCallback(success ? CommitColorResult::Success : CommitColorResult::Failed);
-            if (!success) {
-                qCWarning(lcTlOutput) << "Failed to apply brightness and color temperature settings to output"
-                                          << outputName;
-            } else {
-                targetConfig->setBrightness(brightness);
-                targetConfig->setColorTemperature(colorTemperature);
-                m_appliedBrightness = brightness;
-                m_appliedColorTemperature = colorTemperature;
-            }
-        } else {
-            if (resultCallback)
-                resultCallback(CommitColorResult::Failed);
-            qCWarning(lcTlOutput) << "Commit callback received unexpected state pointer!"
-                                      << "Expected:" << newState.get()
-                                      << "Got:" << state.get();
-        }
-    }, WOutputHelper::AfterCommitStage);
+                resultCallback(result);
+        },
+        WOutputHelper::AfterCommitStage);
     renderWindow->update(viewport);
+}
+
+Output::CommitColorResult Output::finishColorCommit(OutputConfig *target, bool success,
+                                                    qreal brightness, uint32_t colorTemperature)
+{
+    if (!output())
+        return CommitColorResult::Failed;
+    if (!success) {
+        qCWarning(lcTlOutput) << "Failed to apply brightness and color temperature to output"
+                              << output()->name();
+        return CommitColorResult::Failed;
+    }
+    if (config() != target) {
+        applyOutputColorConfig();
+        return CommitColorResult::Failed;
+    }
+    target->setBrightness(brightness);
+    target->setColorTemperature(colorTemperature);
+    m_appliedBrightness = brightness;
+    m_appliedColorTemperature = colorTemperature;
+    return CommitColorResult::Success;
 }

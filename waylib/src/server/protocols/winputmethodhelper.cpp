@@ -20,33 +20,24 @@
 #include <QPointer>
 #include <QSet>
 
-#include <memory>
-
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
 namespace {
-// A keyboard focus surface may be an xdg popup opened from a text input
-// surface.  Such a popup owns the seat keyboard while its grab is active, but
-// it must not end the input-method session of the parent text input: the
-// candidate window and the composition belong to the parent.  Walk the popup
-// chain and accept only a popup that is anchored to the same text-input
-// surface (nested popups included).
+// A menu may temporarily own the keyboard without changing the text-input
+// owner. Walk the popup chain because the focused popup may be nested.
 bool isXdgPopupOfSurface(WSurface *popup, WSurface *parent)
 {
-    if (!popup || !parent || popup == parent || !popup->handle() || !parent->handle())
+    if (!popup || !parent || popup == parent || !parent->handle())
         return false;
-
-    wlr_surface *surface = popup->handle();
+    auto *surface = popup->handle();
     while (surface) {
-        auto *xdgSurface = wlr_xdg_surface_try_from_wlr_surface(surface);
-        if (!xdgSurface || xdgSurface->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdgSurface->popup)
+        const auto *xdg = wlr_xdg_surface_try_from_wlr_surface(surface);
+        if (!xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdg->popup)
             return false;
-
-        surface = xdgSurface->popup->parent;
+        surface = xdg->popup->parent;
         if (surface == parent->handle())
             return true;
     }
-
     return false;
 }
 }
@@ -57,7 +48,7 @@ class Q_DECL_HIDDEN WInputMethodHelperPrivate : public WObjectPrivate,
     W_DECLARE_PUBLIC(WInputMethodHelper)
 public:
     explicit WInputMethodHelperPrivate(WServer *s, WSeat *st, WInputMethodHelper *qq,
-                                       const WInputMethodHelper::Protocols &protocols)
+                                      const WInputMethodHelper::Protocols &protocols)
         : WObjectPrivate(qq)
         , server(s)
         , seat(st)
@@ -69,10 +60,6 @@ public:
         , enabledTextInput(nullptr)
         , activeInputMethod(nullptr)
         , activeKeyboardGrab(nullptr)
-        , inputMethodActive(false)
-        , updatingFocus(false)
-        , pendingResync(false)
-        , drainingPopupSurfaces(false)
     {
         Q_ASSERT(server);
         Q_ASSERT(seat);
@@ -83,232 +70,75 @@ public:
         Q_ASSERT(virtualKeyboardManagerV1);
     }
 
-    bool isInputMethodVirtualKeyboard(wlr_input_method_keyboard_grab_v2 *kgv2,
-                                      WInputDevice *keyboard) const
+    bool isInputMethodVirtualKeyboard(WInputDevice *device) const
     {
-        if (!kgv2 || !keyboard)
-            return false;
-        auto *virtualKeyboard = wlr_input_device_get_virtual_keyboard(keyboard->handle());
-        return virtualKeyboard && virtualKeyboard->resource && kgv2->resource
-            && wl_resource_get_client(virtualKeyboard->resource)
-                == wl_resource_get_client(kgv2->resource);
+        auto *vk = device ? wlr_input_device_get_virtual_keyboard(device->handle()) : nullptr;
+        return vk && activeKeyboardGrab && vk->resource && activeKeyboardGrab->resource
+            && wl_resource_get_client(vk->resource)
+                == wl_resource_get_client(activeKeyboardGrab->resource);
     }
 
-    void setKeyboard(wlr_input_method_keyboard_grab_v2 *kgv2, WInputDevice *keyboard)
+    void setKeyboard(WInputDevice *device)
     {
-        auto *kgHandle = kgv2;
-        if (!kgHandle) {
-            qCCritical(lcWlInputMethod) << "Failed to set keyboard for input method grab - grab handle is invalid"
-                                      << kgv2 << "keyboard" << keyboard;
+        if (!activeKeyboardGrab || isInputMethodVirtualKeyboard(device))
             return;
-        }
-
-        if (keyboard) {
-            if (isInputMethodVirtualKeyboard(kgv2, keyboard))
-                return;
-            wlr_input_method_keyboard_grab_v2_set_keyboard(kgv2, wlr_keyboard_from_input_device(keyboard->handle()));
-        } else {
-            wlr_input_method_keyboard_grab_v2_set_keyboard(kgv2, nullptr);
-        }
+        wlr_input_method_keyboard_grab_v2_set_keyboard(activeKeyboardGrab,
+            device ? wlr_keyboard_from_input_device(device->handle()) : nullptr);
     }
 
-    bool isTextInputEligible(WTextInput *ti) const
+    void resetKeyboardRouting()
     {
-        // A deactivated session must not route text input at all, even if the
-        // seat focus or a text input keeps changing underneath it. Without this
-        // an activation that a later event triggers (a popup closing, a text
-        // input committing) would re-arm the input method of a session that is
-        // no longer on screen.
-        if (suspended)
-            return false;
-
-        if (!ti || !seat)
-            return false;
-
-        auto *focus = seat->keyboardFocusSurface();
-        if (!focus || ti->seat() != seat)
-            return false;
-
-        auto *tiFocus = ti->focusedSurface();
-        if (!tiFocus || ti->waylandClient() != focus->waylandClient())
-            return false;
-
-        // text-input-v2 carries the enabled surface explicitly. A text input
-        // that is enabled on another window of the same client must not be
-        // considered focused just because both belong to that client.
-        if (auto *v2 = qobject_cast<WTextInputV2 *>(ti)) {
-            auto *enabled = v2->enabledSurface();
-            if (!enabled
-                || (enabled != focus && !isXdgPopupOfSurface(focus, enabled))) {
-                return false;
-            }
-        } else if (auto *v3 = qobject_cast<WTextInputV3 *>(ti)) {
-            if (!v3->handle() || !v3->handle()->current_enabled)
-                return false;
-        }
-
-        return tiFocus == focus || isXdgPopupOfSurface(focus, tiFocus);
-    }
-
-    // Surface that should receive text-input enter for @p ti. For v2 this is
-    // the enabled surface, not any surface of the same client.
-    WSurface *enterSurfaceForTextInput(WTextInput *ti, WSurface *seatFocus) const
-    {
-        if (auto *v3 = qobject_cast<WTextInputV3 *>(ti)) {
-            return v3->handle() && v3->handle()->current_enabled ? seatFocus : nullptr;
-        }
-
-        auto *v2 = qobject_cast<WTextInputV2 *>(ti);
-        if (!v2)
-            return seatFocus;
-
-        auto *enabled = v2->enabledSurface();
-        if (!enabled)
-            return nullptr;
-        if (enabled == seatFocus)
-            return enabled;
-        if (seatFocus && isXdgPopupOfSurface(seatFocus, enabled))
-            return enabled;
-        return nullptr;
-    }
-
-    // The eligible text input is reconciled on every enable/disable and seat
-    // focus change. Key and commit routing use that cached result instead of
-    // rescanning every text input of the client on each event.
-    bool hasEligibleTextInput() const
-    {
-        return enabledTextInput && isTextInputEligible(enabledTextInput);
-    }
-
-    // Newest enabled text input that currently matches the keyboard focus, if
-    // any. Activation, key routing, popup anchoring and commit routing all use
-    // this same predicate so they cannot disagree about the current owner.
-    WTextInput *findEligibleTextInput() const
-    {
-        for (auto it = enabledTextInputs.crbegin(); it != enabledTextInputs.crend(); ++it) {
-            if (isTextInputEligible(*it))
-                return *it;
-        }
-        return nullptr;
-    }
-
-    // Text-input focus is not the same thing as the seat's raw keyboard focus:
-    // while a popup opened from the anchor owns the keyboard, the text input
-    // must stay entered on its parent surface, otherwise the client loses the
-    // composition around every menu.  Also keep the anchor across the
-    // momentary null focus of a window switch; reconcileTextInput() has the
-    // matching hold rule.
-    WSurface *textInputFocusForCurrentSeatFocus() const
-    {
-        if (!seat)
-            return nullptr;
-
-        auto *seatFocus = seat->keyboardFocusSurface();
-        if (auto *eligible = findEligibleTextInput())
-            return eligible->focusedSurface();
-
-        if (!seatFocus && inputMethodActive && enabledTextInput
-            && enabledTextInputs.contains(enabledTextInput)) {
-            return enabledTextInput->focusedSurface();
-        }
-
-        return seatFocus;
-    }
-
-    void notifyTextInputFocusSurfaceChanged(WTextInput *eligible)
-    {
-        auto *focus = eligible ? eligible->focusedSurface() : nullptr;
-        if (focus == lastTextInputFocusSurface)
+        forwardedKeys.clear();
+        if (!seat || !seat->isValid())
             return;
-        lastTextInputFocusSurface = focus;
-        if (!seat)
-            return;
-        W_Q(WInputMethodHelper);
-        Q_EMIT q->textInputFocusSurfaceChanged(focus);
-    }
-
-    // Re-send the physical modifier state after the input method stops owning
-    // the keyboard.  Modifier events consumed by filterModifiers() are not
-    // visible to the client, and without this a modifier released during IME
-    // composition stays latched in the client's xkb state.
-    void resyncKeyboardState()
-    {
-        if (!seat)
-            return;
-
         auto *device = seat->keyboardGroupKeyboard();
         if (!device)
             device = seat->keyboard();
-        if (!device)
-            return;
-
-        auto *keyboard = wlr_keyboard_from_input_device(device->handle());
-        if (!keyboard)
-            return;
-
-        wlr_seat_keyboard_send_modifiers(seat->handle(), &keyboard->modifiers);
+        if (device) {
+            auto *keyboard = wlr_keyboard_from_input_device(device->handle());
+            wlr_seat_keyboard_send_modifiers(seat->handle(), &keyboard->modifiers);
+        }
     }
 
-    void createPopupSurface(WSurface *focus, const QRect &cursorRect,
-                            wlr_input_popup_surface_v2 *native);
-    void drainPendingPopupSurfaces();
-
-    bool keyboardGrabBypassed(WSeat *eventSeat, WInputDevice *device) const
+    bool canFilter(WSeat *eventSeat, WInputDevice *device) const
     {
-        if (!seat || eventSeat != seat || !inputMethodActive
-            || !activeKeyboardGrab || isInputMethodVirtualKeyboard(activeKeyboardGrab, device)) {
-            return true;
-        }
-        // A suspended session must never absorb keys, even if a grab endpoint
-        // is still installed: its client is no longer on screen.
-        if (suspended || !hasEligibleTextInput())
-            return true;
-
-        // An xdg-popup or drag-and-drop grab owns the seat keyboard while it is
-        // active: keys must follow the grab (menus, combo boxes, DnD) instead
-        // of being diverted into the input method.  The input method stays
-        // activated for a popup anchored to the text input, so composition
-        // survives it.
-        auto *seatHandle = seat->handle();
-        return !seatHandle || wlr_seat_keyboard_has_grab(seatHandle);
+        // The input-method endpoint must never replace a native popup or
+        // drag grab. The IM's virtual keyboard delivers results to the app.
+        return !suspended && seat == eventSeat && activeKeyboardGrab && inputMethodActive && enabledTextInput
+            && seat->keyboardFocusSurface() == enabledTextInput->focusedSurface()
+            && !wlr_seat_keyboard_has_grab(seat->handle())
+            && !isInputMethodVirtualKeyboard(device);
     }
 
     bool filterKey(WSeat *eventSeat, WInputDevice *device, uint32_t keycode,
                    uint32_t state, uint32_t timestamp) override
     {
-        if (keyboardGrabBypassed(eventSeat, device))
+        if (!canFilter(eventSeat, device))
             return false;
-
-        // A release for a key whose press was delivered to the client before
-        // the input method became active must stay with the client, otherwise
-        // the key remains logically pressed there.
-        if (state == WL_KEYBOARD_KEY_STATE_RELEASED && !forwardedKeys.contains(keycode))
-            return false;
-
-        setKeyboard(activeKeyboardGrab, device);
+        if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            // A press sent to the application must also be released there.
+            if (!forwardedKeys.remove(keycode))
+                return false;
+        }
+        setKeyboard(device);
         wlr_input_method_keyboard_grab_v2_send_key(activeKeyboardGrab, timestamp, keycode, state);
-
         if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
             forwardedKeys.insert(keycode);
-        else
-            forwardedKeys.remove(keycode);
         return true;
     }
 
     bool filterModifiers(WSeat *eventSeat, WInputDevice *device,
                          const wlr_keyboard_modifiers *modifiers) override
     {
-        if (keyboardGrabBypassed(eventSeat, device))
+        if (!canFilter(eventSeat, device))
             return false;
-
+        // set_keyboard already sends modifiers on a keyboard switch.
         auto *keyboard = wlr_keyboard_from_input_device(device->handle());
-        const bool keyboardChanged = activeKeyboardGrab->keyboard != keyboard;
-        setKeyboard(activeKeyboardGrab, device);
-        if (!keyboardChanged) {
-            wlr_input_method_keyboard_grab_v2_send_modifiers(
-                activeKeyboardGrab,
+        if (activeKeyboardGrab->keyboard == keyboard)
+            wlr_input_method_keyboard_grab_v2_send_modifiers(activeKeyboardGrab,
                 const_cast<wlr_keyboard_modifiers *>(modifiers));
-        }
+        else
+            setKeyboard(device);
         return true;
     }
 
@@ -320,122 +150,32 @@ public:
     const QPointer<WTextInputManagerV3> textInputManagerV3;
     const QPointer<WVirtualKeyboardManagerV1> virtualKeyboardManagerV1;
     WTextInput *enabledTextInput { nullptr };
+    // Bumped by activateTextInput(): lets handleNewIMV2() tell whether
+    // resendKeyboardFocus() already activated a text input by itself.
+    int activationCount { 0 };
     WInputMethodV2 *activeInputMethod { nullptr };
     wlr_input_method_keyboard_grab_v2 *activeKeyboardGrab {nullptr};
-    bool inputMethodActive = false;
-    // Set while the owning session is inactive. isTextInputEligible() reports
-    // nothing then, so reconcileTextInput() cannot re-activate the input method
-    // from an event that arrives after deactivate() (a closing popup, a focus
-    // move, a late commit).
-    bool suspended = false;
-    bool updatingFocus = false;
-    bool pendingResync = false;
-    bool drainingPopupSurfaces = false;
-    quint64 transitionSerial = 0;
-    QPointer<WSurface> lastTextInputFocusSurface;
+
     WScopedListener keyboardGrabDestroyListener;
+    QSet<uint32_t> forwardedKeys;
+    bool inputMethodActive = false;
+    bool suspended = false;
 
     QList<WTextInput *> textInputs;
-    QList<WTextInput *> enabledTextInputs;
     QList<WInputDevice *> virtualKeyboards;
     QList<WInputPopupSurface *> popupSurfaces;
-    QSet<uint32_t> forwardedKeys;
 
-    struct PendingPopupSurface {
-        wlr_input_popup_surface_v2 *handle = nullptr;
-        WScopedListener destroyListener;
-    };
-    QList<PendingPopupSurface *> pendingPopupSurfaces;
 };
-
-void WInputMethodHelperPrivate::createPopupSurface(WSurface *focus, const QRect &cursorRect,
-                                                   wlr_input_popup_surface_v2 *native)
-{
-    if (!focus || !native)
-        return;
-
-    W_Q(WInputMethodHelper);
-    auto surface = new WInputPopupSurface(native, focus);
-    popupSurfaces.append(surface);
-    // Install the native destroy listener before emitting anything: the
-    // compositor handler may run client/plugin code that destroys the input
-    // method or its popup.  Emitting first would leave a wrapper with a
-    // dangling native handle and no way to observe the destruction.
-    auto *listeners = surface->listeners(q);
-    listeners->add(&native->events.destroy, q,
-        [q, this, surface] (void *) {
-        popupSurfaces.removeAll(surface);
-        Q_EMIT q->inputPopupSurfaceV2Removed(surface);
-        // Safe to destroy the wrapper from inside its own destroy callback:
-        // the listener closure is reference-counted, and
-        // ~WInputPopupSurface clears the reverse mapping while the native
-        // popup storage is still valid.
-        delete surface;
-    });
-    q->updatePopupSurface(surface, cursorRect);
-    Q_EMIT q->inputPopupSurfaceV2Added(surface);
-}
-
-void WInputMethodHelperPrivate::drainPendingPopupSurfaces()
-{
-    if (drainingPopupSurfaces || pendingPopupSurfaces.isEmpty())
-        return;
-
-    auto *ti = findEligibleTextInput();
-    if (!ti || !ti->focusedSurface())
-        return;
-
-    drainingPopupSurfaces = true;
-    while (!pendingPopupSurfaces.isEmpty()) {
-        auto *entry = pendingPopupSurfaces.takeFirst();
-        // Take ownership before creating anything: inputPopupSurfaceV2Added
-        // runs compositor code synchronously and may destroy other pending
-        // popups.  The remaining entries stay in the list and their destroy
-        // listeners are still connected, so they can be removed safely.
-        entry->destroyListener.disconnect();
-        auto *native = entry->handle;
-        delete entry;
-
-        ti = findEligibleTextInput();
-        if (!ti || !ti->focusedSurface()) {
-            // The focus changed while a popup was being created.  Keep the
-            // native popup for the next reconciliation instead of anchoring it
-            // to a surface that no longer owns the input method.
-            if (native) {
-                auto *pending = new PendingPopupSurface;
-                pending->handle = native;
-                pending->destroyListener.init(&native->events.destroy, q_func(),
-                    [this, pending](void *) {
-                    pendingPopupSurfaces.removeAll(pending);
-                    pending->destroyListener.disconnect();
-                    delete pending;
-                });
-                pendingPopupSurfaces.prepend(pending);
-            }
-            break;
-        }
-
-        if (native) {
-            createPopupSurface(ti->focusedSurface(), ti->cursorRect(), native);
-        }
-    }
-    drainingPopupSurfaces = false;
-}
 
 WInputMethodHelper::WInputMethodHelper(WServer *server, WSeat *seat, const Protocols &protocols)
     : QObject(server)
     , WObject(*new WInputMethodHelperPrivate(server, seat, this, protocols))
 {
     W_D(WInputMethodHelper);
-    if (d->seat->keyboardFilter() && d->seat->keyboardFilter() != d) {
-        qCWarning(lcWlInputMethod) << "Seat already has a keyboard filter; replacing it"
-                                   << "seat" << d->seat->name();
-    }
     d->seat->setKeyboardFilter(d);
     QObject::connect(d->seat, &WSeat::keyboardFocusSurfaceChanged, this, &WInputMethodHelper::resendKeyboardFocus);
     QObject::connect(d->seat, &WSeat::keyboardChanged, this, [d] {
-        if (auto *activeKG = d->activeKeyboardGrab)
-            d->setKeyboard(activeKG, d->seat->keyboard());
+        d->setKeyboard(d->seat->keyboard());
     });
     connect(d->inputMethodManagerV2, &WInputMethodManagerV2::newInputMethod, this, &WInputMethodHelper::handleNewIMV2);
     connect(d->textInputManagerV3, &WTextInputManagerV3::newTextInput, this, &WInputMethodHelper::handleNewTI);
@@ -449,15 +189,17 @@ WInputMethodHelper::~WInputMethodHelper()
     teardown();
     W_D(WInputMethodHelper);
     d->keyboardGrabDestroyListener.disconnect();
+    d->activeKeyboardGrab = nullptr;
     if (d->seat && d->seat->keyboardFilter() == d)
         d->seat->setKeyboardFilter(nullptr);
-
     // The wrappers tracked below have no QObject parent and their destroy
     // callbacks capture this private; the native objects may outlive the
     // helper (which is deleted before the WServer), so release them here
     // while the helper is still alive to prevent callbacks from running
     // against freed state.
 
+    // Active input method wrapper: normally destroyed from the native
+    // destroy callback; detach that callback and release it explicitly.
     if (d->activeInputMethod)
         d->activeInputMethod->removeListeners(this);
     if (d->activeInputMethod) {
@@ -465,20 +207,16 @@ WInputMethodHelper::~WInputMethodHelper()
         d->activeInputMethod = nullptr;
     }
 
+    // Input popup surface wrappers.
     const auto popupSurfaces = d->popupSurfaces;
     d->popupSurfaces.clear();
     for (auto *popup : popupSurfaces) {
         popup->removeListeners(this);
+        Q_EMIT inputPopupSurfaceV2Removed(popup);
         delete popup;
     }
 
-    const auto pendingPopupSurfaces = d->pendingPopupSurfaces;
-    d->pendingPopupSurfaces.clear();
-    for (auto *pending : pendingPopupSurfaces) {
-        pending->destroyListener.disconnect();
-        delete pending;
-    }
-
+    // Virtual keyboard device wrappers (also detach them from the seat).
     const auto virtualKeyboards = d->virtualKeyboards;
     d->virtualKeyboards.clear();
     for (auto *keyboard : virtualKeyboards) {
@@ -513,14 +251,10 @@ void WInputMethodHelper::setEnabledTextInput(WTextInput *ti)
     W_D(WInputMethodHelper);
     if (d->enabledTextInput == ti)
         return;
-    if (d->enabledTextInput) {
-        disconnect(d->enabledTextInput, &WTextInput::committed, this, &WInputMethodHelper::handleFocusedTICommitted);
-    }
     d->enabledTextInput = ti;
-    if (ti) {
-        updateAllPopupSurfaces(ti->cursorRect());
-        connect(ti, &WTextInput::committed, this, &WInputMethodHelper::handleFocusedTICommitted, Qt::UniqueConnection);
-    }
+    updateAllPopupSurfaces();
+    if (ti && ti->focusedSurface() && ti->features().testFlag(IME::F_CursorRect))
+        Q_EMIT textInputCursorRectChanged(ti->cursorRect());
 }
 
 WInputMethodV2 *WInputMethodHelper::inputMethod() const
@@ -531,74 +265,14 @@ WInputMethodV2 *WInputMethodHelper::inputMethod() const
 
 WSurface *WInputMethodHelper::textInputFocusSurface() const
 {
-    W_DC(WInputMethodHelper);
-    return d->hasEligibleTextInput() ? d->enabledTextInput->focusedSurface() : nullptr;
+    auto ti = enabledTextInput();
+    return ti ? ti->focusedSurface() : nullptr;
 }
 
 QRect WInputMethodHelper::textInputCursorRect() const
 {
-    W_DC(WInputMethodHelper);
-    return d->hasEligibleTextInput() ? d->enabledTextInput->cursorRect() : QRect();
-}
-
-bool WInputMethodHelper::inputMethodConnected() const
-{
-    W_DC(WInputMethodHelper);
-    return d->activeInputMethod != nullptr;
-}
-
-bool WInputMethodHelper::inputMethodActive() const
-{
-    W_DC(WInputMethodHelper);
-    return d->inputMethodActive;
-}
-
-bool WInputMethodHelper::isSuspended() const
-{
-    W_DC(WInputMethodHelper);
-    return d->suspended;
-}
-
-void WInputMethodHelper::deactivate()
-{
-    W_D(WInputMethodHelper);
-    // Latch suspension first: notifyLeave() below can run client code that
-    // reports focus changes straight back into the helper, and those must not
-    // re-activate what is being shut down.
-    const bool alreadySuspended = d->suspended;
-    d->suspended = true;
-
-    if (d->inputMethodActive) {
-        if (auto *im = d->activeInputMethod) {
-            im->sendDeactivate();
-            im->sendDone();
-        }
-        d->inputMethodActive = false;
-        d->forwardedKeys.clear();
-        // The client must drop composition together with the session; leaving
-        // it latched would let the old user's preedit survive into the next
-        // session.
-        notifyLeave();
-        d->resyncKeyboardState();
-    }
-
-    // Reconcile unconditionally (not only when a composition was active): the
-    // helper may have been suspended while only text-input focus tracking was
-    // live. reconcileTextInput() now reports no candidate, which drops the
-    // anchor and releases pending popups.
-    if (!alreadySuspended)
-        reconcileTextInput("helper deactivated");
-}
-
-void WInputMethodHelper::activate()
-{
-    W_D(WInputMethodHelper);
-    if (!d->seat)
-        return;
-    // Clearing the latch is what lets isTextInputEligible() match again; the
-    // full re-send re-enters this session's text input on return.
-    d->suspended = false;
-    resendKeyboardFocus();
+    auto ti = enabledTextInput();
+    return ti ? ti->cursorRect() : QRect();
 }
 
 void WInputMethodHelper::setInputMethod(WInputMethodV2 *im)
@@ -610,23 +284,51 @@ void WInputMethodHelper::setInputMethod(WInputMethodV2 *im)
         d->activeInputMethod->removeListeners(this);
     d->activeInputMethod = im;
     d->inputMethodActive = false;
-    d->forwardedKeys.clear();
-    d->keyboardGrabDestroyListener.disconnect();
-    d->activeKeyboardGrab = nullptr;
     if (d->activeInputMethod)
         d->activeInputMethod->listeners(this)->add(&im->handle()->events.destroy, this,
             &WInputMethodHelper::handleActiveIMDestroyed);
-    Q_EMIT inputMethodChanged(im != nullptr);
+}
+
+bool WInputMethodHelper::inputMethodConnected() const
+{
+    return inputMethod() != nullptr;
+}
+
+bool WInputMethodHelper::inputMethodActive() const
+{
+    return d_func()->inputMethodActive;
+}
+
+bool WInputMethodHelper::isSuspended() const
+{
+    return d_func()->suspended;
+}
+
+void WInputMethodHelper::deactivate()
+{
+    W_D(WInputMethodHelper);
+    if (d->suspended)
+        return;
+    d->suspended = true;
+    notifyLeave();
+}
+
+void WInputMethodHelper::activate()
+{
+    W_D(WInputMethodHelper);
+    if (!d->suspended)
+        return;
+    d->suspended = false;
+    resendKeyboardFocus();
 }
 
 void WInputMethodHelper::handleNewIMV2(wlr_input_method_v2 *imv2)
 {
     W_D(WInputMethodHelper);
-    if (!d->seat || !imv2)
-        return;
     // Reject input methods from other seats before wrapping: the wrapper
     // attaches native listeners in its constructor, so an early return
-    // afterwards would leak it.
+    // afterwards would leak it (the listeners stay registered on the native
+    // handle and assert on its destroy).
     auto *imSeat = WSeat::fromHandle(imv2->seat);
     if (!imSeat || d->seat != imSeat)
         return;
@@ -643,94 +345,71 @@ void WInputMethodHelper::handleNewIMV2(wlr_input_method_v2 *imv2)
     connect(wimv2, &WInputMethodV2::committed, this, &WInputMethodHelper::handleIMCommitted);
     connect(wimv2, &WInputMethodV2::newKeyboardGrab, this, &WInputMethodHelper::handleNewKGV2);
     connect(wimv2, &WInputMethodV2::newPopupSurface, this, &WInputMethodHelper::handleNewIPSV2);
-    qCInfo(lcWlInputMethod) << "Input method connected"
-                            << "seat" << d->seat->name()
-                            << "inputMethod" << wimv2;
-    // Re-announce keyboard focus so a text input that was left by a previous
-    // input method is re-armed even though the seat focus did not change.
-    // resendKeyboardFocus() ends in reconcileTextInput(), which also activates
-    // an eligible text input when the input method arrives after the text
-    // input was enabled (login ordering). Do not activate again here: that
-    // would double-send activate and bypass the per-session suspension and
-    // text-input eligibility checks.
+    // Once input method is online, try to resend enter to textInput
+    const int activationsBeforeResend = d->activationCount;
     resendKeyboardFocus();
+
+    // A text input enabled while no input method was online (the first window
+    // at login) never gets another enable, so activate it once it holds focus.
+    // After resendKeyboardFocus() a text input with a focused surface is the
+    // one that owns the keyboard focus.
+    // resendKeyboardFocus() can activate text inputs by itself: text input v2
+    // re-emits enabled() from sendEnter(), which handleTIEnabled() already turns
+    // into an activate. Only activate when the resend activated nothing: several
+    // text inputs of one client can pass through handleTIEnabled() and leave the
+    // same one enabled as before, so comparing enabledTextInput() is not enough.
+    if (!d->suspended && d->activationCount == activationsBeforeResend) {
+        if (auto *ti = enabledTextInput(); ti && ti->focusedSurface())
+            activateTextInput(ti);
+    }
+    Q_EMIT inputMethodChanged(true);
 }
 
 void WInputMethodHelper::handleNewKGV2(wlr_input_method_keyboard_grab_v2 *kgv2)
 {
     W_D(WInputMethodHelper);
-    if (!d->seat || !kgv2)
+    if (!d->seat || !d->seat->isValid())
         return;
-    if (d->activeKeyboardGrab) {
-        qCWarning(lcWlInputMethod) << "Replacing an existing input method keyboard endpoint"
-                                   << "seat" << d->seat->name()
-                                   << "oldGrab" << d->activeKeyboardGrab
-                                   << "newGrab" << kgv2;
-        d->keyboardGrabDestroyListener.disconnect();
-        // The replacement endpoint did not see these presses; let the client
-        // receive their releases rather than routing them to a fresh client.
-        d->forwardedKeys.clear();
-    }
-
+    d->keyboardGrabDestroyListener.disconnect();
+    d->resetKeyboardRouting();
     d->activeKeyboardGrab = kgv2;
-    // Bind the endpoint to the seat's current keyboard: that is the keyboard
-    // the keys actually arrive from.  The only keyboard that must not be used
-    // is the input method's own virtual keyboard (fcitx5 creates it right
-    // before the endpoint); fall back to the keyboard group in that case.
     auto *keyboard = d->seat->keyboard();
-    if (!keyboard || d->isInputMethodVirtualKeyboard(kgv2, keyboard))
+    if (!keyboard || d->isInputMethodVirtualKeyboard(keyboard))
         keyboard = d->seat->keyboardGroupKeyboard();
-    d->setKeyboard(kgv2, keyboard);
-    qCDebug(lcWlInputMethod) << "Input method keyboard endpoint available"
-                             << "seat" << d->seat->name()
-                             << "grab" << kgv2
-                             << "activeTextInput" << d->enabledTextInput;
+    d->setKeyboard(keyboard);
 
-    d->keyboardGrabDestroyListener.init(&kgv2->events.destroy, this,
-        [d, kgv2](void *) {
-            if (d->activeKeyboardGrab != kgv2)
-                return;
-            qCDebug(lcWlInputMethod) << "Input method keyboard endpoint destroyed"
-                                     << "seat" << (d->seat ? d->seat->name() : QString())
-                                     << "grab" << kgv2;
-            d->activeKeyboardGrab = nullptr;
-            d->forwardedKeys.clear();
-            d->keyboardGrabDestroyListener.disconnect();
-        });
+    d->keyboardGrabDestroyListener.init(&kgv2->events.destroy, this, [d](void *) {
+        d->activeKeyboardGrab = nullptr;
+        d->keyboardGrabDestroyListener.disconnect();
+        d->resetKeyboardRouting();
+    });
 }
 
 void WInputMethodHelper::handleNewIPSV2(wlr_input_popup_surface_v2 *ipsv2)
 {
     W_D(WInputMethodHelper);
-    if (!ipsv2)
-        return;
-
-    auto *ti = d->findEligibleTextInput();
-    if (!ti || !ti->focusedSurface()) {
-        auto *entry = new WInputMethodHelperPrivate::PendingPopupSurface;
-        entry->handle = ipsv2;
-        entry->destroyListener.init(&ipsv2->events.destroy, this, [d, entry](void *) {
-            d->pendingPopupSurfaces.removeAll(entry);
-            entry->destroyListener.disconnect();
-            delete entry;
-        });
-        d->pendingPopupSurfaces.append(entry);
-        qCDebug(lcWlInputMethod) << "Input method popup surface pending: no eligible text input yet"
-                                 << "seat" << (d->seat ? d->seat->name() : QString())
-                                 << "popupSurface" << ipsv2
-                                 << "activeTextInput" << d->enabledTextInput;
-        return;
-    }
-
-    d->createPopupSurface(ti->focusedSurface(), ti->cursorRect(), ipsv2);
+    auto *surface = new WInputPopupSurface(ipsv2, nullptr);
+    d->popupSurfaces.append(surface);
+    updatePopupSurface(surface);
+    Q_EMIT inputPopupSurfaceV2Added(surface);
+    auto *listeners = surface->listeners(this);
+    listeners->add(&ipsv2->events.destroy, this,
+        [this, d, surface] (void *) {
+        d->popupSurfaces.removeAll(surface);
+        Q_EMIT inputPopupSurfaceV2Removed(surface);
+        // Safe to destroy the wrapper from inside its own destroy
+        // callback: the listener closure is reference-counted, and
+        // ~WInputPopupSurface clears the reverse mapping while the
+        // native popup storage is still valid.
+        delete surface;
+    });
 }
 
 void WInputMethodHelper::handleNewVKV1(wlr_virtual_keyboard_v1 *vkv1)
 {
     W_D(WInputMethodHelper);
-    if (!d->seat || !vkv1 || WSeat::fromHandle(vkv1->seat) != d->seat)
+    if (WSeat::fromHandle(vkv1->seat) != d->seat)
         return;
-
     auto *keyboard = new WInputDevice(&vkv1->keyboard.base, true);
     d->virtualKeyboards.append(keyboard);
     d->seat->attachInputDevice(keyboard);
@@ -747,6 +426,10 @@ void WInputMethodHelper::handleNewVKV1(wlr_virtual_keyboard_v1 *vkv1)
             d->seat->detachInputDevice(keyboard);
         }
         d->virtualKeyboards.removeOne(keyboard);
+        // Safe to destroy the wrapper from inside its own destroy callback:
+        // the listener closure is reference-counted and outlives the
+        // emission, and ~WInputDevice clears the reverse mapping while the
+        // native handle is still valid.
         delete keyboard;
     });
 }
@@ -754,95 +437,56 @@ void WInputMethodHelper::handleNewVKV1(wlr_virtual_keyboard_v1 *vkv1)
 void WInputMethodHelper::resendKeyboardFocus()
 {
     W_D(WInputMethodHelper);
-    if (!d->seat)
+    if (d->suspended || !d->seat)
         return;
-    // A suspended session must not drive text-input enter/leave at all. It is
-    // woken by activate(), which clears the latch and re-runs this.
-    if (d->suspended)
+    qCInfo(lcWlInputMethod()) << "resend keyboard focus";
+    auto focus = d->seat->keyboardFocusSurface();
+    if (isXdgPopupOfSurface(focus, textInputFocusSurface()))
         return;
-    auto *seatFocus = d->seat->keyboardFocusSurface();
-    auto *focus = d->textInputFocusForCurrentSeatFocus();
-
-    if (d->updatingFocus) {
-        d->pendingResync = true;
-        return;
+    WTextInput *staleDisabledTI = nullptr;
+    // Deactivate any stale enabledTextInput before re-entering surfaces (e.g.
+    // when wlroots silently cleared focused_surface on surface destroy without
+    // emitting disable for text-input-v3), so a sibling surface of the same
+    // client neither hits activeTI == ti nor inherits the destroyed surface's
+    // IME state.
+    if (d->enabledTextInput
+        && (!d->enabledTextInput->focusedSurface()
+            || d->enabledTextInput->focusedSurface() != focus)) {
+        staleDisabledTI = d->enabledTextInput;
+        disableTI(staleDisabledTI);
     }
-
-    d->updatingFocus = true;
-    qCDebug(lcWlInputMethod) << "Reconciling text-input focus"
-                             << "seat" << d->seat->name()
-                             << "seatFocus" << seatFocus
-                             << "textFocus" << focus
-                             << "focusClient" << (focus ? focus->waylandClient() : nullptr)
-                             << "textInputCount" << d->textInputs.size();
-
-    // Send every obsolete leave before any enter.  In particular, never emit a
-    // same-client stale leave after a new enter: Qt's text-input-v2 client
-    // clears its current surface on every leave event.
-    for (auto *ti : std::as_const(d->textInputs)) {
-        if (ti->seat() && ti->seat() != d->seat)
+    for (auto textInput : std::as_const(d->textInputs)) {
+        if (textInput->seat() != d->seat)
             continue;
-
-        auto *tiFocus = ti->focusedSurface();
-        const bool clientMatches = focus && ti->waylandClient() == focus->waylandClient();
-        bool shouldFocus = clientMatches;
-        if (qobject_cast<WTextInputV1 *>(ti))
-            shouldFocus = shouldFocus && tiFocus == focus;
-
-        if (tiFocus && (!shouldFocus || tiFocus != focus))
-            ti->sendLeave();
-    }
-
-    if (focus) {
-        for (auto *ti : std::as_const(d->textInputs)) {
-            if ((ti->seat() && ti->seat() != d->seat)
-                || ti->waylandClient() != focus->waylandClient()) {
-                continue;
-            }
-
-            // text-input-v1 focus is client-managed: only acknowledge surfaces
-            // whose activate request is still recorded.
-            if (qobject_cast<WTextInputV1 *>(ti)) {
-                if (ti->focusedSurface() == focus)
-                    ti->sendEnter(focus);
-                continue;
-            }
-
-            // text-input-v2 enables one explicit surface. Do not enter every
-            // surface of the client just because the focused window belongs
-            // to it; that would make an unrelated window look like an active
-            // text input.
-            if (qobject_cast<WTextInputV2 *>(ti)) {
-                auto *enterSurface = d->enterSurfaceForTextInput(ti, seatFocus);
-                if (enterSurface && ti->focusedSurface() != enterSurface)
-                    ti->sendEnter(enterSurface);
-                continue;
-            }
-
-            if (ti->focusedSurface() != focus)
-                ti->sendEnter(focus);
+        const bool leavingSurface =
+            textInput->focusedSurface() && textInput->focusedSurface() != focus;
+        if (leavingSurface) {
+            textInput->sendLeave();
+            disableTI(textInput);
         }
-    }
-
-    d->updatingFocus = false;
-    reconcileTextInput("keyboard focus changed");
-
-    if (d->pendingResync) {
-        d->pendingResync = false;
-        qCDebug(lcWlInputMethod) << "Re-running focus reconciliation after re-entrant request"
-                                 << "seat" << d->seat->name();
-        resendKeyboardFocus();
-    }
-}
-
-void WInputMethodHelper::notifyLeave()
-{
-    W_D(WInputMethodHelper);
-    for (auto *ti : std::as_const(d->textInputs)) {
-        if (ti->seat() != d->seat)
+        const bool switchedSurface = leavingSurface || textInput == staleDisabledTI;
+        if (!focus)
             continue;
-        if (ti->focusedSurface())
-            ti->sendLeave();
+        qCDebug(lcWlInputMethod()) << "trying to send focus to" << textInput << "from client" << textInput->waylandClient();
+        if (focus->waylandClient() == textInput->waylandClient()) {
+            qCDebug(lcWlInputMethod) << "focus sent to" << textInput;
+            if (textInput->focusedSurface() != focus) {
+                const int activationsBeforeEnter = d->activationCount;
+                textInput->sendEnter(focus);
+                // text-input-v3 does not re-emit enabled() from sendEnter():
+                // when returning to a previously left text input whose client
+                // kept current_enabled, re-activate it here. Skip eager
+                // activation when switching directly between two surfaces of
+                // the same client so non-editable sibling surfaces do not get
+                // activated with stale state before the client commits.
+                if (!switchedSurface
+                    && d->activationCount == activationsBeforeEnter
+                    && textInput->focusedSurface() == focus
+                    && textInput->isEnabled()) {
+                    enableTextInput(textInput);
+                }
+            }
+        }
     }
 }
 
@@ -851,6 +495,7 @@ void WInputMethodHelper::connectToTI(WTextInput *ti)
     qCDebug(lcWlInputMethod()) << "connect to text input" << ti;
     connect(ti, &WTextInput::enabled, this, &WInputMethodHelper::handleTIEnabled, Qt::UniqueConnection);
     connect(ti, &WTextInput::disabled, this, &WInputMethodHelper::handleTIDisabled, Qt::UniqueConnection);
+    connect(ti, &WTextInput::committed, this, &WInputMethodHelper::handleTICommitted, Qt::UniqueConnection);
     connect(ti, &WTextInput::requestLeave, ti, &WTextInput::sendLeave, Qt::UniqueConnection);
 }
 
@@ -858,52 +503,60 @@ void WInputMethodHelper::disableTI(WTextInput *ti)
 {
     W_D(WInputMethodHelper);
     Q_ASSERT(ti);
-    d->enabledTextInputs.removeAll(ti);
-    if (!d->updatingFocus)
-        reconcileTextInput("text input disabled");
+    if (enabledTextInput() == ti) {
+        // Should we consider the case when the same text input is disabled and then enabled at the same time.
+        auto im = inputMethod();
+        if (im && d->inputMethodActive) {
+            im->sendDeactivate();
+            im->sendDone();
+            d->inputMethodActive = false;
+        }
+        if (d->activeKeyboardGrab)
+            d->resetKeyboardRouting();
+        setEnabledTextInput(nullptr);
+    }
 }
 
 void WInputMethodHelper::handleNewTI(WTextInput *ti)
 {
     W_D(WInputMethodHelper);
-    if (!d->seat)
-        return;
     qCDebug(lcWlInputMethod()) << "handle new text input" << ti
-                               << "from seat:" << ti->seat();
+                              << "from seat:" << ti->seat();
     if (d->textInputs.contains(ti))
         return;
     d->textInputs.append(ti);
     connect(ti, &WTextInput::entityAboutToDestroy, this, [this, d, ti]{
         d->textInputs.removeAll(ti);
         disableTI(ti);
-        // Disconnect only this helper.  A text-input-v1 object without a seat
-        // is tracked by every seat's helper, and a broad ti->disconnect()
-        // would prevent the other helpers from cleaning up their pointers.
-        disconnect(ti, nullptr, this, nullptr);
-    });
-    // text-input-v1 has no seat until its first activate request.  Connect its
-    // requestFocus for every helper; the lambda filters by seat.
+    }); // textInputs only save and traverse text inputs, do not handle connections
+    // Whether this text input belongs to current seat or not, we should connect
+    // its requestFocus signal for it might request focus from another seat to activate
+    // itself here. For example, text input v1.
     connect(ti, &WTextInput::requestFocus, this, [this, ti, d]{
-        if (!ti->seat() || ti->seat() == d->seat) {
-            connectToTI(ti);
-            resendKeyboardFocus();
+        if (!d->seat || ti->seat() != d->seat)
+            return;
+        connectToTI(ti);
+        if (auto *surface = d->seat->keyboardFocusSurface();
+            !d->suspended && surface && surface == ti->focusedSurface()) {
+            ti->sendEnter(surface);
         }
     });
-    if (!ti->seat() || ti->seat() == d->seat) {
+    if (ti->seat() && d->seat == ti->seat()) {
         connectToTI(ti);
-        if (auto *focus = d->textInputFocusForCurrentSeatFocus();
-            focus && ti->waylandClient() == focus->waylandClient()) {
-            if (auto *enterSurface = d->enterSurfaceForTextInput(ti, focus))
-                ti->sendEnter(enterSurface);
+        if (auto *surface = d->seat->keyboardFocusSurface();
+            !d->suspended && surface && surface->waylandClient() == ti->waylandClient()) {
+            ti->sendEnter(surface);
         }
-        reconcileTextInput("text input created");
     }
 }
 
 void WInputMethodHelper::activateTextInput(WTextInput *ti)
 {
+    W_D(WInputMethodHelper);
     auto im = inputMethod();
     Q_ASSERT(im);
+    ++d->activationCount;
+    d->inputMethodActive = true;
     im->sendActivate();
     if (ti->features().testFlag(IME::F_SurroundingText)) {
         im->sendSurroundingText(ti->surroundingText(), ti->surroundingCursor(), ti->surroundingAnchor());
@@ -915,118 +568,68 @@ void WInputMethodHelper::activateTextInput(WTextInput *ti)
     im->sendDone();
 }
 
-void WInputMethodHelper::handleTIEnabled()
+void WInputMethodHelper::enableTextInput(WTextInput *ti)
 {
     W_D(WInputMethodHelper);
-    if (!d->seat)
+    Q_ASSERT(ti);
+    if (d->suspended || !d->seat || ti->seat() != d->seat
+        || !ti->focusedSurface() || ti->focusedSurface() != d->seat->keyboardFocusSurface())
         return;
+    auto im = inputMethod();
+    auto activeTI = enabledTextInput();
+    if (activeTI == ti)
+        return;
+    if (activeTI) {
+        // Deactivate and clear enabledTextInput before activeTI->sendLeave():
+        // v1/v2 emit disabled() from sendLeave(), so clearing first avoids
+        // sending a duplicate deactivate + done to the input method.
+        disableTI(activeTI);
+        activeTI->sendLeave();
+    }
+    setEnabledTextInput(ti);
+    // Try to activate input method.
+    if (im)
+        activateTextInput(ti);
+}
+
+void WInputMethodHelper::handleTIEnabled()
+{
     WTextInput *ti = qobject_cast<WTextInput*>(sender());
     Q_ASSERT(ti);
-    if (!ti)
-        return;
-
-    d->enabledTextInputs.removeAll(ti);
-    // A text-input-v1 object has no seat before activate; it becomes eligible
-    // only after the activate request, which emits requestFocus and re-enters
-    // here once the seat is known.
-    if (ti->seat() == d->seat) {
-        d->enabledTextInputs.append(ti);
-    }
-    qCDebug(lcWlInputMethod) << "Text input became eligible candidate"
-                             << "seat" << d->seat->name()
-                             << "textInput" << ti
-                             << "focusedSurface" << ti->focusedSurface()
-                             << "seatFocus" << d->seat->keyboardFocusSurface();
-    // The enabled surface may be the currently focused window but the client
-    // can send enable after the focus change, when no enter has been sent yet.
-    // Re-run focus routing so v2 enters its explicit enabled surface.
-    if (!d->updatingFocus)
-        resendKeyboardFocus();
+    enableTextInput(ti);
 }
 
 void WInputMethodHelper::handleTIDisabled()
 {
     WTextInput *ti = qobject_cast<WTextInput*>(sender());
+    disableTI(ti);
+}
+
+void WInputMethodHelper::handleTICommitted()
+{
+    if (isSuspended())
+        return;
+    WTextInput *ti = qobject_cast<WTextInput*>(sender());
     Q_ASSERT(ti);
-    if (ti)
-        disableTI(ti);
-}
-
-void WInputMethodHelper::reconcileTextInput(const char *reason)
-{
-    W_D(WInputMethodHelper);
-
-    WTextInput *candidate = d->findEligibleTextInput();
-
-    auto *old = d->enabledTextInput;
-    auto *im = d->activeInputMethod;
-    auto *focus = d->seat ? d->seat->keyboardFocusSurface() : nullptr;
-    const bool textInputChanged = old != candidate;
-    // Sticky anchor for the momentary null focus of a window switch.  A
-    // concrete focus surface without an eligible text input deactivates.
-    const bool holdAnchor = !candidate && !focus && d->inputMethodActive && old
-        && d->enabledTextInputs.contains(old);
-    const bool shouldDeactivate = d->inputMethodActive && !holdAnchor
-        && (!candidate || textInputChanged || !im);
-    bool activatedNow = false;
-
-    if (shouldDeactivate && im) {
-        im->sendDeactivate();
-        im->sendDone();
+    if (!ti->focusedSurface()) {
+        if (ti == enabledTextInput())
+            qCWarning(lcWlInputMethod) << "Discard commit to unfocused but not disabled text input.";
+        else
+            qCDebug(lcWlInputMethod) << "Discard commit to unfocused text input" << ti;
+        return;
     }
-    if (shouldDeactivate) {
-        d->inputMethodActive = false;
-        d->forwardedKeys.clear();
-        d->resyncKeyboardState();
-    }
-
-    if (textInputChanged && !holdAnchor)
-        setEnabledTextInput(candidate);
-
-    if (candidate && im && !d->inputMethodActive) {
-        activateTextInput(candidate);
-        d->inputMethodActive = true;
-        activatedNow = true;
-    }
-
-    if (textInputChanged || shouldDeactivate || activatedNow || holdAnchor) {
-        ++d->transitionSerial;
-        qCDebug(lcWlInputMethod) << "Input method state reconciled"
-                                 << "transition" << d->transitionSerial
-                                 << "reason" << reason
-                                 << "seat" << (d->seat ? d->seat->name() : QString())
-                                 << "oldTextInput" << old
-                                 << "newTextInput" << candidate
-                                 << "focus" << focus
-                                 << "inputMethod" << im
-                                 << "keyboardGrab" << d->activeKeyboardGrab
-                                 << "active" << d->inputMethodActive
-                                 << "anchorHeld" << holdAnchor
-                                 << "candidateCount" << d->enabledTextInputs.size();
-    }
-
-    d->notifyTextInputFocusSurfaceChanged(candidate);
-    d->drainPendingPopupSurfaces();
-}
-
-void WInputMethodHelper::handleFocusedTICommitted()
-{
-    W_D(WInputMethodHelper);
-    auto ti = enabledTextInput();
-    if (!ti || !d->isTextInputEligible(ti)) {
-        qCWarning(lcWlInputMethod) << "Discard commit from ineligible text input"
-                                   << "seat" << (d->seat ? d->seat->name() : QString())
-                                   << "textInput" << ti
-                                   << "textInputFocus" << (ti ? ti->focusedSurface() : nullptr)
-                                   << "seatFocus" << (d->seat ? d->seat->keyboardFocusSurface() : nullptr);
-        reconcileTextInput("commit from ineligible text input");
+    if (ti != enabledTextInput()) {
+        // When a text-input-v3 client sends enable+commit while wlroots still
+        // has current_enabled == true, wlroots emits commit instead of enable.
+        if (ti->isEnabled())
+            enableTextInput(ti);
         return;
     }
     qCDebug(lcWlInputMethod) << "Focused text input" << ti << "committed."
-                             << "Cursor rectangle:" << ti->cursorRect();
+                            << "Cursor rectangle:" << ti->cursorRect();
+    const IME::Features features = ti->features();
     auto im = inputMethod();
-    if (im && d->inputMethodActive) {
-        IME::Features features = ti->features();
+    if (im) {
         if (features.testFlag(IME::F_SurroundingText)) {
             im->sendSurroundingText(ti->surroundingText(), ti->surroundingCursor(), ti->surroundingAnchor());
         }
@@ -1036,57 +639,65 @@ void WInputMethodHelper::handleFocusedTICommitted()
         }
         im->sendDone();
     }
-    updateAllPopupSurfaces(ti->cursorRect());
-    Q_EMIT textInputCursorRectChanged(ti->cursorRect());
+    if (features.testFlag(IME::F_CursorRect)) {
+        updateAllPopupSurfaces();
+        Q_EMIT textInputCursorRectChanged(ti->cursorRect());
+    }
 }
 
 void WInputMethodHelper::handleIMCommitted()
 {
-    W_D(WInputMethodHelper);
     auto im = inputMethod();
     Q_ASSERT(im);
     auto ti = enabledTextInput();
-    if (d->inputMethodActive && d->isTextInputEligible(ti)) {
+    if (ti && ti->focusedSurface()) {
         ti->handleIMCommitted(im);
-    } else {
-        qCWarning(lcWlInputMethod) << "Discard input method commit without an eligible text input"
-                                   << "seat" << (d->seat ? d->seat->name() : QString())
-                                   << "textInput" << ti
-                                   << "seatFocus" << (d->seat ? d->seat->keyboardFocusSurface() : nullptr);
     }
 }
 
 void WInputMethodHelper::handleActiveIMDestroyed()
 {
-    W_D(WInputMethodHelper);
     auto im = inputMethod();
     Q_ASSERT(im);
-    qCInfo(lcWlInputMethod) << "Input method disconnected"
-                            << "seat" << (d->seat ? d->seat->name() : QString())
-                            << "inputMethod" << im
-                            << "activeTextInput" << d->enabledTextInput;
     setInputMethod(nullptr);
     delete im;
-    d->forwardedKeys.clear();
-    // The client has been receiving neither keys nor modifier updates while
-    // the input method owned the keyboard.  Restore the physical modifier
-    // state before the text input resumes normal key handling.
-    d->resyncKeyboardState();
     notifyLeave();
-    reconcileTextInput("input method disconnected");
+    Q_EMIT inputMethodChanged(false);
 }
 
-void WInputMethodHelper::updateAllPopupSurfaces(QRect cursorRect)
+void WInputMethodHelper::notifyLeave()
 {
-    for (auto popup : std::as_const(d_func()->popupSurfaces)) {
-        updatePopupSurface(popup, cursorRect);
+    W_D(WInputMethodHelper);
+    for (auto *ti : std::as_const(d->textInputs)) {
+        if (ti->seat() == d->seat && ti->focusedSurface()) {
+            ti->sendLeave();
+            disableTI(ti);
+        }
     }
+    if (d->enabledTextInput)
+        disableTI(d->enabledTextInput);
 }
 
-void WInputMethodHelper::updatePopupSurface(WInputPopupSurface *popup, QRect cursorRect)
+void WInputMethodHelper::updateAllPopupSurfaces()
+{
+    const auto popups = d_func()->popupSurfaces;
+    for (auto *popup : popups)
+        updatePopupSurface(popup);
+}
+
+void WInputMethodHelper::updatePopupSurface(WInputPopupSurface *popup)
 {
     Q_ASSERT(popup->handle());
-    popup->sendCursorRect(cursorRect);
+    auto *ti = enabledTextInput();
+    // Only attach input popups once the enabled text input reports F_CursorRect:
+    // clients like Chromium/Electron/VSCode enable text-input-v3 before sending
+    // set_cursor_rectangle, so attaching earlier would show the popup at (0, 0)
+    // until the first preedit triggers a cursor rectangle commit.
+    WSurface *focus = (ti && ti->features().testFlag(IME::F_CursorRect))
+        ? ti->focusedSurface() : nullptr;
+    popup->setParentSurface(focus);
+    if (focus)
+        popup->sendCursorRect(ti->cursorRect());
 }
 
 WAYLIB_SERVER_END_NAMESPACE

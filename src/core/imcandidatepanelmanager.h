@@ -55,12 +55,10 @@ public:
 private:
     void applyIMCandidatePanel(SurfaceWrapper *wrapper);
     void arrangeIMCandidatePanels(Output *output, const QPointF &basePos);
-    bool updateCandidatePanelPosition();
-    void onIMCandidatePanelGeometryChanged();
-    void onTextInputFocusSurfaceChanged();
+    void repositionCandidatePanels();
+    void updateTextInputFocus();
 
     static const QLatin1String IM_CANDIDATE_PANEL;
-    void applyInitialPositionAtCursor();
 #ifndef DISABLE_XWAYLAND
     void onXwaylandPropertyChanged(WAYLIB_SERVER_NAMESPACE::WXWaylandSurface *surface,
                                    xcb_atom_t atom);
@@ -68,7 +66,7 @@ private:
 
     ShellHandler *m_shellHandler;
     QPointer<WAYLIB_SERVER_NAMESPACE::WInputMethodHelper> m_inputMethodHelper;
-    QMetaObject::Connection m_inputMethodFocusConnection;
+    QPointer<SurfaceWrapper> m_focusWrapper;
 #ifndef DISABLE_XWAYLAND
     QPointer<WAYLIB_SERVER_NAMESPACE::WXWayland> m_xwayland;
     xcb_atom_t m_imCandidatePanelAtom = XCB_ATOM_NONE;

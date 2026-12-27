@@ -41,6 +41,243 @@ Q_LOGGING_CATEGORY(lcSdSocket, "treeland.systemd.socket")
 typedef QMap<QString, QString> StringMap;
 Q_DECLARE_METATYPE(StringMap)
 
+struct PortalWindowInfo
+{
+    QString uuid;
+    QString title;
+    QString appId;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+Q_DECLARE_METATYPE(PortalWindowInfo)
+Q_DECLARE_METATYPE(QList<PortalWindowInfo>)
+
+QDBusArgument &operator<<(QDBusArgument &argument, const PortalWindowInfo &info)
+{
+    argument.beginStructure();
+    argument << info.uuid << info.title << info.appId << info.x << info.y << info.width
+             << info.height;
+    argument.endStructure();
+    return argument;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &argument, PortalWindowInfo &info)
+{
+    argument.beginStructure();
+    argument >> info.uuid >> info.title >> info.appId >> info.x >> info.y >> info.width
+        >> info.height;
+    argument.endStructure();
+    return argument;
+}
+
+// The compositor runs as the greeter user under DDM, so it cannot own a
+// service on the desktop user's session bus.  treeland-sd runs inside the
+// user session and proxies org.gxde.Portal onto the session bus, forwarding
+// calls and signals to org.deepin.Compositor1 on the bus that carries it
+// (system bus on DDE, session bus for nested single-user sessions).
+class PortalProxy : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.gxde.Portal")
+    Q_CLASSINFO("D-Bus Introspection",
+                "  <interface name=\"org.gxde.Portal\">\n"
+                "    <method name=\"BeginPortal\">\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"x\"/>\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"y\"/>\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"width\"/>\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"height\"/>\n"
+                "      <arg direction=\"out\" type=\"b\" name=\"result\"/>\n"
+                "    </method>\n"
+                "    <method name=\"CancelPortal\"/>\n"
+                "    <method name=\"ListWindows\">\n"
+                "      <arg direction=\"out\" type=\"a(sssiiii)\" name=\"windows\"/>\n"
+                "    </method>\n"
+                "    <method name=\"GetLayout\">\n"
+                "      <arg direction=\"out\" type=\"a(sssiiii)\" name=\"windows\"/>\n"
+                "    </method>\n"
+                "    <signal name=\"DragStarted\">\n"
+                "      <arg type=\"s\" name=\"mimeTypes\"/>\n"
+                "    </signal>\n"
+                "    <signal name=\"DragEnded\"/>\n"
+                "    <signal name=\"PortalDropped\">\n"
+                "      <arg type=\"s\" name=\"uuid\"/>\n"
+                "      <arg type=\"b\" name=\"accepted\"/>\n"
+                "    </signal>\n"
+                "    <signal name=\"PortalClosed\"/>\n"
+                "    <signal name=\"FullscreenChanged\">\n"
+                "      <arg type=\"b\" name=\"fullscreen\"/>\n"
+                "    </signal>\n"
+                "  </interface>\n"
+                "")
+public:
+    explicit PortalProxy(QObject *parent = nullptr)
+        : QObject(parent)
+    {
+        auto session = QDBusConnection::sessionBus();
+        if (!session.isConnected()) {
+            qCWarning(lcSdSocket) << "Cannot register org.gxde.Portal: no session bus";
+            return;
+        }
+        if (!session.registerService(QStringLiteral("org.gxde.Portal"))) {
+            qCWarning(lcSdSocket) << "Failed to register org.gxde.Portal service";
+            return;
+        }
+        if (!session.registerObject(QStringLiteral("/org/gxde/Portal"),
+                                    this,
+                                    QDBusConnection::ExportAllSlots
+                                        | QDBusConnection::ExportAllSignals)) {
+            qCWarning(lcSdSocket) << "Failed to export org.gxde.Portal object";
+            session.unregisterService(QStringLiteral("org.gxde.Portal"));
+            return;
+        }
+        m_registered = true;
+        connectCompositorSignals(QDBusConnection::systemBus());
+        connectCompositorSignals(session);
+    }
+
+    ~PortalProxy() override
+    {
+        if (m_registered) {
+            auto session = QDBusConnection::sessionBus();
+            session.unregisterObject(QStringLiteral("/org/gxde/Portal"));
+            session.unregisterService(QStringLiteral("org.gxde.Portal"));
+        }
+    }
+
+public Q_SLOTS:
+    bool BeginPortal(int x, int y, int width, int height)
+    {
+        const auto reply = callCompositor(QStringLiteral("PortalBeginPortal"),
+                                          { x, y, width, height });
+        return reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()
+            && reply.arguments().constFirst().toBool();
+    }
+
+    void CancelPortal()
+    {
+        callCompositor(QStringLiteral("PortalCancelPortal"));
+    }
+
+    QList<PortalWindowInfo> ListWindows()
+    {
+        return windowsFromReply(callCompositor(QStringLiteral("PortalListWindows")));
+    }
+
+    QList<PortalWindowInfo> GetLayout()
+    {
+        return windowsFromReply(callCompositor(QStringLiteral("PortalGetLayout")));
+    }
+
+Q_SIGNALS:
+    void DragStarted(const QString &mimeTypes);
+    void DragEnded();
+    void PortalDropped(const QString &uuid, bool accepted);
+    void PortalClosed();
+    void FullscreenChanged(bool fullscreen);
+
+private Q_SLOTS:
+    void onPortalDragStarted(const QString &mimeTypes)
+    {
+        Q_EMIT DragStarted(mimeTypes);
+    }
+
+    void onPortalDragEnded()
+    {
+        Q_EMIT DragEnded();
+    }
+
+    void onPortalDropped(const QString &uuid, bool accepted)
+    {
+        Q_EMIT PortalDropped(uuid, accepted);
+    }
+
+    void onPortalClosed()
+    {
+        Q_EMIT PortalClosed();
+    }
+
+    void onPortalFullscreenChanged(bool fullscreen)
+    {
+        Q_EMIT FullscreenChanged(fullscreen);
+    }
+
+private:
+    QDBusMessage callCompositor(const QString &method, const QVariantList &arguments = {}) const
+    {
+        auto callOn = [&](const QDBusConnection &connection) {
+            QDBusMessage message = QDBusMessage::createMethodCall(
+                QStringLiteral("org.deepin.Compositor1"),
+                QStringLiteral("/org/deepin/Compositor1"),
+                QStringLiteral("org.deepin.Compositor1"),
+                method);
+            message.setArguments(arguments);
+            message.setAutoStartService(false);
+            return connection.call(message, QDBus::Block, 1500);
+        };
+
+        auto *systemInterface = QDBusConnection::systemBus().interface();
+        if (systemInterface
+            && systemInterface->isServiceRegistered(QStringLiteral("org.deepin.Compositor1")).value()) {
+            auto reply = callOn(QDBusConnection::systemBus());
+            if (reply.type() != QDBusMessage::ErrorMessage)
+                return reply;
+        }
+        auto *sessionInterface = QDBusConnection::sessionBus().interface();
+        if (sessionInterface
+            && sessionInterface->isServiceRegistered(QStringLiteral("org.deepin.Compositor1")).value()) {
+            return callOn(QDBusConnection::sessionBus());
+        }
+        return {};
+    }
+
+    static QList<PortalWindowInfo> windowsFromReply(const QDBusMessage &reply)
+    {
+        if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+            return {};
+        return qdbus_cast<QList<PortalWindowInfo>>(reply.arguments().constFirst());
+    }
+
+    void connectCompositorSignals(QDBusConnection connection)
+    {
+        if (!connection.isConnected())
+            return;
+        connection.connect(QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("/org/deepin/Compositor1"),
+                           QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("PortalDragStarted"),
+                           this,
+                           SLOT(onPortalDragStarted(QString)));
+        connection.connect(QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("/org/deepin/Compositor1"),
+                           QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("PortalDragEnded"),
+                           this,
+                           SLOT(onPortalDragEnded()));
+        connection.connect(QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("/org/deepin/Compositor1"),
+                           QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("PortalDropped"),
+                           this,
+                           SLOT(onPortalDropped(QString,bool)));
+        connection.connect(QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("/org/deepin/Compositor1"),
+                           QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("PortalClosed"),
+                           this,
+                           SLOT(onPortalClosed()));
+        connection.connect(QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("/org/deepin/Compositor1"),
+                           QStringLiteral("org.deepin.Compositor1"),
+                           QStringLiteral("PortalFullscreenChanged"),
+                           this,
+                           SLOT(onPortalFullscreenChanged(bool)));
+    }
+
+    bool m_registered = false;
+};
+
 class SocketActivator : public QObject
 {
     Q_OBJECT
@@ -137,6 +374,8 @@ public Q_SLOTS:
                 // that was really activated.
                 const bool socketAccepted = activated.isValid() && activated.value();
                 m_waylandSocketAccepted = socketAccepted;
+                if (socketAccepted)
+                    m_waylandActivateFailures = 0;
                 if (!socketAccepted) {
                     const QString reason = activated.isValid()
                         ? QStringLiteral("compositor rejected request")
@@ -146,16 +385,18 @@ public Q_SLOTS:
                         qCWarning(lcSdSocket) << "Wayland socket activation not accepted yet, retrying"
                                               << m_waylandActivateFailures << reason;
                         scheduleActivateRetry();
-                        return;
+                    } else {
+                        // Never publish WAYLAND_DISPLAY/READY for a socket the
+                        // compositor did not accept: the session would start
+                        // clients against a display nobody serves. Keep
+                        // retrying with backoff; systemd's start timeout still
+                        // bounds a genuinely broken compositor.
+                        qCWarning(lcSdSocket)
+                            << "Wayland socket activation still refused, retrying with backoff"
+                            << m_waylandActivateFailures << reason;
+                        scheduleActivateRetry(DegradedRetryIntervalMs);
                     }
-                    // Degraded path (compositor persistently refuses): still export
-                    // the environment and notify readiness, matching the historic
-                    // behaviour so the session can never hang on a broken
-                    // activation, while the retry window above covers the normal
-                    // login-handover race.
-                    qCWarning(lcSdSocket)
-                        << "Wayland socket activation repeatedly refused, publishing environment anyway"
-                        << reason;
+                    return;
                 }
 
                 QDBusInterface dbus("org.freedesktop.DBus",
@@ -581,12 +822,12 @@ private:
         });
     }
 
-    void scheduleActivateRetry() {
+    void scheduleActivateRetry(int intervalMs = RetryIntervalMs) {
         if (isRetryPending(ActivateRetry))
             return;
 
         setPendingRetry(ActivateRetry);
-        QTimer::singleShot(RetryIntervalMs, this, [this] {
+        QTimer::singleShot(intervalMs, this, [this] {
             if (!isRetryPending(ActivateRetry))
                 return;
 
@@ -822,10 +1063,11 @@ private:
     // milliseconds range), so the survivor's re-request is not rejected by the
     // compositor's one-input-method-per-seat rule.
     static constexpr int HandoverSettleMs = 250;
-    // Upper bound for the login-handover retry window (40 * 500ms), after which
-    // we degrade to the historic publish-anyway behaviour rather than hanging
-    // the session forever on a broken compositor.
+    // Bound the fast login-handover retry window (40 * 500ms).  After it, keep
+    // retrying but at a slower rate; readiness is never announced for an
+    // unaccepted socket.
     static constexpr int MaxWaylandActivateRetries = 40;
+    static constexpr int DegradedRetryIntervalMs = RetryIntervalMs * 10;
 
     std::shared_ptr<QDBusUnixFileDescriptor> m_unixFileDescriptor;
     QString m_type;
@@ -851,6 +1093,8 @@ int main(int argc, char *argv[])
     QCoreApplication app(argc, argv);
 
     qDBusRegisterMetaType<StringMap>();
+    qDBusRegisterMetaType<PortalWindowInfo>();
+    qDBusRegisterMetaType<QList<PortalWindowInfo>>();
 
     QCommandLineParser parser;
     parser.setApplicationDescription("Treeland socket helper");
@@ -880,6 +1124,9 @@ int main(int argc, char *argv[])
 
     auto *activator = new SocketActivator(unixFileDescriptor, type, &app);
     activator->start();
+
+    if (type == "wayland")
+        new PortalProxy(&app);
 
     return app.exec();
 }

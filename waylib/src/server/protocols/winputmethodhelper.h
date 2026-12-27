@@ -68,10 +68,6 @@ Q_SIGNALS:
     void inputPopupSurfaceV2Added(WInputPopupSurface *popupSurface);
     void inputPopupSurfaceV2Removed(WInputPopupSurface *popupSurface);
     void textInputCursorRectChanged(QRect cursorRect);
-    // Emitted after the text-input focus settled when the surface returned by
-    // textInputFocusSurface() changed (window switch, new anchor, commit routed
-    // elsewhere). Consumers may re-anchor input popup surfaces on it.
-    void textInputFocusSurfaceChanged(WSurface *surface);
     // Emitted when the seat's input method is accepted (true) or destroyed
     // (false). The session daemon uses the false edge to hand a fresh Wayland
     // socket to a surviving input-method process after a replacement race.
@@ -83,17 +79,17 @@ private:
     void handleNewKGV2(wlr_input_method_keyboard_grab_v2 *kgv2);
     void handleNewIPSV2(wlr_input_popup_surface_v2 *ipsv2);
     void handleNewVKV1(wlr_virtual_keyboard_v1 *vkv1);
-    void updateAllPopupSurfaces(QRect cursorRect);
-    void updatePopupSurface(WInputPopupSurface *popup, QRect cursorRect);
+    void updateAllPopupSurfaces();
+    void updatePopupSurface(WInputPopupSurface *popup);
     void notifyLeave();
     void resendKeyboardFocus();
-    void reconcileTextInput(const char *reason);
     void connectToTI(WTextInput *ti);
+    void enableTextInput(WTextInput *ti);
     void disableTI(WTextInput *ti);
     void activateTextInput(WTextInput *ti);
     void handleTIEnabled();
     void handleTIDisabled();
-    void handleFocusedTICommitted();
+    void handleTICommitted();
     void handleIMCommitted();
     void handleActiveIMDestroyed();
     WTextInput *enabledTextInput() const;

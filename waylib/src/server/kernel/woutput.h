@@ -36,6 +36,7 @@ class WAYLIB_SERVER_EXPORT WOutput : public QObject, public WObject
     W_DECLARE_PRIVATE(WOutput)
     Q_PROPERTY(bool enabled READ isEnabled NOTIFY enabledChanged)
     Q_PROPERTY(QSize size READ effectiveSize NOTIFY effectiveSizeChanged)
+    Q_PROPERTY(QSize pixelSize READ size NOTIFY modeChanged)
     Q_PROPERTY(Transform orientation READ orientation NOTIFY orientationChanged)
     Q_PROPERTY(float scale READ scale NOTIFY scaleChanged)
     Q_PROPERTY(bool forceSoftwareCursor READ forceSoftwareCursor WRITE setForceSoftwareCursor NOTIFY forceSoftwareCursorChanged)
@@ -64,10 +65,12 @@ public:
     wlr_renderer *renderer() const;
     wlr_swapchain *swapchain() const;
     wlr_allocator *allocator() const;
+    bool testState(const wlr_output_state *state) const;
     bool configurePrimarySwapchain(const QSize &size, uint32_t format,
                                    wlr_swapchain **swapchain,
                                    bool doTest = true,
-                                   wlr_swapchain **replacedSwapchain = nullptr);
+                                   wlr_swapchain **replacedSwapchain = nullptr,
+                                   const wlr_output_state *pending = nullptr);
     bool configureCursorSwapchain(const QSize &size, uint32_t format,
                                   wlr_swapchain **swapchain,
                                   wlr_swapchain **replacedSwapchain = nullptr);

@@ -109,7 +109,9 @@ Item {
                 anchors.fill: parent
                 horizontalAlignment: Qt.AlignHCenter
                 verticalAlignment: Qt.AlignVCenter
-                font.pixelSize: 30
+                font: D.DTK.fontManager.t2
+                fontSizeMode: Text.HorizontalFit
+                elide: Text.ElideRight
                 visible: -vdrg.activeTranslation.y > (height / 2)
             }
 
@@ -144,53 +146,32 @@ Item {
                     }
                     clip: true
 
-                    Wallpaper {
-                        id: wallpaper
-                        output: root.output.outputItem.output
-                        workspace: workspaceThumbDelegate.workspace
-                    }
-
-                    ShaderEffectSource {
-                        id: wallpaperSource
-                        sourceItem: wallpaper
+                    Item {
+                        id: thumbnail
                         anchors.fill: parent
-                        recursive: false
-                        hideSource: visible
-                        smooth: true
                         opacity: 0
-                    }
+                        layer.enabled: true
+                        layer.smooth: true
 
-                    Shape {
-                        anchors.fill: parent
-                        preferredRendererType: Shape.CurveRenderer
-                        ShapePath {
-                            strokeWidth: 0
-                            fillItem: wallpaperSource
-                            fillTransform: PlanarTransform.fromScale(content.width / wallpaper.width, content.height / wallpaper.height, 0, 0)
-                            PathRectangle {
-                                width: content.width
-                                height: content.height
-                                radius: workspaceThumbCornerRadius
-                            }
+                        Wallpaper {
+                            anchors.fill: parent
+                            output: root.output.outputItem.output
+                            workspace: workspaceThumbDelegate.workspace
+                            smooth: true
+                        }
+                        WorkspaceProxy {
+                            anchors.fill: parent
+                            workspace: workspaceThumbDelegate.workspace
+                            output: root.output
                         }
                     }
 
-                    WorkspaceProxy {
-                        id: wp
-                        workspace: workspaceThumbDelegate.workspace
-                        output: root.output
-                        opacity: 0
-                        smooth: true
-                        layer.enabled: true
-                    }
-
                     Shape {
                         anchors.fill: parent
                         preferredRendererType: Shape.CurveRenderer
                         ShapePath {
                             strokeWidth: 0
-                            fillItem: wp
-                            fillTransform: PlanarTransform.fromScale(content.width / wp.width, content.height / wp.height, 0, 0)
+                            fillItem: thumbnail
                             PathRectangle {
                                 width: content.width
                                 height: content.height
@@ -338,15 +319,91 @@ Item {
         orientation: ListView.Horizontal
         height: workspaceDelegateHeight
         model: visualModel
+        HoverHandler {
+            id: workspaceHoverHandler
+            enabled: workspaceWheelHandler.enabled
+            blocking: false
+            onHoveredChanged: {
+                if (!hovered && workspaceWheelHandler.swipeStarted)
+                    workspaceWheelHandler.endScroll()
+            }
+        }
         WheelHandler {
+            id: workspaceWheelHandler
+
+            readonly property QtObject workspace: root.multitaskview.desktop.workspace
+            enabled: root.visible && root.multitaskview.status === Multitaskview.Active
+            property bool swipeStarted: false
+            property QtObject scrollDevice: null
+            property real offset: 0
+
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-            onWheel: function (event) {
-                const directionDelta = event.inverted ? -event.angleDelta.y: event.angleDelta.y
-                if (directionDelta < 0) {
-                    root.multitaskview.desktop.workspace.switchToNext()
-                } else {
-                    root.multitaskview.desktop.workspace.switchToPrev()
+            target: null
+
+            function beginScroll(event) {
+                endScroll()
+                scrollDevice = event.device
+                swipeStarted = true
+            }
+
+            onScrollDeviceChanged: {
+                // QWlrootsIntegration deletes the Qt input device on detach.
+                // Its QObject guard becomes null without a normal ScrollEnd.
+                if (!scrollDevice && swipeStarted)
+                    endScroll()
+            }
+
+            function endScroll() {
+                // An idle handler must not finish a swipe started by another input.
+                if (!swipeStarted)
+                    return
+                swipeStarted = false
+                offset = 0
+                if (workspace)
+                    workspace.finishSwipe()
+            }
+
+            function handleWheel(event) {
+                if (event.phase === Qt.NoScrollPhase) {
+                    // Preserve the existing discrete mouse-wheel behavior.
+                    endScroll()
+                    const delta = event.inverted ? -event.angleDelta.y : event.angleDelta.y
+                    if (delta < 0)
+                        workspace.switchToNext()
+                    else
+                        workspace.switchToPrev()
+                    return
                 }
+
+                if (event.phase === Qt.ScrollBegin)
+                    beginScroll(event)
+                if (event.phase === Qt.ScrollEnd) {
+                    if (event.device !== scrollDevice)
+                        return
+                    endScroll()
+                    scrollDevice = null
+                    return
+                }
+                // Never take over a scroll started outside the list, or an ended one.
+                if (!swipeStarted || event.device !== scrollDevice)
+                    return
+                const delta = event.inverted ? -event.angleDelta.y : event.angleDelta.y
+                if (delta === 0 || workspace.count <= 0)
+                    return
+                // WSeat converts continuous scroll distance to angle units with a factor
+                // of 12. Use the same 200-unit travel as the four-finger swipe recognizer.
+                offset = Math.max(-1, Math.min(1, offset - delta / (12 * 200)))
+                workspace.updateSwipe(offset)
+            }
+
+            onWheel: event => handleWheel(event)
+            onEnabledChanged: {
+                if (!enabled)
+                    endScroll()
+            }
+            Component.onDestruction: {
+                if (workspace)
+                    endScroll()
             }
         }
     }

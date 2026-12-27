@@ -17,6 +17,7 @@ Core build dependencies:
 Recommended runtime dependencies:
 
 - [ddm](https://github.com/linuxdeepin/ddm): A display manager optimized for multiple users
+- Qt 6 Qt5Compat QML module (`Qt5Compat.GraphicalEffects`), required at runtime by DTK QML imports (for example `org.deepin.dtk`'s `ColorOverlay`)
 
 ## Building
 
@@ -186,6 +187,7 @@ lives at the pre-migration `/tmp/<name>` path:
 | `--url <url>` | `$TREELAND_DEBUG_SOCKET`, else auto: debug socket (debug build) with release fallback, else release socket | Remote object host URL. |
 | `--name <name>` | `WindowTree` | Remote object name. |
 | `--timeout-ms <n>` | `30000` | Request timeout in ms (non-negative integer). |
+| `--connect-timeout-ms <n>` | `25000` | How long to wait for the compositor on startup, in ms (non-negative integer). |
 | `--json` | off | Emit machine-readable JSON for `tree`/`cursor`/`windows`/`clients`. |
 | `--preview` | auto | Force inline image preview in terminal (auto-detected by default). |
 | `--no-preview` | off | Disable inline image preview. |
@@ -251,6 +253,24 @@ path under `/tmp` is generated.
 | --- | --- | --- |
 | `screenshot output` | `[name] [file]` | PNG file path (stdout). |
 | `screenshot window` | `<id> [file]` | PNG file path (stdout). |
+
+#### Logging
+
+Changes the running compositor's Qt logging rules. Nothing is persisted, and
+`log reset` restores the rules the compositor started with
+(`QT_LOGGING_RULES`). Rules from the environment keep priority: a category the
+environment switched off cannot be switched back on at run time. A single
+rule (no `*`, no `;`) and `<category> <level>` change only the category they
+name; a rule list or a wildcard replaces the whole set.
+
+| Command | Arguments | Output |
+| --- | --- | --- |
+| `log` | _(none)_ | Applied rules and the startup rules (`--json` for `{"rules","startupRules"}`). |
+| `log` | `<category> <level>` | `ok` / `failed`; level is `debug`, `info`, `warning` or `error`. Only that category's rules change. |
+| `log` | `<rule>` | `ok` / `failed`; one Qt rule, applied to the category it names. Other categories keep their rules. |
+| `log` | `<rules>` | `ok` / `failed`; Qt logging rules, `;`-separated, one per argument, or with a `*` — a whole set that replaces the previous one. |
+| `log reset` | _(none)_ | `ok` / `failed` (back to the startup rules). |
+| `log show` | `<category>` | Streams log messages of the category in real time. Temporarily enables it at debug level; Ctrl+C restores the original rules and exits. |
 
 #### Interactive
 

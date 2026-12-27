@@ -5,6 +5,7 @@
 #include "core/shellhandler.h"
 #include "core/waylandserver.h"
 #include "desktop/desktopenvironment.h"
+#include "output/output.h"
 #include "surface/surfacewrapper.h"
 #include "treelanduserconfig.hpp"
 
@@ -66,6 +67,7 @@ void background_effect_read_server_state(void *data)
     state->valid = 0;
     state->blur_enabled = 0;
     state->covers_surface = 0;
+    state->total_rect_count = 0;
     state->rect_count = 0;
 
     if (!g_wrapper)
@@ -80,6 +82,7 @@ void background_effect_read_server_state(void *data)
     state->covers_surface = surfaceItem->backgroundBlurCoversSurface() ? 1 : 0;
 
     const QVariantList rects = surfaceItem->backgroundBlurRegionRects();
+    state->total_rect_count = int(rects.size());
     const int count = int(std::min<qsizetype>(rects.size(), BACKGROUND_EFFECT_MAX_RECTS));
     state->rect_count = count;
     for (int i = 0; i < count; ++i) {
@@ -100,11 +103,16 @@ void background_effect_render_once(void *data)
     state->rendered = 0;
 
     auto *server = WaylandServer::instance();
-    if (!server || !server->window())
+    auto *output = g_wrapper ? g_wrapper->ownsOutput() : nullptr;
+    auto *viewport = output ? output->screenViewport() : nullptr;
+    auto *window = server ? server->window() : nullptr;
+    if (!window || !viewport)
         return;
 
-    server->window()->render();
-    state->rendered = 1;
+    const auto rendered = QObject::connect(window, &QQuickWindow::afterRendering, window,
+                                           [state] { state->rendered = 1; });
+    window->render(viewport, true);
+    QObject::disconnect(rendered);
 }
 
 void background_effect_set_enabled(void *data)

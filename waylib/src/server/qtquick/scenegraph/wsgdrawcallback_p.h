@@ -3,13 +3,14 @@
 
 #pragma once
 
-#include <QtCore/qglobal.h>
+#include <wglobal.h>
 
 QT_BEGIN_NAMESPACE
 class QSGNode;
 class QSGTexture;
 QT_END_NAMESPACE
 
+WAYLIB_SERVER_BEGIN_NAMESPACE
 namespace WSGBatchRenderer {
 
 using TextureDrawCallback = void (*)(void *userData);
@@ -36,3 +37,4 @@ bool hasNodeDrawCallbacks();
 TextureDrawCallbackEntry nodeDrawCallbackFor(const QSGNode *node);
 
 } // namespace WSGBatchRenderer
+WAYLIB_SERVER_END_NAMESPACE

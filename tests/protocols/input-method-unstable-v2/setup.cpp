@@ -5,6 +5,7 @@
 #include "server-bridge-api.h"
 #include "core/waylandserver.h"
 #include "core/shellhandler.h"
+#include "output/output.h"
 #include "rootsurfacecontainer.h"
 #include "surface/surfacewrapper.h"
 #include "workspace/workspace.h"
@@ -12,6 +13,8 @@
 #include <wbackend.h>
 #include <winputmethodhelper.h>
 #include <wseat.h>
+
+#include <cstdio>
 
 namespace {
 struct ActivateToplevelData {
@@ -105,6 +108,7 @@ extern "C" int protocol_test_activate_toplevel(int index)
 namespace {
 struct InputPopupRestackData {
     bool hadInputPopupChild = false;
+    bool loweredBelowOwner = false;
     bool secondToplevelOnTop = false;
     bool restoredFirstToplevel = false;
 };
@@ -131,7 +135,9 @@ void activateWithInputPopupChild(void *data)
     // The input popup is owned by the first toplevel's text input but is
     // rendered in the popup container.  It must not be used as a sibling
     // anchor when the second toplevel is raised.
-    request->hadInputPopupChild = !first->subSurfaces().isEmpty();
+    request->hadInputPopupChild = !first->subSurfaces().isEmpty()
+        && first->subSurfaces().first()->parentItem() != workspace
+        && first->stackFirstSurface() == first && first->stackLastSurface() == first;
     if (!request->hadInputPopupChild)
         return;
 
@@ -158,6 +164,9 @@ void activateWithInputPopupChild(void *data)
     const auto items = workspace->childItems();
     request->secondToplevelOnTop =
         items.lastIndexOf(second) > items.lastIndexOf(first);
+    second->stackBefore(first);
+    const auto lowered = workspace->childItems();
+    request->loweredBelowOwner = lowered.indexOf(second) < lowered.indexOf(first);
 
     // Leave the first toplevel focused for the remaining protocol steps.
     server->activateSurface(first, Qt::ActiveWindowFocusReason, seat);
@@ -175,10 +184,138 @@ extern "C" int protocol_test_activation_restacks_above_input_popup(void)
         return 0;
     // A window with a candidate popup must still be raised above the window
     // that was previously on top; the popup itself stays in its own container.
-    return (data.hadInputPopupChild && data.secondToplevelOnTop
+    return (data.hadInputPopupChild && data.secondToplevelOnTop && data.loweredBelowOwner
             && data.restoredFirstToplevel)
         ? 1
         : 0;
+}
+
+static void readCandidateGeometry(void *data)
+{
+    for (auto *surface : WaylandServer::instance()->rootSurfaceContainer()->surfaces()) {
+        if (surface->isIMCandidatePanel() && !surface->parentSurface()) {
+            *static_cast<QRectF *>(data) = surface->normalGeometry();
+            return;
+        }
+    }
+}
+
+extern "C" int protocol_test_candidate_position(int *x, int *y)
+{
+    QRectF geometry;
+    if (!invoke_on_server_thread(readCandidateGeometry, &geometry) || geometry.isEmpty())
+        return 0;
+    *x = qRound(geometry.x());
+    *y = qRound(geometry.y());
+    return 1;
+}
+
+static void moveTextInput(void *data)
+{
+    auto *server = WaylandServer::instance();
+    auto *root = server->rootSurfaceContainer();
+    auto *helper = server->shellHandler()->inputMethodHelper(server->seat());
+    auto *focus = helper ? root->getSurface(helper->textInputFocusSurface()) : nullptr;
+    if (!focus)
+        return;
+    for (auto *output : root->outputs()) {
+        if (output == focus->ownsOutput() || root->outputAt(output->geometry().center()) != output)
+            continue;
+        focus->moveNormalGeometryInOutput(output->geometry().center());
+        *static_cast<Output **>(data) = output;
+        return;
+    }
+}
+
+static void readPanelOutput(void *data)
+{
+    auto *root = WaylandServer::instance()->rootSurfaceContainer();
+    for (auto *surface : root->surfaces()) {
+        if (surface->isIMCandidatePanel() && !surface->parentSurface()
+            && surface->ownsOutput() == root->outputAt(surface->normalGeometry().center())) {
+            *static_cast<Output **>(data) = surface->ownsOutput();
+            return;
+        }
+    }
+}
+
+extern "C" int protocol_test_candidate_follows_window(void)
+{
+    Output *target = nullptr;
+    Output *panel = nullptr;
+    return invoke_on_server_thread(moveTextInput, &target) && target
+        && invoke_on_server_thread(readPanelOutput, &panel) && panel == target;
+}
+
+struct DialogStacking {
+    bool detached;
+    bool ok = false;
+};
+
+static void restackNestedDialogs(void *data)
+{
+    auto &test = *static_cast<DialogStacking *>(data);
+    auto *server = WaylandServer::instance();
+    QList<SurfaceWrapper *> windows;
+    for (auto *surface : server->rootSurfaceContainer()->surfaces()) {
+        if (surface->type() == SurfaceWrapper::Type::XdgToplevel)
+            windows.append(surface);
+    }
+    if (windows.size() != 4) {
+        fprintf(stderr, "Expected four mapped toplevels\n");
+        return;
+    }
+    auto *owner = windows[0];
+    auto *dialog = windows[1];
+    auto *sibling = windows[2];
+    auto *nested = windows[3];
+    if (dialog->parentSurface() != owner || sibling->parentSurface() != (test.detached ? nullptr : owner)
+        || nested->parentSurface() != dialog) {
+        fprintf(stderr, "Missing dialog parent links\n");
+        return;
+    }
+
+    if (test.detached) {
+        // An independent window must go below the whole family, including
+        // the owner, even when the anchor has nested children.
+        sibling->stackToLast();
+        sibling->stackBefore(owner);
+        const auto items = server->workspace()->childItems();
+        test.ok = items.indexOf(sibling) >= 0 && items.indexOf(sibling) < items.indexOf(owner)
+            && items.indexOf(owner) < items.indexOf(dialog) && items.indexOf(dialog) < items.indexOf(nested);
+        if (!test.ok)
+            fprintf(stderr, "Expected detached order: sibling, owner, dialog, nested\n");
+        return;
+    }
+
+    // Raising or lowering the sibling must move it past the whole dialog
+    // subtree. The next owner restack must preserve that same order.
+    sibling->stackToLast();
+    owner->stackToLast();
+    const auto raised = server->workspace()->childItems();
+    if (raised.indexOf(owner) < 0 || raised.indexOf(owner) >= raised.indexOf(dialog)
+        || raised.indexOf(dialog) >= raised.indexOf(nested)
+        || raised.indexOf(nested) >= raised.indexOf(sibling)
+        || owner->stackLastSurface() != sibling) {
+        fprintf(stderr, "Expected raise order: owner, dialog, nested, sibling\n");
+        return;
+    }
+    sibling->stackToFirst();
+    owner->stackToLast();
+    const auto lowered = server->workspace()->childItems();
+    test.ok = lowered.indexOf(owner) >= 0
+        && lowered.indexOf(owner) < lowered.indexOf(sibling)
+        && lowered.indexOf(sibling) < lowered.indexOf(dialog)
+        && lowered.indexOf(dialog) < lowered.indexOf(nested)
+        && owner->stackLastSurface() == nested;
+    if (!test.ok)
+        fprintf(stderr, "Expected lower order: owner, sibling, dialog, nested\n");
+}
+
+extern "C" int protocol_test_nested_dialog_stacking(int detached)
+{
+    DialogStacking test{ .detached = detached != 0 };
+    return invoke_on_server_thread(restackNestedDialogs, &test) && test.ok;
 }
 
 extern "C" int protocol_test_input_method_suspension(void)

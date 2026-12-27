@@ -10,50 +10,30 @@
 #include "showdesktop/showdesktop.h"
 #include "seat/seatmanager.h"
 #include "output/output.h"
+#include "session/session.h"
+#include "session/sessionprotocols.h"
 
+#include <wcontainerof.h>
 #include <winputdevice.h>
 #include <wcursor.h>
 #include <woutput.h>
 #include <woutputitem.h>
 #include <woutputlayout.h>
 #include <wseat.h>
+#include <wxdgshell.h>
 #include <wxdgtoplevelsurface.h>
 #include <wxdgpopupsurface.h>
 
 #include <wlr_all.h>
 
 #include <QDateTime>
+#include <QMarginsF>
 #include <QTimer>
 
 #include <algorithm>
+#include <cmath>
 
 WAYLIB_SERVER_USE_NAMESPACE
-
-namespace {
-wlr_seat_keyboard_grab *keyboardGrabForPopup(wlr_xdg_popup *popup)
-{
-    if (!popup || !popup->seat || !popup->base || !popup->base->client
-        || !popup->base->client->shell) {
-        return nullptr;
-    }
-
-    auto *shell = popup->base->client->shell;
-    wlr_xdg_popup_grab *popupGrab;
-    wl_list_for_each(popupGrab, &shell->popup_grabs, link) {
-        if (popupGrab->seat != popup->seat)
-            continue;
-
-        wlr_xdg_popup *member;
-        wl_list_for_each(member, &popupGrab->popups, grab_link) {
-            if (member == popup)
-                return &popupGrab->keyboard_grab;
-        }
-    }
-
-    return nullptr;
-}
-}
-
 
 SeatSurfaceManager::SeatSurfaceManager(WSeat *seat, RootSurfaceContainer *parent)
     : QObject(parent)
@@ -70,6 +50,7 @@ SeatSurfaceManager::SeatSurfaceManager(WSeat *seat, RootSurfaceContainer *parent
     keyboardGrabEndListener.init(&seatHandle->events.keyboard_grab_end,
                                  this,
                                  &SeatSurfaceManager::onKeyboardGrabEnd);
+    connect(m_seat, &WSeat::dragEnded, this, &SeatSurfaceManager::onDragEnded);
 }
 
 SeatSurfaceManager::~SeatSurfaceManager()
@@ -80,7 +61,7 @@ SeatSurfaceManager::~SeatSurfaceManager()
     // (QObject::connect on qw_seat used to auto-disconnect.)
     keyboardGrabBeginListener.disconnect();
     keyboardGrabEndListener.disconnect();
-    endMoveResize();
+    endMoveResize(/*alignLayerPosition=*/false, MoveResizeEnd::Discard);
 }
 
 void SeatSurfaceManager::setActivatedSurface(SurfaceWrapper *surface, Qt::FocusReason reason)
@@ -233,18 +214,29 @@ WGlobal::CursorShape SeatSurfaceManager::resizeCursorShape(Qt::Edges edges)
     }
 }
 
-void SeatSurfaceManager::beginMoveResize(SurfaceWrapper *surface, Qt::Edges edges, bool overrideCursor)
+void SeatSurfaceManager::beginMoveResize(SurfaceWrapper *surface, Qt::Edges edges, bool overrideResizeCursor)
 {
     if (!surface)
         return;
+    if (hasActiveSlideAnimation())
+        finishSlideAnimations();
     if (m_moveResizeState.surface)
-        endMoveResize();
+        // Keep the interrupted drag's geometry and count it as a committed user edit.
+        endMoveResize(/*alignLayerPosition=*/false, MoveResizeEnd::Commit);
+    const bool isMove = edges == Qt::Edges();
+    const auto initialState = surface->surfaceState();
+    const auto initialTileMode = surface->tileMode();
+    const QRectF initialNormalGeo = surface->normalGeometry();
+    const QRectF initialNormalArea = surface->normalGeometryArea();
+    const QRectF initialTilingGeo = surface->tilingGeometry();
+    QPointer<Output> initialOutput = surface->ownsOutput();
+    const bool initialPositionAutomatic = surface->positionAutomatic();
     // Move of a tiled/maximized window: instantly de-tile to Normal BEFORE
     // recording startGeometry, so startGeometry captures normalGeometry and no
     // state-change animation contends with doMoveResize's setPosition.
-    if (edges == Qt::Edges()) {
-        const auto st = surface->surfaceState();
-        if (st == SurfaceWrapper::State::Tiling || st == SurfaceWrapper::State::Maximized)
+    if (isMove) {
+        if (initialState == SurfaceWrapper::State::Tiling
+            || initialState == SurfaceWrapper::State::Maximized)
             surface->setSurfaceStateDirectly(SurfaceWrapper::State::Normal);
     }
 
@@ -255,19 +247,36 @@ void SeatSurfaceManager::beginMoveResize(SurfaceWrapper *surface, Qt::Edges edge
     m_moveResizeState.surface = surface;
     m_moveResizeState.edges = edges;
     m_moveResizeState.startGeometry = surface->geometry();
+    if (m_seat && m_seat->cursor()) {
+        m_moveResizeState.initialPosition = m_seat->cursor()->position();
+        m_moveResizeState.hasInitialPosition = true;
+    } else {
+        m_moveResizeState.initialPosition = QPointF();
+        m_moveResizeState.hasInitialPosition = false;
+    }
     m_moveResizeState.settingPositionFlag = false;
     m_moveResizeState.detectedTileMode = SurfaceWrapper::TileMode::None;
     m_moveResizeState.edgeTilePreviewActive = false;
     m_moveResizeState.edgeTileInnerBorder = false;
     m_moveResizeState.detectedTileOutput = nullptr;
+    stopAvoidanceAnimation(surface);
+    m_moveResizeState.initialState = initialState;
+    m_moveResizeState.initialTileMode = initialTileMode;
+    m_moveResizeState.initialNormalGeometry = initialNormalGeo;
+    m_moveResizeState.initialNormalGeometryArea = initialNormalArea;
+    m_moveResizeState.initialTilingGeometry = initialTilingGeo;
+    m_moveResizeState.initialOutput = initialOutput;
+    m_moveResizeState.initialPositionAutomatic = initialPositionAutomatic;
 
     surface->setXwaylandPositionFromSurface(false);
     surface->setPositionAutomatic(false);
 
-    if (overrideCursor && edges && m_seat) {
-        m_resizeCursor = m_seat->cursor();
-        if (m_resizeCursor)
-            m_resizeCursor->setOverrideCursor(WCursor::toQCursor(resizeCursorShape(edges)));
+    if (m_seat && (isMove || overrideResizeCursor)) {
+        m_moveResizeCursor = m_seat->cursor();
+        if (m_moveResizeCursor) {
+            const auto shape = isMove ? WGlobal::CursorShape::Move : resizeCursorShape(edges);
+            m_moveResizeCursor->setOverrideCursor(WCursor::toQCursor(shape));
+        }
     }
 }
 
@@ -294,41 +303,135 @@ void SeatSurfaceManager::doMoveResize(const QPointF &delta)
         QSizeF targetSize = alignedGeometry.size();
         if (m_resizeClampActive)
             targetSize = applyResizeClamp(targetSize);
+
+        const auto edges = m_moveResizeState.edges;
+        QRectF proposed = m_moveResizeState.startGeometry;
+        if (edges & Qt::LeftEdge)
+            proposed.setLeft(proposed.right() - targetSize.width());
+        else if (edges & Qt::RightEdge)
+            proposed.setWidth(targetSize.width());
+        if (edges & Qt::TopEdge)
+            proposed.setTop(proposed.bottom() - targetSize.height());
+        else if (edges & Qt::BottomEdge)
+            proposed.setHeight(targetSize.height());
+        if (m_rootContainer)
+            m_rootContainer->avoidOtherWindows(this, proposed);
         surface->resize(targetSize);
     } else {
-        auto newPos = m_moveResizeState.startGeometry.topLeft() + delta;
-        QPointF alignedPos = surface->alignToPixelGrid(newPos);
+        QPointF alignedPos = surface->alignToPixelGrid(
+            anchoredPosition(m_moveResizeState.initialPosition + delta, surface->size()));
+        if (m_rootContainer) {
+            QRectF proposed(alignedPos, surface->size());
+            proposed = m_rootContainer->avoidOtherWindows(this, proposed);
+            alignedPos = surface->alignToPixelGrid(proposed.topLeft());
+        }
         surface->setPosition(alignedPos);
     }
 }
 
-void SeatSurfaceManager::endMoveResize(bool alignLayerPosition)
+QPointF SeatSurfaceManager::anchoredPosition(const QPointF &cursor, const QSizeF &size) const
+{
+    const QRectF &startGeo = m_moveResizeState.startGeometry;
+    const QSizeF startSize = startGeo.size();
+    constexpr qreal kGrabBoundsMargin = 2.0;
+    const QRectF grabBounds = startGeo.marginsAdded(
+        QMarginsF(kGrabBoundsMargin, kGrabBoundsMargin, kGrabBoundsMargin, kGrabBoundsMargin));
+    if (!m_moveResizeState.hasInitialPosition
+        || size == startSize
+        || startSize.width() <= 0 || startSize.height() <= 0
+        || size.width() <= 0 || size.height() <= 0
+        || !grabBounds.contains(m_moveResizeState.initialPosition)) {
+        // Fixed-size drag or no usable in-window grab point: plain offset drag.
+        return startGeo.topLeft() + (cursor - m_moveResizeState.initialPosition);
+    }
+    const qreal grabRatioX = qBound<qreal>(
+        0.0,
+        (m_moveResizeState.initialPosition.x() - startGeo.left()) / startSize.width(),
+        1.0);
+    const qreal grabRatioY = qBound<qreal>(
+        0.0,
+        (m_moveResizeState.initialPosition.y() - startGeo.top()) / startSize.height(),
+        1.0);
+    return QPointF(cursor.x() - grabRatioX * size.width(),
+                   cursor.y() - grabRatioY * size.height());
+}
+
+void SeatSurfaceManager::endMoveResize(bool alignLayerPosition,
+                                       MoveResizeEnd end,
+                                       bool applyDetectedTile)
+{
+    finishMoveResize(alignLayerPosition, end, applyDetectedTile, /*restoreCanceledState=*/false);
+}
+
+void SeatSurfaceManager::finishMoveResize(bool alignLayerPosition,
+                                          MoveResizeEnd end,
+                                          bool applyDetectedTile,
+                                          bool restoreCanceledState)
 {
     stopEdgeTileDelay();
     if (!m_moveResizeState.surface)
         return;
 
     auto surface = m_moveResizeState.surface;
-    const bool alignPosition = alignLayerPosition && m_moveResizeState.edges != Qt::Edges()
+    const Qt::Edges edges = m_moveResizeState.edges;
+    const QRectF startGeo = m_moveResizeState.startGeometry;
+    const auto initialState = m_moveResizeState.initialState;
+    const auto initialTileMode = m_moveResizeState.initialTileMode;
+    const QRectF initialNormalGeo = m_moveResizeState.initialNormalGeometry;
+    const QRectF initialNormalArea = m_moveResizeState.initialNormalGeometryArea;
+    const QRectF initialTilingGeo = m_moveResizeState.initialTilingGeometry;
+    const QPointer<Output> initialOutput = m_moveResizeState.initialOutput;
+    const bool initialPositionAutomatic = m_moveResizeState.initialPositionAutomatic;
+    const bool alignPosition = alignLayerPosition && edges != Qt::Edges()
         && surface->type() == SurfaceWrapper::Type::Layer && surface->ownsOutput();
     const auto detectedMode = m_moveResizeState.detectedTileMode;
-    const bool previewActive = m_moveResizeState.edgeTilePreviewActive;
+    const bool wasPreviewActive = m_moveResizeState.edgeTilePreviewActive;
+    const bool previewActive = applyDetectedTile && wasPreviewActive;
+    const bool restoreTiled = restoreCanceledState && edges == Qt::Edges()
+        && (initialState == SurfaceWrapper::State::Maximized
+            || initialState == SurfaceWrapper::State::Tiling);
+    const QPointF canceledMovePos = (restoreCanceledState && edges == Qt::Edges())
+        ? surface->alignToPixelGrid(
+              anchoredPosition(m_moveResizeState.initialPosition, surface->size()))
+        : QPointF();
 
-    // Clear state first so filterSurfaceStateChange won't intercept the
-    // subsequent setSurfaceState(Tiling) issued by SurfaceWrapper::applyTileMode.
+    // Restore resize size before clearing move/resize state to preserve
+    // synchronous fixed-edge adjustment in filterSurfaceGeometryChanged.
+    if (restoreCanceledState && edges != Qt::Edges())
+        surface->resize(surface->alignGeometryToPixelGrid(startGeo).size());
+
+    if (m_rootContainer)
+        m_rootContainer->finishWindowAvoidance(this, end == MoveResizeEnd::Discard);
+
+    // Clear state first so endInteractiveMoveResize / filterSurfaceGeometryChanged
+    // won't re-enter during the subsequent setSurfaceState(Tiling) from applyTileMode
+    // or restorePlacement().
     m_moveResizeState.surface = nullptr;
     m_moveResizeState.edges = Qt::Edges();
     m_moveResizeState.startGeometry = QRectF();
     m_moveResizeState.initialPosition = QPointF();
+    m_moveResizeState.hasInitialPosition = false;
     m_moveResizeState.settingPositionFlag = false;
     m_moveResizeState.detectedTileMode = SurfaceWrapper::TileMode::None;
     m_moveResizeState.edgeTilePreviewActive = false;
     m_moveResizeState.edgeTileInnerBorder = false;
     m_moveResizeState.detectedTileOutput = nullptr;
+    m_moveResizeState.initialState = SurfaceWrapper::State::Normal;
+    m_moveResizeState.initialTileMode = SurfaceWrapper::TileMode::None;
+    m_moveResizeState.initialNormalGeometry = QRectF();
+    m_moveResizeState.initialNormalGeometryArea = QRectF();
+    m_moveResizeState.initialTilingGeometry = QRectF();
+    m_moveResizeState.initialOutput.clear();
+    m_moveResizeState.initialPositionAutomatic = false;
 
-    if (m_resizeCursor) {
-        const auto cursor = m_resizeCursor;
-        m_resizeCursor.clear();
+    surface->endInteractiveMoveResize();
+
+    if (wasPreviewActive && m_rootContainer)
+        m_rootContainer->updateEdgeTilePreview(SurfaceWrapper::TileMode::None, nullptr);
+
+    if (m_moveResizeCursor) {
+        const auto cursor = m_moveResizeCursor;
+        m_moveResizeCursor.clear();
         cursor->setOverrideCursor(WCursor::toQCursor(WGlobal::CursorShape::Invalid));
     }
 
@@ -342,7 +445,31 @@ void SeatSurfaceManager::endMoveResize(bool alignLayerPosition)
         surface->shellSurface()->setResizeing(false);
         surface->setXwaylandPositionFromSurface(true);
     }
-    if (!previewActive || detectedMode == SurfaceWrapper::TileMode::None) {
+    if (restoreTiled) {
+        Output *targetOutput = (initialOutput && m_rootContainer
+                                && m_rootContainer->isActiveLayoutOutput(initialOutput))
+            ? initialOutput.data()
+            : surface->ownsOutput();
+        if (targetOutput) {
+            surface->restorePlacement(targetOutput,
+                                      initialState,
+                                      initialTileMode,
+                                      QRectF(),
+                                      initialNormalGeo,
+                                      initialNormalArea,
+                                      initialTilingGeo,
+                                      /*allowClearNormalGeometry=*/true);
+        } else {
+            surface->setPosition(canceledMovePos);
+        }
+        surface->setPositionAutomatic(initialPositionAutomatic);
+    } else if (restoreCanceledState) {
+        if (edges == Qt::Edges())
+            surface->setPosition(canceledMovePos);
+        surface->setPositionAutomatic(initialPositionAutomatic);
+        if (m_rootContainer)
+            m_rootContainer->ensureSurfaceNormalPositionValid(surface);
+    } else if (!previewActive || detectedMode == SurfaceWrapper::TileMode::None) {
         // Ensure window is still visible on screen after a plain move/resize.
         if (m_rootContainer)
             m_rootContainer->ensureSurfaceNormalPositionValid(surface);
@@ -352,6 +479,9 @@ void SeatSurfaceManager::endMoveResize(bool alignLayerPosition)
             out = m_rootContainer->outputAt(m_seat->cursor()->position());
         surface->applyTileMode(detectedMode, out);
     }
+
+    if (end == MoveResizeEnd::Commit)
+        surface->incrementInteractiveMoveResizeCount();
 
     Q_EMIT moveResizeChanged(surface);
 }
@@ -363,26 +493,10 @@ SurfaceWrapper *SeatSurfaceManager::moveResizeSurface() const
 
 void SeatSurfaceManager::cancelMoveResize()
 {
-    if (!m_moveResizeState.surface)
-        return;
-
-    auto surface = m_moveResizeState.surface;
-    auto startGeo = m_moveResizeState.startGeometry;
-    // Cancel discards any edge-tiling detected during the move: restore the
-    // original (normal) geometry captured at beginMoveResize.
-    m_moveResizeState.detectedTileMode = SurfaceWrapper::TileMode::None;
-    m_moveResizeState.detectedTileOutput = nullptr;
-    m_moveResizeState.edgeTilePreviewActive = false;
-    m_moveResizeState.edgeTileInnerBorder = false;
-
-    // Restore original geometry before ending
-    if (m_moveResizeState.edges != Qt::Edges()) {
-        surface->resize(surface->alignGeometryToPixelGrid(startGeo).size());
-    } else {
-        surface->setPosition(surface->alignToPixelGrid(startGeo.topLeft()));
-    }
-
-    endMoveResize();
+    finishMoveResize(/*alignLayerPosition=*/false,
+                     MoveResizeEnd::Discard,
+                     /*applyDetectedTile=*/false,
+                     /*restoreCanceledState=*/true);
 }
 
 void SeatSurfaceManager::setResizeClamp(qreal minW, qreal maxW, qreal minH, qreal maxH)
@@ -426,7 +540,7 @@ void SeatSurfaceManager::cancelMoveResize(SurfaceWrapper *surface)
     // Only cancel if this surface is the one being moved/resized
     if (m_moveResizeState.surface != surface)
         return;
-    endMoveResize();
+    endMoveResize(/*alignLayerPosition=*/false, MoveResizeEnd::Discard);
 }
 
 void SeatSurfaceManager::startEdgeTileDelay()
@@ -487,241 +601,395 @@ void SeatSurfaceManager::setMetaKeyPressed(bool pressed)
     m_metaKeyPressed = pressed;
 }
 
+void SeatSurfaceManager::animateAvoidedWindow(SurfaceWrapper *surface, const QPointF &target)
+{
+    animateSlideWindow(surface, target, QPointF(qQNaN(), qQNaN()));
+}
+
+void SeatSurfaceManager::animateSlideWindow(SurfaceWrapper *surface, const QPointF &outTarget,
+                                            const QPointF &returnTarget,
+                                            SurfaceWrapper *restackAtPeak)
+{
+    if (!surface)
+        return;
+
+    auto *server = WaylandServer::instance();
+    const qreal speed = server ? qreal(server->animationSpeed()) : 1.0;
+    if (!server || server->noAnimation() || speed <= 0.0
+        || surface == m_moveResizeState.surface) {
+        stopAvoidanceAnimation(surface);
+        if (restackAtPeak)
+            restackAtPeak->stackToLast();
+        const bool hasReturn = !qIsNaN(returnTarget.x());
+        const QPointF finalPos = hasReturn ? returnTarget : outTarget;
+        if (surface->position() != finalPos)
+            surface->setPosition(finalPos);
+        return;
+    }
+
+    auto it = std::find_if(m_avoidanceAnimations.begin(), m_avoidanceAnimations.end(),
+                           [surface](const AvoidanceAnimation &animation) {
+                               return animation.surface == surface;
+                           });
+    const bool hasReturn = !qIsNaN(returnTarget.x());
+    const qreal rate = qMax(0.25, speed);
+    const qreal slideDuration = 300.0 / rate;
+    if (it == m_avoidanceAnimations.end()) {
+        if (surface->position() == outTarget && !hasReturn) {
+            if (restackAtPeak)
+                restackAtPeak->stackToLast();
+            return;
+        }
+        AvoidanceAnimation animation;
+        animation.surface = surface;
+        animation.target = outTarget;
+        animation.startPos = surface->position();
+        animation.returnTarget = returnTarget;
+        animation.restackAtPeak = hasReturn ? restackAtPeak : nullptr;
+        animation.restacked = false;
+        animation.slideEffect = hasReturn;
+        animation.durationMs = slideDuration;
+        animation.x = surface->position().x();
+        animation.y = surface->position().y();
+        m_avoidanceAnimations.append(animation);
+    } else {
+        it->target = outTarget;
+        it->startPos = surface->position();
+        it->returnTarget = returnTarget;
+        it->restackAtPeak = hasReturn ? restackAtPeak : nullptr;
+        it->restacked = false;
+        it->slideEffect = hasReturn;
+        it->elapsedMs = 0;
+        it->durationMs = slideDuration;
+        it->x = surface->position().x();
+        it->y = surface->position().y();
+        it->vx = 0;
+        it->vy = 0;
+    }
+
+    if (!m_avoidanceTimer) {
+        m_avoidanceTimer = new QTimer(this);
+        m_avoidanceTimer->setInterval(16);
+        connect(m_avoidanceTimer, &QTimer::timeout, this,
+                &SeatSurfaceManager::advanceAvoidanceAnimations);
+    }
+    if (!m_avoidanceTimer->isActive())
+        m_avoidanceTimer->start();
+}
+
+bool SeatSurfaceManager::hasActiveSlideAnimation() const
+{
+    return std::any_of(m_avoidanceAnimations.cbegin(), m_avoidanceAnimations.cend(),
+                       [](const AvoidanceAnimation &animation) {
+                           return animation.surface && animation.slideEffect;
+                       });
+}
+
+void SeatSurfaceManager::finishSlideAnimations()
+{
+    bool hadSlide = false;
+    for (auto it = m_avoidanceAnimations.begin(); it != m_avoidanceAnimations.end();) {
+        if (!it->slideEffect) {
+            ++it;
+            continue;
+        }
+        hadSlide = true;
+        if (SurfaceWrapper *surface = it->surface) {
+            const QPointF finalPos = surface->alignToPixelGrid(it->returnTarget);
+            if (surface->position() != finalPos)
+                surface->setPosition(finalPos);
+        }
+        if (it->restackAtPeak)
+            it->restackAtPeak->stackToLast();
+        it = m_avoidanceAnimations.erase(it);
+    }
+    if (hadSlide && m_avoidanceAnimations.isEmpty() && m_avoidanceTimer)
+        m_avoidanceTimer->stop();
+}
+
+void SeatSurfaceManager::stopAvoidanceAnimation(SurfaceWrapper *surface)
+{
+    m_avoidanceAnimations.removeIf([surface](const AvoidanceAnimation &animation) {
+        return !animation.surface || animation.surface == surface;
+    });
+    if (m_avoidanceAnimations.isEmpty() && m_avoidanceTimer)
+        m_avoidanceTimer->stop();
+}
+
+void SeatSurfaceManager::advanceAvoidanceAnimations()
+{
+    auto *server = WaylandServer::instance();
+    const qreal speed = server ? qreal(server->animationSpeed()) : 1.0;
+    const qreal springConstant = 1600.0 / qMax(0.25, speed);
+    const qreal dampingCoefficient = 2.0 * std::sqrt(springConstant);
+    constexpr qreal dt = 1.0 / 60.0;
+
+    for (auto it = m_avoidanceAnimations.begin(); it != m_avoidanceAnimations.end();) {
+        SurfaceWrapper *surface = it->surface;
+        if (!surface || surface == m_moveResizeState.surface) {
+            it = m_avoidanceAnimations.erase(it);
+            continue;
+        }
+
+        if (it->slideEffect) {
+            it->elapsedMs += 16.0;
+            const qreal p = qBound(0.0, it->elapsedMs / qMax(1.0, it->durationMs), 1.0);
+            if (p >= 0.5 && it->restackAtPeak && !it->restacked) {
+                it->restackAtPeak->stackToLast();
+                it->restacked = true;
+            }
+            const qreal swing = std::sin(3.14159265358979323846 * p);
+            const qreal smooth = p * p * (3.0 - 2.0 * p);
+            const QPointF pos = it->startPos + (it->target - it->startPos) * swing
+                + (it->returnTarget - it->startPos) * smooth;
+            if (p >= 1.0) {
+                if (it->restackAtPeak && !it->restacked)
+                    it->restackAtPeak->stackToLast();
+                const QPointF finalPos = surface->alignToPixelGrid(it->returnTarget);
+                if (surface->position() != finalPos)
+                    surface->setPosition(finalPos);
+                it = m_avoidanceAnimations.erase(it);
+            } else {
+                const QPointF aligned = surface->alignToPixelGrid(pos);
+                if (surface->position() != aligned)
+                    surface->setPosition(aligned);
+                ++it;
+            }
+            continue;
+        }
+
+        const qreal ax = springConstant * (it->target.x() - it->x) - dampingCoefficient * it->vx;
+        const qreal ay = springConstant * (it->target.y() - it->y) - dampingCoefficient * it->vy;
+        it->vx += ax * dt;
+        it->vy += ay * dt;
+        it->x += it->vx * dt;
+        it->y += it->vy * dt;
+
+        const QPointF pos = surface->alignToPixelGrid(QPointF(it->x, it->y));
+        if (surface->position() != pos)
+            surface->setPosition(pos);
+
+        const bool settled = qAbs(it->x - it->target.x()) < 0.5
+            && qAbs(it->y - it->target.y()) < 0.5
+            && qAbs(it->vx) < 1.0 && qAbs(it->vy) < 1.0;
+        if (settled) {
+            const QPointF finalPos = surface->alignToPixelGrid(it->target);
+            if (surface->position() != finalPos)
+                surface->setPosition(finalPos);
+            it = m_avoidanceAnimations.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (m_avoidanceAnimations.isEmpty() && m_avoidanceTimer)
+        m_avoidanceTimer->stop();
+}
+
+static wlr_xdg_popup_grab *findXdgPopupGrab(wlr_seat *seatHandle)
+{
+    auto *server = WaylandServer::instance();
+    auto *session = server ? server->activeSession() : nullptr;
+    if (!seatHandle || !session || !session->protocols())
+        return nullptr;
+
+    auto *xdgShell = session->protocols()->xdgShell();
+    if (!xdgShell || !xdgShell->handle())
+        return nullptr;
+
+    wlr_xdg_popup_grab *popupGrab = nullptr;
+    wl_list_for_each(popupGrab, &xdgShell->handle()->popup_grabs, link) {
+        if (popupGrab->seat == seatHandle)
+            return popupGrab;
+    }
+    return nullptr;
+}
+
+static WXdgPopupSurface *topGrabbedPopup(wlr_seat *seat)
+{
+    auto *grab = findXdgPopupGrab(seat);
+    if (!grab || seat->keyboard_state.grab != &grab->keyboard_grab
+        || wl_list_empty(&grab->popups))
+        return nullptr;
+
+    auto *top = W_CONTAINER_OF(grab->popups.next, wlr_xdg_popup, grab_link);
+    return WXdgPopupSurface::fromHandle(top);
+}
+
 void SeatSurfaceManager::surfaceDestroyed(SurfaceWrapper *surface)
 {
     if (m_moveResizeState.surface == surface) {
-        endMoveResize();
+        endMoveResize(/*alignLayerPosition=*/false, MoveResizeEnd::Discard);
     }
+    stopAvoidanceAnimation(surface);
 
     if (m_activatedSurface == surface) {
         setActivatedSurface(nullptr, Qt::OtherFocusReason);
     }
 
-    const bool trackedPopup = isTrackedPopup(surface);
-    QPointer<SurfaceWrapper> restoreTarget;
-    if (trackedPopup && m_keyboardFocusSurface == surface) {
-        restoreTarget = popupParentFocusTarget(surface, false);
-        if (!restoreTarget && m_prePopupFocusSurface
-            && m_prePopupFocusSurface->hasFocusCapability()) {
-            restoreTarget = m_prePopupFocusSurface;
-        }
+    if (m_keyboardFocusSurface != surface)
+        return;
+
+    // wlroots unlinks a nested popup before destroy. Its parent keeps
+    // the same grab, so there is no grab-end event to restore focus.
+    SurfaceWrapper *restore = nullptr;
+    if (m_hasPopupGrab && surface->type() == SurfaceWrapper::Type::XdgPopup) {
+        if (auto *popup = topGrabbedPopup(m_seat->handle()))
+            restore = m_rootContainer->getSurface(popup);
+        if (restore && (restore == surface || !restore->hasFocusCapability()))
+            restore = nullptr;
     }
-
-    m_popupFocusStack.removeIf([surface](const QPointer<SurfaceWrapper> &popup) {
-        return !popup || popup == surface;
-    });
-
-    if (m_keyboardFocusSurface == surface) {
-        setKeyboardFocusSurface(restoreTarget, Qt::ActiveWindowFocusReason);
-        qCDebug(lcTlPopupFocus) << "Focused surface destroyed"
-                                << "seat" << m_seat->name()
-                                << "surface" << surface
-                                << "trackedPopup" << trackedPopup
-                                << "restoredFocus" << restoreTarget;
-    }
-
-    if (m_popupFocusStack.isEmpty() && !m_popupKeyboardGrab)
-        m_prePopupFocusSurface.clear();
+    setKeyboardFocusSurface(restore, Qt::ActiveWindowFocusReason);
 }
 
 void SeatSurfaceManager::givePopupFocus(SurfaceWrapper *popupWrapper)
 {
+    if (!m_hasPopupGrab)
+        return;
+
     Q_ASSERT(popupWrapper);
     auto *popupSurface = qobject_cast<WXdgPopupSurface *>(popupWrapper->shellSurface());
-    if (!popupSurface)
+    if (!popupSurface || topGrabbedPopup(m_seat->handle()) != popupSurface)
         return;
-
-    auto *wlrPopup = popupSurface->handle();
-    if (!wlrPopup || wlrPopup->seat != m_seat->handle())
-        return;
-
-    auto *seatHandle = m_seat->handle();
-    auto *grab = seatHandle->keyboard_state.grab;
-    auto *popupGrab = keyboardGrabForPopup(wlrPopup);
-    if (!popupGrab || grab != popupGrab) {
-        qCWarning(lcTlPopupFocus) << "Refusing popup focus without its exact keyboard grab"
-                                  << "seat" << m_seat->name()
-                                  << "popup" << popupWrapper
-                                  << "expectedGrab" << popupGrab
-                                  << "currentGrab" << grab;
-        return;
-    }
-
-    if (m_popupKeyboardGrab && m_popupKeyboardGrab != popupGrab) {
-        qCWarning(lcTlPopupFocus) << "Refusing popup focus while another structural grab is active"
-                                  << "seat" << m_seat->name()
-                                  << "popup" << popupWrapper
-                                  << "trackedGrab" << m_popupKeyboardGrab
-                                  << "popupGrab" << popupGrab;
-        return;
-    }
-
-    if (!m_popupKeyboardGrab) {
-        m_popupKeyboardGrab = popupGrab;
-        m_prePopupFocusSurface = m_keyboardFocusSurface;
-        ++m_popupTransitionSerial;
-        qCDebug(lcTlPopupFocus) << "Popup keyboard grab tracked"
-                                << "transition" << m_popupTransitionSerial
-                                << "seat" << m_seat->name()
-                                << "grab" << popupGrab
-                                << "previousFocus" << m_prePopupFocusSurface;
-    }
-
-    m_popupFocusStack.removeIf([](const QPointer<SurfaceWrapper> &popup) {
-        return popup.isNull();
-    });
-    m_popupFocusStack.removeAll(popupWrapper);
-    m_popupFocusStack.append(popupWrapper);
 
     // Move keyboard focus to the popup surface directly.
     setKeyboardFocusSurface(popupWrapper, Qt::ActiveWindowFocusReason);
 
-    qCDebug(lcTlPopupFocus) << "Popup received keyboard focus"
-                            << "transition" << m_popupTransitionSerial
-                            << "seat" << m_seat->name()
-                            << "popup" << popupWrapper
-                            << "parent" << popupWrapper->parentSurface()
-                            << "depth" << m_popupFocusStack.size();
-}
-
-bool SeatSurfaceManager::hasPopupGrab() const
-{
-    if (m_popupKeyboardGrab)
-        return true;
-
-    // The grab can start before its popup surface becomes focus-capable, so
-    // givePopupFocus() has not claimed it yet.  Answer from the seat in that
-    // window: the only structural keyboard grabs in this compositor are
-    // xdg-popup and drag, so any other grab is a popup grab.
-    auto *seatHandle = m_seat->handle();
-    return seatHandle && !seatHandle->drag && wlr_seat_keyboard_has_grab(seatHandle);
+    qCDebug(lcTlPopupFocus) << "Moved keyboard focus to popup surface:" << popupWrapper;
 }
 
 void SeatSurfaceManager::dismissPopups()
 {
-    m_popupFocusStack.removeIf([](const QPointer<SurfaceWrapper> &popup) {
-        return popup.isNull();
-    });
+    if (!m_hasPopupGrab || !m_seat->handle())
+        return;
 
-    if (!m_popupKeyboardGrab || m_popupFocusStack.isEmpty()) {
-        // The grab was requested but no popup surface became focus-capable
-        // yet.  Fall back to ending the seat keyboard grab, which is what this
-        // used to do, and never touch a drag grab.
-        auto *seatHandle = m_seat->handle();
-        if (seatHandle && !seatHandle->drag && wlr_seat_keyboard_has_grab(seatHandle))
-            wlr_seat_keyboard_end_grab(seatHandle);
+    auto *seatHandle = m_seat->handle();
+    auto *popupGrab = findXdgPopupGrab(seatHandle);
+    qCDebug(lcTlPopupFocus) << "Dismissing popup grab";
+    if (popupGrab && seatHandle->keyboard_state.grab == &popupGrab->keyboard_grab) {
+        wlr_seat_keyboard_end_grab(seatHandle);
         return;
     }
 
-    auto *wrapper = m_popupFocusStack.constLast().data();
-    auto *popup = wrapper
-        ? qobject_cast<WXdgPopupSurface *>(wrapper->shellSurface())
-        : nullptr;
-    if (!popup || !popup->handle()) {
-        qCWarning(lcTlPopupFocus) << "Unable to dismiss tracked popup"
-                                  << "seat" << m_seat->name()
-                                  << "wrapper" << wrapper
-                                  << "grab" << m_popupKeyboardGrab;
-        return;
+    // Popup grab was already removed or is currently preempted (e.g. by a DnD
+    // or IME grab). wl_list_insert prepends child popups, so popups.prev is the
+    // root popup; wlr_xdg_popup_destroy() recursively destroys all its children.
+    if (popupGrab && !wl_list_empty(&popupGrab->popups)) {
+        auto *root = W_CONTAINER_OF(popupGrab->popups.prev, wlr_xdg_popup, grab_link);
+        wlr_xdg_popup_destroy(root);
     }
-
-    qCDebug(lcTlPopupFocus) << "Dismissing concrete popup"
-                            << "transition" << m_popupTransitionSerial
-                            << "seat" << m_seat->name()
-                            << "popup" << wrapper
-                            << "grab" << m_popupKeyboardGrab;
-    popup->close();
-}
-
-SurfaceWrapper *SeatSurfaceManager::popupParentFocusTarget(SurfaceWrapper *popup,
-                                                           bool skipPopupParents) const
-{
-    auto *target = popup ? popup->parentSurface() : nullptr;
-    while (target) {
-        const bool isPopup = target->type() == SurfaceWrapper::Type::XdgPopup;
-        if ((!skipPopupParents || !isPopup) && target->hasFocusCapability())
-            return target;
-        if (!isPopup)
-            break;
-        target = target->parentSurface();
-    }
-    return nullptr;
-}
-
-bool SeatSurfaceManager::isTrackedPopup(SurfaceWrapper *surface) const
-{
-    return std::any_of(m_popupFocusStack.cbegin(), m_popupFocusStack.cend(),
-                       [surface](const QPointer<SurfaceWrapper> &popup) {
-                           return popup == surface;
-                       });
+    // During an active DnD drag, drag->keyboard_grab drops keyboard_enter, so
+    // defer finishPopupGrab() to onDragEnded() once drag releases its grabs.
+    if (!seatHandle->drag)
+        finishPopupGrab();
 }
 
 void SeatSurfaceManager::onKeyboardGrabBegin(wlr_seat_keyboard_grab *grab)
 {
-    if (!m_popupKeyboardGrab || grab == m_popupKeyboardGrab)
+    if (m_hasPopupGrab) {
+        // Already tracking a popup grab; nested popups (or re-arming the popup
+        // grab after a transient grab) share the same state.
         return;
+    }
 
-    auto *oldGrab = m_popupKeyboardGrab;
-    m_popupKeyboardGrab = nullptr;
-    m_popupFocusStack.clear();
-    m_prePopupFocusSurface.clear();
-    ++m_popupTransitionSerial;
+    auto *popupGrab = findXdgPopupGrab(m_seat->handle());
+    if (!grab || !popupGrab || &popupGrab->keyboard_grab != grab) {
+        qCDebug(lcTlPopupFocus) << "Non-popup keyboard grab started, ignoring";
+        return;
+    }
 
-    // wlroots replaces keyboard_state.grab directly and does not emit an end
-    // event for the displaced grab.  Forget the old popup state immediately;
-    // the new grab owns focus policy from this point onward.
-    qCInfo(lcTlPopupFocus) << "Popup keyboard grab replaced"
-                           << "transition" << m_popupTransitionSerial
-                           << "seat" << m_seat->name()
-                           << "oldGrab" << oldGrab
-                           << "newGrab" << grab
-                           << "currentFocus" << m_keyboardFocusSurface;
+    m_popupRestoreFocusTarget = m_keyboardFocusSurface;
+    m_hasPopupGrab = true;
+    qCDebug(lcTlPopupFocus) << "Popup keyboard grab started";
 }
 
 void SeatSurfaceManager::onKeyboardGrabEnd(wlr_seat_keyboard_grab *grab)
 {
-    if (!m_popupKeyboardGrab || grab != m_popupKeyboardGrab) {
-        qCDebug(lcTlPopupFocus) << "Ignoring unrelated keyboard grab end"
-                                << "seat" << m_seat->name()
-                                << "endedGrab" << grab
-                                << "popupGrab" << m_popupKeyboardGrab;
+    if (!m_hasPopupGrab)
+        return;
+
+    auto *seatHandle = m_seat->handle();
+    // While a DnD drag is active, defer both grab restoration and focus
+    // cleanup to onDragEnded() once all drag grabs and wl_data_device.leave
+    // have completed.
+    if (seatHandle->drag)
+        return;
+
+    auto *popupGrab = findXdgPopupGrab(seatHandle);
+    if (!popupGrab || &popupGrab->keyboard_grab == grab) {
+        finishPopupGrab();
         return;
     }
 
-    // Focus may have been handed to something outside the popup chain during
-    // the grab (activation, layer surface): its new owner keeps the keyboard.
-    QPointer<SurfaceWrapper> currentFocus = m_keyboardFocusSurface;
-    QPointer<SurfaceWrapper> restoreTarget;
-    const bool popupStillFocused = currentFocus && isTrackedPopup(currentFocus);
-    if (popupStillFocused)
-        restoreTarget = popupParentFocusTarget(currentFocus, true);
-    // Return focus to the popup's parent chain first, then the surface that
-    // held focus when the grab began, then the activated surface, which is the
-    // only candidate left when that window was closed while the popup was open.
-    if (!restoreTarget || !restoreTarget->hasFocusCapability())
-        restoreTarget = m_prePopupFocusSurface;
-    if (!restoreTarget || !restoreTarget->hasFocusCapability())
-        restoreTarget = m_activatedSurface;
+    // A non-drag keyboard grab (e.g. IME) only replaces keyboard_grab. If the
+    // popup still owns pointer_grab, re-arm keyboard_grab; otherwise the popup
+    // grab itself is tearing down (e.g. xdg_popup_grab_end) and must not be
+    // resurrected.
+    if (!wl_list_empty(&popupGrab->popups)
+        && seatHandle->pointer_state.grab == &popupGrab->pointer_grab) {
+        if (!wlr_seat_keyboard_has_grab(seatHandle))
+            wlr_seat_keyboard_start_grab(seatHandle, &popupGrab->keyboard_grab);
+        return;
+    }
 
-    m_popupKeyboardGrab = nullptr;
-    m_popupFocusStack.clear();
-    m_prePopupFocusSurface.clear();
-    ++m_popupTransitionSerial;
+    finishPopupGrab();
+}
+
+void SeatSurfaceManager::onDragEnded()
+{
+    if (!m_hasPopupGrab)
+        return;
+
+    auto *seatHandle = m_seat->handle();
+    auto *popupGrab = findXdgPopupGrab(seatHandle);
+    if (!popupGrab || wl_list_empty(&popupGrab->popups)) {
+        finishPopupGrab();
+        return;
+    }
+
+    if (!wlr_seat_pointer_has_grab(seatHandle))
+        wlr_seat_pointer_start_grab(seatHandle, &popupGrab->pointer_grab);
+    if (!wlr_seat_keyboard_has_grab(seatHandle))
+        wlr_seat_keyboard_start_grab(seatHandle, &popupGrab->keyboard_grab);
+    if (!wlr_seat_touch_has_grab(seatHandle))
+        wlr_seat_touch_start_grab(seatHandle, &popupGrab->touch_grab);
+}
+
+void SeatSurfaceManager::finishPopupGrab()
+{
+    if (!m_hasPopupGrab)
+        return;
+
+    m_hasPopupGrab = false;
+
+    auto *restoreSurface = m_popupRestoreFocusTarget.data();
+    m_popupRestoreFocusTarget.clear();
+
+    // Focus was handed to something outside the popup chain during the grab
+    // (activation, layer surface): its new owner keeps the keyboard.
+    if (m_keyboardFocusSurface
+        && m_keyboardFocusSurface->type() != SurfaceWrapper::Type::XdgPopup) {
+        return;
+    }
+
+    // Return focus to whatever held it before the popup grabbed it: the clicked
+    // window, or the desktop layer for a desktop context menu (the activated
+    // surface is a hidden window while showing the desktop).
+    if (!restoreSurface || !restoreSurface->hasFocusCapability())
+        restoreSurface = m_activatedSurface;
 
     // While showing the desktop, allow returning focus to a desktop menu's
     // parent, but never restore focus to a hidden activated window.
-    const bool showingDesktop = WaylandServer::instance()
-        && WaylandServer::instance()->showDesktopState() == ShowDesktop::State::Show;
+    if (auto *server = WaylandServer::instance()) {
+        if (server->showDesktopState() == ShowDesktop::State::Show
+            && (!restoreSurface || !restoreSurface->isDesktop()))
+            return;
+    }
 
-    if (popupStillFocused
-        && (!showingDesktop || (restoreTarget && restoreTarget->isDesktop())))
-        setKeyboardFocusSurface(restoreTarget, Qt::ActiveWindowFocusReason);
+    qCDebug(lcTlPopupFocus) << "Popup keyboard grab ended, restoring focus to:"
+                            << restoreSurface;
 
-    qCDebug(lcTlPopupFocus) << "Popup keyboard grab ended"
-                            << "transition" << m_popupTransitionSerial
-                            << "seat" << m_seat->name()
-                            << "endedGrab" << grab
-                            << "previousFocus" << currentFocus
-                            << "restoredFocus" << restoreTarget
-                            << "activationUnchanged" << m_activatedSurface;
+    if (restoreSurface && restoreSurface->hasFocusCapability()) {
+        setKeyboardFocusSurface(restoreSurface, Qt::ActiveWindowFocusReason);
+    }
 }

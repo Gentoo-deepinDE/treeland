@@ -4,6 +4,19 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "wsgbatchrenderer_p.h"
+#include "wsgrhivisualizer_p.h"
+#include "wayliblogging.h"
+#include "wpixmanregion.h"
+#include "wrenderbuffernode_p.h"
+#include "wrenderhelper.h"
+#include "wsgdamagelog_p.h"
+#include "wsgdamagenode_p.h"
+#include "wsgdamagetracker_p.h"
+#include "wsgimagenode_p.h"
+#include "wsgdrawcallback_p.h"
+#include "woutputrenderwindow.h"
+#include "wsgtextureprovider.h"
+#include "private/wprivateaccessor_p.h"
 
 #include <qmath.h>
 
@@ -12,23 +25,81 @@
 #include <QtCore/QGlobalStatic>
 #include <QtCore/QHash>
 #include <QtCore/QMutex>
+#include <QtCore/QScopedValueRollback>
 #include <QtCore/QtNumeric>
 
 #include <QtGui/QGuiApplication>
-#include <QtQuick/QSGImageNode>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
+#include <QSGClipNode>
+#include <QSGGeometry>
+#include <QSGGeometryNode>
+#include <QSGImageNode>
+#include <QSGOpacityNode>
+#include <QSGRectangleNode>
+#include <QSGRenderNode>
+#include <QSGSimpleRectNode>
+#include <QSGSimpleTextureNode>
+#include <QSGTransformNode>
+#include <QVector>
 
 #include <private/qnumeric_p.h>
 #include <private/qsgmaterialshader_p.h>
-
-#include "wsgdrawcallback_p.h"
-#include "wsgrhivisualizer_p.h"
+#include <private/qquickclipnode_p.h>
+#include <private/qsgbasicinternalimagenode_p.h>
+#include <private/qsgbasicinternalrectanglenode_p.h>
+#include <private/qsgdefaultninepatchnode_p.h>
+#include <private/qsgdefaultpainternode_p.h>
 
 #include <algorithm>
-
-#include "private/wprivateaccessor_p.h"
+#include <cfloat>
+#include <functional>
 
 // QSGNode friends QSGBatchRenderer::Renderer, not this fork.
 W_DECLARE_PRIVATE_MEMBER(WSG_QSGNode_m_subtreeRenderableCount, QSGNode, m_subtreeRenderableCount, int);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGNode_d_ptr, QSGNode, d_ptr, QScopedPointer<QSGNodePrivate>);
+#endif
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_rect,
+                         QSGBasicInternalRectangleNode,
+                         m_rect,
+                         QRectF);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_color,
+                         QSGBasicInternalRectangleNode,
+                         m_color,
+                         QColor);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_radius,
+                         QSGBasicInternalRectangleNode,
+                         m_radius,
+                         float);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_topLeftRadius,
+                         QSGBasicInternalRectangleNode,
+                         m_topLeftRadius,
+                         float);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_topRightRadius,
+                         QSGBasicInternalRectangleNode,
+                         m_topRightRadius,
+                         float);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_bottomLeftRadius,
+                         QSGBasicInternalRectangleNode,
+                         m_bottomLeftRadius,
+                         float);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_bottomRightRadius,
+                         QSGBasicInternalRectangleNode,
+                         m_bottomRightRadius,
+                         float);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalRect_m_gradient_stops,
+                         QSGBasicInternalRectangleNode,
+                         m_gradient_stops,
+                         QGradientStops);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGBasicInternalImage_m_targetRect,
+                         QSGBasicInternalImageNode,
+                         m_targetRect,
+                         QRectF);
+W_DECLARE_PRIVATE_MEMBER(WSG_QSGDefaultNinePatch_m_bounds,
+                         QSGDefaultNinePatchNode,
+                         m_bounds,
+                         QRectF);
 
 QT_BEGIN_NAMESPACE
 
@@ -68,6 +139,8 @@ QSGSamplerDescription QSGSamplerDescription::fromTexture(QSGTexture *t)
     return s;
 }
 
+QT_END_NAMESPACE
+
 static int qt_sg_envInt(const char *name, int defaultValue)
 {
     if (Q_LIKELY(!qEnvironmentVariableIsSet(name)))
@@ -77,8 +150,69 @@ static int qt_sg_envInt(const char *name, int defaultValue)
     return ok ? value : defaultValue;
 }
 
-namespace WSGBatchRenderer
+WAYLIB_SERVER_BEGIN_NAMESPACE
+
+namespace {
+
+// The RHI GL backend leaves GL_SCISSOR_TEST enabled for pipelines that do not
+// declare UsesScissor. A batch that expects no scissor must clear the test, or
+// it draws clipped to whatever scissor the previous node (a blur's nested
+// render, for example) left behind.
+void clearGlScissorForNoScissorBatch()
 {
+    auto *ctx = QOpenGLContext::currentContext();
+    if (!ctx)
+        return;
+    auto *f = ctx->functions();
+    if (f->glIsEnabled(GL_SCISSOR_TEST))
+        f->glDisable(GL_SCISSOR_TEST);
+}
+
+// Grow redraw with every backdrop region it touches. A backdrop blit copies
+// the whole item region it draws out of the framebuffer, so a partial repaint
+// inside one would feed the previous frame back into the effect and it would
+// show itself. This is drawing work only: the caller must not treat it as
+// content damage (the visible pixels there did not change).
+WPixmanRegion redrawRegionForBackdropSamples(const WPixmanRegion &redraw,
+                                             const QList<QRect> &samples)
+{
+    if (redraw.isEmpty() || samples.isEmpty())
+        return redraw;
+
+    WPixmanRegion grown = redraw;
+    bool added = true;
+    while (added) {
+        added = false;
+        for (const QRect &sample : samples) {
+            // Bilinear filtering reads one pixel past the sample edge, so
+            // touching it counts as overlapping.
+            if (!grown.intersects(sample.adjusted(-1, -1, 1, 1)))
+                continue;
+            if ((WPixmanRegion(sample) - grown).isEmpty())
+                continue;
+            grown += sample;
+            added = true;
+        }
+    }
+    return grown;
+}
+
+} // namespace
+
+namespace WSGBatchRenderer {
+
+quint8 wsgNodeMutabilityGroup(const QSGNode *node)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    // Release Qt does not export QSGNodePrivate::mutabilityGroup().
+    const auto &data = W_PRIVATE_MEMBER(*node, WSG_QSGNode_d_ptr{});
+    return data ? data->m_mutabilityGroup : 0;
+#else
+    Q_UNUSED(node);
+    return 0;
+#endif
+}
+
 
 namespace {
 
@@ -484,7 +618,7 @@ Updater::Updater(Renderer *r)
 
 void Updater::updateStates(QSGNode *n)
 {
-    m_current_clip = nullptr;
+    m_current_clip = renderer->m_inheritedClip;
 
     m_added = 0;
     m_transformChange = 0;
@@ -979,6 +1113,856 @@ static int qsg_countNodesInBatches(const QDataBuffer<Batch *> &batches)
     return sum;
 }
 
+static QRectF localRectFromImageNode(QSGNode *sg)
+{
+    if (auto *image = WSGImageNode::enclosingNode(sg))
+        return image->rect();
+    return { };
+}
+
+static QRectF localRectFromQSGImageNode(QSGNode *sg)
+{
+    return static_cast<QSGImageNode*>(sg)->rect();
+}
+
+static QRectF localRectFromRectangleNode(QSGNode *sg)
+{
+    return static_cast<QSGRectangleNode*>(sg)->rect();
+}
+
+static QRectF localRectFromSimpleRectNode(QSGNode *sg)
+{
+    return static_cast<QSGSimpleRectNode*>(sg)->rect();
+}
+
+static QRectF localRectFromSimpleTextureNode(QSGNode *sg)
+{
+    return static_cast<QSGSimpleTextureNode*>(sg)->rect();
+}
+
+static QRectF localRectFromInternalRectangleNode(QSGNode *sg)
+{
+    return W_PRIVATE_MEMBER(*static_cast<QSGBasicInternalRectangleNode*>(sg),
+                            WSG_QSGBasicInternalRect_m_rect{ });
+}
+
+static QRectF localRectFromInternalImageNode(QSGNode *sg)
+{
+    return W_PRIVATE_MEMBER(*static_cast<QSGBasicInternalImageNode*>(sg),
+                            WSG_QSGBasicInternalImage_m_targetRect{ });
+}
+
+static QRectF localRectFromNinePatchNode(QSGNode *sg)
+{
+    return W_PRIVATE_MEMBER(*static_cast<QSGDefaultNinePatchNode*>(sg),
+                            WSG_QSGDefaultNinePatch_m_bounds{ });
+}
+
+static QRectF localRectFromGlyphNode(QSGNode *sg)
+{
+    return static_cast<QSGGlyphNode*>(sg)->boundingRect();
+}
+
+static QRectF localRectFromPainterNode(QSGNode *sg)
+{
+    return QRectF(QPointF(), QSizeF(static_cast<QSGDefaultPainterNode*>(sg)->size()));
+}
+
+static QRectF localRectFromClipNode(QSGNode *sg)
+{
+    return static_cast<QSGClipNode*>(sg)->clipRect();
+}
+
+static QRectF localRectFromRenderNode(QSGNode *sg)
+{
+    return static_cast<QSGRenderNode*>(sg)->rect();
+}
+
+static Node::LocalRectFn localRectFnFor(QSGNode *sg)
+{
+    if (!sg)
+        return nullptr;
+    if (sg->type() == QSGNode::GeometryNodeType && WSGImageNode::enclosingNode(sg))
+        return localRectFromImageNode;
+    if (dynamic_cast<QSGImageNode*>(sg))
+        return localRectFromQSGImageNode;
+    if (dynamic_cast<QSGRectangleNode*>(sg))
+        return localRectFromRectangleNode;
+    if (dynamic_cast<QSGSimpleRectNode*>(sg))
+        return localRectFromSimpleRectNode;
+    if (dynamic_cast<QSGSimpleTextureNode*>(sg))
+        return localRectFromSimpleTextureNode;
+    if (dynamic_cast<QSGBasicInternalRectangleNode*>(sg))
+        return localRectFromInternalRectangleNode;
+    if (dynamic_cast<QSGBasicInternalImageNode*>(sg))
+        return localRectFromInternalImageNode;
+    if (dynamic_cast<QSGDefaultNinePatchNode*>(sg))
+        return localRectFromNinePatchNode;
+    if (dynamic_cast<QSGGlyphNode*>(sg))
+        return localRectFromGlyphNode;
+    if (dynamic_cast<QSGDefaultPainterNode*>(sg))
+        return localRectFromPainterNode;
+    if (sg->type() == QSGNode::ClipNodeType)
+        return localRectFromClipNode;
+    if (sg->type() == QSGNode::RenderNodeType)
+        return localRectFromRenderNode;
+    return nullptr;
+}
+
+struct Renderer::DamageTree
+{
+    QSGNode *trackedRoot = nullptr;
+    std::unique_ptr<WSGDamageNode> root;
+    WSGDamageNode *sceneRoot = nullptr;
+    WSGDamageTracker tracker;
+    QHash<QSGNode *, Node *> *nodes = nullptr;
+
+    // QSG nodes whose raster extent cannot be derived (untyped geometry
+    // without a Float2 position attribute, points with shader-driven size,
+    // unbounded render nodes with an empty rect()). The damage graph stores
+    // them as contentless, so every cull/damage decision must treat them as
+    // conservatively intersecting instead. Stale entries are dropped in
+    // nodeWasRemoved; the QSG node outlives its shadow entry there.
+    mutable QSet<QSGNode *> unknownBounds;
+
+    void setBoundsKnown(QSGNode *sg, bool known) const
+    {
+        if (!sg)
+            return;
+        if (known)
+            unknownBounds.remove(sg);
+        else
+            unknownBounds.insert(sg);
+    }
+
+    bool hasUnknownBounds(const QSGNode *sg) const
+    {
+        return sg && unknownBounds.contains(const_cast<QSGNode *>(sg));
+    }
+
+    // Scene-coordinate region this frame has to redraw: new scene damage,
+    // buffer-age damage and the visible backdrop samples. sceneScissors and
+    // nativeScissors in prepareRenderPass() are both derived from it.
+    WDamageRegion renderRegion;
+    WDamageRegion flush; // Scene content dirty region
+    QRect outputRect;
+
+    // Per-tracker state. Keeping it here makes DamageMode::Off release all
+    // damage regions, scissor storage, and diagnostic lists.
+    bool modeSwitchFull = false;
+    // markFull() runs while the renderer preprocesses the scene, after this
+    // frame's setDamage() already ran. Keep the request until the next
+    // setDamage() consumes it, and wake the registered viewports meanwhile.
+    bool fullRequested = false;
+    quint64 backdropSceneRevision = 0;
+    bool scissorEnabled = false;
+    // A preserved render target still needs its damaged area cleared before
+    // drawing, including when renderRegion covers the whole target.
+    bool damageClearEnabled = false;
+    QRhiRenderTarget *scissorTarget = nullptr;
+    QVector<QRect> nativeScissors;
+    WPixmanRegion sceneScissors;
+    QStringList nestedSkipBlitters;
+
+    static QRect contentLocalFull(const QRectF &br)
+    {
+        return QRect(0,
+                     0,
+                     qMax(0, int(std::ceil(br.width()))),
+                     qMax(0, int(std::ceil(br.height()))));
+    }
+
+    static WPixmanRegion toContentLocal(const QRectF &br, const WPixmanRegion &local)
+    {
+        return local.translated(-int(std::floor(br.x())), -int(std::floor(br.y())));
+    }
+
+    static int vertexPositionOffset(const QSGGeometry *g)
+    {
+        if (!g || g->vertexCount() <= 0)
+            return -1;
+        int offset = 0;
+        for (int a = 0; a < g->attributeCount(); ++a) {
+            const QSGGeometry::Attribute &attr = g->attributes()[a];
+            if (attr.isVertexCoordinate && attr.tupleSize == 2
+                && attr.type == QSGGeometry::FloatType) {
+                return offset;
+            }
+            const int typeSize = attr.type == QSGGeometry::FloatType ? 4
+                : attr.type == QSGGeometry::DoubleType               ? 8
+                : attr.type == QSGGeometry::UnsignedByteType || attr.type == QSGGeometry::ByteType
+                ? 1
+                : attr.type == QSGGeometry::UnsignedShortType || attr.type == QSGGeometry::ShortType
+                    || attr.type == QSGGeometry::Bytes2Type
+                ? 2
+                : attr.type == QSGGeometry::Bytes3Type ? 3
+                : attr.type == QSGGeometry::Bytes4Type ? 4
+                                                       : 4;
+            offset += attr.tupleSize * typeSize;
+        }
+        return -1;
+    }
+
+    static QRectF vertexLocalRect(const QSGBasicGeometryNode *gn)
+    {
+        if (!gn)
+            return { };
+        const QSGGeometry *g = gn->geometry();
+        const int posOffset = vertexPositionOffset(g);
+        if (posOffset < 0)
+            return { };
+        qreal minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
+        const char *vd = static_cast<const char *>(g->vertexData()) + posOffset;
+        for (int i = 0; i < g->vertexCount(); ++i) {
+            const float *pt = reinterpret_cast<const float *>(vd);
+            minX = qMin(minX, qreal(pt[0]));
+            minY = qMin(minY, qreal(pt[1]));
+            maxX = qMax(maxX, qreal(pt[0]));
+            maxY = qMax(maxY, qreal(pt[1]));
+            vd += g->sizeOfVertex();
+        }
+        QRectF local = QRectF(QPointF(minX, minY), QPointF(maxX, maxY)).normalized();
+        // Wide lines rasterize beyond the vertex extents. The batcher's own
+        // overlap check gives up on them entirely; for damage an outward
+        // half-width margin covers butt/square caps and miter joins.
+        const int mode = g->drawingMode();
+        if ((mode == QSGGeometry::DrawLines || mode == QSGGeometry::DrawLineStrip
+             || mode == QSGGeometry::DrawLineLoop)
+            && g->lineWidth() > 1.0f) {
+            const qreal half = qreal(g->lineWidth()) / 2.0;
+            local.adjust(-half, -half, half, half);
+        }
+        return local;
+    }
+
+    static QRectF typedLocalRect(QSGNode *sg, Node *shadow)
+    {
+        if (shadow && shadow->localRectFn)
+            return shadow->localRectFn(sg);
+        return { };
+    }
+
+    QRectF localGeometryRect(QSGNode *sg) const
+    {
+        Node *shadow = nodes ? nodes->value(sg) : nullptr;
+        const QRectF typed = typedLocalRect(sg, shadow);
+        if (!typed.isEmpty())
+            return typed;
+        if (auto *basic = dynamic_cast<QSGBasicGeometryNode*>(sg))
+            return vertexLocalRect(basic);
+        return { };
+    }
+
+    // Whether the node's raster extent is derivable. An empty rect here
+    // means "known empty" (zero-size item: culled, contentless) while false
+    // means "unknown" (custom vertex layout, unbounded render node):
+    // conservatively intersecting, never culled, never contentless damage.
+    bool localBoundsKnown(QSGNode *sg) const
+    {
+        if (!sg)
+            return false;
+        if (sg->type() == QSGNode::RenderNodeType) {
+            const auto *node = static_cast<QSGRenderNode *>(sg);
+            return !node->rect().isEmpty()
+                && (dynamic_cast<const WRenderBufferNode *>(node)
+                    || node->flags().testFlag(QSGRenderNode::BoundedRectRendering));
+        }
+        if (sg->type() != QSGNode::GeometryNodeType)
+            return true;
+        Node *shadow = nodes ? nodes->value(sg) : nullptr;
+        if (shadow && shadow->localRectFn)
+            return true;
+        auto *basic = dynamic_cast<QSGBasicGeometryNode*>(sg);
+        const QSGGeometry *g = basic ? basic->geometry() : nullptr;
+        if (!g)
+            return false;
+        if (g->drawingMode() == QSGGeometry::DrawPoints && g->lineWidth() != 1.0f)
+            return false; // gl_PointSize is shader-driven; extent underivable.
+        return vertexPositionOffset(g) >= 0;
+    }
+
+    bool isInTrackedTree(const QSGNode *node) const
+    {
+        if (!trackedRoot)
+            return true;
+        for (const QSGNode *n = node; n; n = n->parent()) {
+            if (n == trackedRoot)
+                return true;
+        }
+        return false;
+    }
+
+    // Damage sync (nodeChanged) runs before Updater::visitOpacityNode refreshes
+    // QSG combined/inherited opacity, so any opaque decision taken here must
+    // use the freshly walked product, never the stale inheritedOpacity().
+    static qreal qsgFreshInheritedOpacity(const QSGNode *sg)
+    {
+        qreal opacity = 1.0;
+        for (const QSGNode *n = sg ? sg->parent() : nullptr; n; n = n->parent()) {
+            if (n->type() == QSGNode::OpacityNodeType)
+                opacity *= static_cast<const QSGOpacityNode*>(n)->opacity();
+        }
+        return opacity;
+    }
+
+    static bool qsgGeometryIsOpaque(const QSGNode *sg, qreal inheritedOpacity)
+    {
+        if (!sg || sg->type() != QSGNode::GeometryNodeType)
+            return false;
+        auto *gn = static_cast<const QSGGeometryNode *>(sg);
+        if (!gn->activeMaterial())
+            return false;
+        return inheritedOpacity > OPAQUE_LIMIT
+            && !(gn->activeMaterial()->flags() & QSGMaterial::Blending);
+    }
+
+    WSGDamageNode *damageOf(const QSGNode *sg) const
+    {
+        if (!sg || !nodes)
+            return nullptr;
+        Node *n = nodes->value(const_cast<QSGNode*>(sg));
+        return n ? n->damage : nullptr;
+    }
+
+    static void bindElementDamage(Node *n)
+    {
+        if (!n || !n->data)
+            return;
+        WSGDamageNode *damage = n->damage;
+        if (n->type() == QSGNode::GeometryNodeType)
+            n->element()->damage = damage;
+        else if (n->type() == QSGNode::RenderNodeType)
+            n->renderNodeElement()->damage = damage;
+    }
+
+    void clearDamagePointers(WSGDamageNode *g)
+    {
+        if (!g || !nodes)
+            return;
+        for (auto it = nodes->cbegin(); it != nodes->cend(); ++it) {
+            Node *n = it.value();
+            if (n->damage != g)
+                continue;
+            n->damage = nullptr;
+            bindElementDamage(n);
+        }
+        for (WSGDamageNode *c = g->firstChild(); c; c = c->nextSibling())
+            clearDamagePointers(c);
+    }
+
+    static qreal internalRectangleRadius(const QSGBasicInternalRectangleNode &n)
+    {
+        qreal r = W_PRIVATE_MEMBER(n, WSG_QSGBasicInternalRect_m_radius{ });
+        r = std::max(r, qreal(W_PRIVATE_MEMBER(n, WSG_QSGBasicInternalRect_m_topLeftRadius{ })));
+        r = std::max(r, qreal(W_PRIVATE_MEMBER(n, WSG_QSGBasicInternalRect_m_topRightRadius{ })));
+        r = std::max(r, qreal(W_PRIVATE_MEMBER(n, WSG_QSGBasicInternalRect_m_bottomLeftRadius{ })));
+        r = std::max(r,
+                     qreal(W_PRIVATE_MEMBER(n, WSG_QSGBasicInternalRect_m_bottomRightRadius{ })));
+        return r;
+    }
+
+    static bool gradientStopsOpaque(const QGradientStops &stops)
+    {
+        for (const QGradientStop &stop : stops) {
+            if (stop.second.alpha() < 255)
+                return false;
+        }
+        return true;
+    }
+
+    bool syncTypedOpaque(QSGNode *sg, WSGDamageGeometryNode *geo, qreal inheritedOpacity) const
+    {
+        if (inheritedOpacity <= OPAQUE_LIMIT)
+            return false;
+        if (auto *image = WSGImageNode::enclosingNode(sg); image && image->hasExplicitOpaque()) {
+            const QRectF br = geo->boundingRect();
+            const WPixmanRegion local = toContentLocal(br, image->opaqueRegion());
+            const WPixmanRegion content(contentLocalFull(br));
+            if (!content.isEmpty() && (content - local).isEmpty())
+                geo->setFullyOpaque(true);
+            else
+                geo->setOpaqueRegion(local);
+            return true;
+        }
+        if (auto *rect = dynamic_cast<QSGBasicInternalRectangleNode*>(sg)) {
+            const QColor color = W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_color{ });
+            if (color.alpha() < 255)
+                return false;
+            if (!gradientStopsOpaque(
+                    W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ })))
+                return false;
+            const qreal rad = internalRectangleRadius(*rect);
+            const QRectF box = geo->boundingRect();
+            const QRectF local(0, 0, box.width(), box.height());
+            if (rad <= 0)
+                geo->setFullyOpaque(true);
+            else
+                geo->setOpaqueRegion(roundedRectInnerRegion(local, rad));
+            return true;
+        }
+        if (auto *n = dynamic_cast<QSGRectangleNode*>(sg)) {
+            if (n->color().alpha() < 255)
+                return false;
+            geo->setFullyOpaque(true);
+            return true;
+        }
+        return false;
+    }
+
+    void syncGeometryOpaque(QSGNode *sg, WSGDamageNode *g, qreal inheritedOpacity) const
+    {
+        auto *geo = g ? g->toGeometry() : nullptr;
+        if (!geo)
+            return;
+        if (sg->type() == QSGNode::GeometryNodeType) {
+            if (!syncTypedOpaque(sg, geo, inheritedOpacity))
+                geo->setFullyOpaque(qsgGeometryIsOpaque(sg, inheritedOpacity));
+            return;
+        }
+        if (sg->type() == QSGNode::RenderNodeType)
+            geo->setFullyOpaque(false);
+    }
+
+    void syncClipFromQsg(QSGNode *sg, WSGDamageClipNode *clip) const
+    {
+        auto *cn = static_cast<QSGClipNode*>(sg);
+        if (auto *def = dynamic_cast<QQuickDefaultClipNode*>(sg)) {
+            clip->setRadius(def->radius());
+            clip->setIsRectangular(def->isRectangular());
+            const QRectF r = def->rect();
+            clip->setClipRect(r.isEmpty() ? localGeometryRect(sg) : r);
+            return;
+        }
+        clip->setRadius(0);
+        clip->setIsRectangular(cn->isRectangular());
+        clip->setClipRect(localGeometryRect(sg));
+    }
+
+    void syncGeometryBounds(QSGNode *sg, WSGDamageNode *g) const
+    {
+        auto *geo = g ? g->toGeometry() : nullptr;
+        if (!geo)
+            return;
+        if (sg->type() == QSGNode::GeometryNodeType) {
+            const QRectF local = localGeometryRect(sg);
+            geo->setBoundingRect(local);
+            geo->setHasContent(!local.isEmpty());
+            setBoundsKnown(sg, localBoundsKnown(sg));
+            return;
+        }
+        if (sg->type() == QSGNode::RenderNodeType) {
+            QRectF local;
+            if (auto *blit = dynamic_cast<WRenderBufferNode*>(sg))
+                local = blit->rect();
+            else
+                local = localGeometryRect(sg);
+            geo->setBoundingRect(local);
+            geo->setHasContent(!local.isEmpty());
+            setBoundsKnown(sg, localBoundsKnown(sg));
+        }
+    }
+
+    void syncGeometryContent(QSGNode *sg, WSGDamageNode *g) const
+    {
+        syncGeometryBounds(sg, g);
+        syncGeometryOpaque(sg, g, qsgFreshInheritedOpacity(sg));
+    }
+    void resyncOpaqueDescendants(QSGNode *sg, qreal inherited)
+    {
+        qreal local = inherited;
+        if (sg->type() == QSGNode::OpacityNodeType)
+            local *= static_cast<QSGOpacityNode*>(sg)->opacity();
+        if (WSGDamageNode *g = damageOf(sg))
+            syncGeometryOpaque(sg, g, local);
+        for (QSGNode *child = sg->firstChild(); child; child = child->nextSibling())
+            resyncOpaqueDescendants(child, local);
+    }
+
+    bool isCulled(const WSGDamageNode *g) const
+    {
+        if (!g)
+            return false;
+        // A node that is out of the world has stale bounds/regions: never cull
+        // based on them (the walk that brings it back recomputes the data).
+        if (g->isWorldDataDirty())
+            return false;
+        if (g->hasContent()) {
+            // A content node without bounds has not synced its geometry yet;
+            // that is the frame it is first added. Culling on the empty valid
+            // region would drop it for that frame, and when the frame is the
+            // only one drawn (static scene, damage idle afterwards) the
+            // content never appears. Not culling is still safe: the draw is
+            // clipped to the damage scissors either way.
+            if (g->worldBounds().isEmpty())
+                return false;
+            if (!pixman_region32_not_empty(g->worldVisibleRegion()))
+                return true;
+        }
+        const QRect out = outputRect.isEmpty() ? QRect() : outputRect;
+        if (!out.isEmpty() && !g->worldBounds().intersects(out))
+            return true;
+        return false;
+    }
+
+    bool isCulled(const Element *el) const
+    {
+        if (!el)
+            return false;
+        // Unknown raster extent (custom vertex layout, unbounded render
+        // node): the damage graph stores no bounds, so culling by them would
+        // drop content in Full mode. Conservatively intersecting instead.
+        const QSGNode *sg = el->isRenderNode
+            ? static_cast<const QSGNode*>(static_cast<const RenderNodeElement*>(el)->renderNode)
+            : static_cast<const QSGNode*>(el->node);
+        if (hasUnknownBounds(sg))
+            return false;
+        return isCulled(el->damage);
+    }
+
+    bool isCulled(const QSGNode *sg) const
+    {
+        if (hasUnknownBounds(sg))
+            return false;
+        return isCulled(damageOf(sg));
+    }
+
+    WSGDamageNode *createFor(QSGNode *sg)
+    {
+        WSGDamageNode *g = nullptr;
+        switch (sg->type()) {
+        case QSGNode::TransformNodeType: {
+            auto *t = new WSGDamageTransformNode;
+            t->setMatrix(static_cast<QSGTransformNode*>(sg)->matrix());
+            g = t;
+            break;
+        }
+        case QSGNode::GeometryNodeType: {
+            g = new WSGDamageGeometryNode;
+            syncGeometryContent(sg, g);
+            break;
+        }
+        case QSGNode::RenderNodeType: {
+            auto *backdrop = new WSGDamageBackdropNode;
+            syncGeometryContent(sg, backdrop);
+            if (auto *blit = dynamic_cast<WRenderBufferNode*>(sg)) {
+                backdrop->setRecopyExpansion(blit->damageExpansion());
+                backdrop->setName(blit->debugLabel());
+            }
+            g = backdrop;
+            break;
+        }
+        case QSGNode::OpacityNodeType: {
+            g = new WSGDamageNode();
+            // Mirror Qt's own subtree culling: below its opacity threshold the
+            // node is never preprocessed or drawn, so it must not produce
+            // damage. Blocked nodes are normally filtered out before they get
+            // here (nodeWasAdded) or handled by the remove/re-add path when
+            // they cross the threshold; this keeps the damage flag in sync
+            // whenever a node is created or synced while unblocked.
+            g->setVisible(!static_cast<QSGOpacityNode*>(sg)->isSubtreeBlocked());
+            g->setName(QStringLiteral("opacity"));
+            return g;
+        }
+        case QSGNode::ClipNodeType: {
+            auto *clip = new WSGDamageClipNode;
+            syncClipFromQsg(sg, clip);
+            clip->setName(QStringLiteral("clip"));
+            return clip;
+        }
+        default:
+            g = new WSGDamageNode();
+            break;
+        }
+        if (g && g->name().isEmpty())
+            g->setName(QStringLiteral("qsg%1").arg(int(sg->type())));
+        return g;
+    }
+
+    void attachMatchingParent(Node *snode)
+    {
+        QSGNode *sg = snode->sgNode;
+        QSGNode *sgParent = sg->parent();
+        if (!sgParent)
+            return;
+        WSGDamageNode *gParent = damageOf(sgParent);
+        if (!gParent)
+            return;
+        WSGDamageNode *before = nullptr;
+        for (QSGNode *sibling = sg->nextSibling(); sibling; sibling = sibling->nextSibling()) {
+            if (WSGDamageNode *mapped = damageOf(sibling)) {
+                before = mapped;
+                break;
+            }
+        }
+        if (before)
+            gParent->insertChildBefore(snode->damage, before);
+        else
+            gParent->appendChild(snode->damage);
+    }
+
+    void syncNode(QSGNode *sg, WSGDamageNode *g, QSGNode::DirtyState state)
+    {
+        if (state & QSGNode::DirtyMatrix) {
+            if (auto *t = g->toTransform()) {
+                const QMatrix4x4 next = static_cast<QSGTransformNode*>(sg)->matrix();
+                if (t->matrix() != next)
+                    t->setMatrix(next);
+            }
+        }
+        if (state & QSGNode::DirtyGeometry) {
+            if (auto *clip = g->toClip())
+                syncClipFromQsg(sg, clip);
+            syncGeometryContent(sg, g);
+            if (auto *geo = g->toGeometry()) {
+                const QRectF local = geo->boundingRect();
+                if (!local.isEmpty()) {
+                    geo->markContentDirty(contentLocalFull(local));
+                    if (traceDamage() && local.width() * local.height() > 20000)
+                        WSGDamageLog::warning() << "TRACE MARK Geometry"
+                                              << "qsgType" << int(sg->type()) << "id" << g->id()
+                                              << "name" << g->name() << "local"
+                                              << local.toAlignedRect() << "state" << int(state);
+                }
+            }
+        }
+        // Unknown raster extent stores no bounds, so no content mark can cover
+        // it. Runs after the geometry sync above so the known-state is current
+        // for bound transitions; any transform/geometry/material/force change
+        // is then conservatively a full frame.
+        if (hasUnknownBounds(sg)
+            && (state & (QSGNode::DirtyMatrix | QSGNode::DirtyGeometry
+                         | QSGNode::DirtyMaterial | QSGNode::DirtyForceUpdate))) {
+            markFull();
+        }
+        if (auto *blit = dynamic_cast<WRenderBufferNode*>(sg)) {
+            if (auto *backdrop = g->toBackdrop())
+                backdrop->setRecopyExpansion(blit->damageExpansion());
+        }
+        if (state & QSGNode::DirtyOpacity) {
+            if (sg->type() == QSGNode::OpacityNodeType)
+                g->setVisible(!static_cast<QSGOpacityNode*>(sg)->isSubtreeBlocked());
+            // Updater::visitOpacityNode has not run yet: inheritedOpacity() is
+            // stale, so resync from the freshly walked ancestor product.
+            resyncOpaqueDescendants(sg, qsgFreshInheritedOpacity(sg));
+            revealSubtree(sg);
+        }
+        if ((state & QSGNode::DirtyMaterial) && g->toGeometry()) {
+            syncGeometryOpaque(sg, g, qsgFreshInheritedOpacity(sg));
+            if (WSGImageNode *image = WSGImageNode::enclosingNode(sg);
+                image && image->hasExplicitDamage()) {
+                const WPixmanRegion &region = image->damageRegion();
+                if (!region.isEmpty()) {
+                    const QRectF br = g->toGeometry()->boundingRect();
+                    const WPixmanRegion local = toContentLocal(br, region);
+                    g->toGeometry()->markContentDirty(local.native());
+                }
+            } else {
+                const QRectF local = g->toGeometry()->boundingRect();
+                if (!local.isEmpty()) {
+                    g->toGeometry()->markContentDirty(contentLocalFull(local));
+                    if (traceDamage() && local.width() * local.height() > 20000)
+                        WSGDamageLog::warning() << "TRACE MARK Material"
+                                              << "qsgType" << int(sg->type()) << "id" << g->id()
+                                              << "name" << g->name() << "local"
+                                              << local.toAlignedRect() << "state" << int(state);
+                }
+            }
+        }
+        if ((state & QSGNode::DirtyForceUpdate) && g->toGeometry()) {
+            const QRectF local = g->toGeometry()->boundingRect();
+            if (!local.isEmpty())
+                g->toGeometry()->markContentDirty(contentLocalFull(local));
+        }
+    }
+
+    void nodeWasAdded(Node *snode)
+    {
+        if (!snode || !snode->sgNode || snode->damage || !isInTrackedTree(snode->sgNode))
+            return;
+
+        QSGNode *node = snode->sgNode;
+        WSGDamageNode *g = createFor(node);
+        snode->damage = g;
+        bindElementDamage(snode);
+        const bool isRoot = !node->parent() || node == trackedRoot;
+        if (isRoot && !sceneRoot) {
+            sceneRoot = g;
+            root.reset(g);
+            tracker.setRoot(root.get());
+            if (!trackedRoot)
+                trackedRoot = node;
+            return;
+        }
+        attachMatchingParent(snode);
+    }
+
+    void nodeWasRemoved(Node *snode)
+    {
+        if (!snode)
+            return;
+        unknownBounds.remove(snode->sgNode);
+
+        WSGDamageNode *g = snode->damage;
+        if (!g)
+            return;
+
+        if (g == sceneRoot) {
+            sceneRoot = nullptr;
+            if (g->firstChild())
+                clearDamagePointers(g);
+            else {
+                snode->damage = nullptr;
+                bindElementDamage(snode);
+            }
+            tracker.setRoot(nullptr);
+            root.release();
+            if (g->parent())
+                g->parent()->removeChild(g);
+            delete g;
+            return;
+        }
+
+        snode->damage = nullptr;
+        bindElementDamage(snode);
+        if (g->parent())
+            g->parent()->removeChild(g);
+        delete g;
+    }
+
+    void addExistingSubtree(Node *snode)
+    {
+        if (!snode)
+            return;
+        nodeWasAdded(snode);
+        for (Node *child = snode->firstChild(); child; child = child->sibling())
+            addExistingSubtree(child);
+    }
+
+    void detachNodes()
+    {
+        if (!nodes)
+            return;
+        for (Node *node : std::as_const(*nodes)) {
+            node->damage = nullptr;
+            bindElementDamage(node);
+        }
+        nodes = nullptr;
+    }
+
+    void nodeChanged(Node *snode, QSGNode::DirtyState state)
+    {
+        if (!snode || !snode->sgNode || !isInTrackedTree(snode->sgNode))
+            return;
+        if (snode->damage)
+            syncNode(snode->sgNode, snode->damage, state);
+    }
+
+    void revealSubtree(QSGNode *node)
+    {
+        if (!node || !isInTrackedTree(node))
+            return;
+        if (hasUnknownBounds(node)) {
+            markFull();
+            return;
+        }
+        WSGDamageNode *g = damageOf(node);
+        if (!g)
+            return;
+        if (auto *geo = g->toGeometry()) {
+            const QRectF local = geo->boundingRect();
+            if (!local.isEmpty())
+                geo->markContentDirty(contentLocalFull(local));
+        }
+        for (QSGNode *child = node->firstChild(); child; child = child->nextSibling())
+            revealSubtree(child);
+    }
+
+    void markFull()
+    {
+        renderRegion = WDamageRegion(true);
+        flush = WDamageRegion(true);
+        // Sticky: the next setDamage() is built from the viewport's damage and
+        // would overwrite these regions. Also mark every registered viewport
+        // full so the next inspection actually schedules that frame.
+        fullRequested = true;
+        ++backdropSceneRevision;
+        tracker.markViewportsFull();
+    }
+
+    // Overlay extra for this frame's draw only. Must not touch flush:
+    // writing highlight/full back to wlr_damage_ring makes the next
+    // swapchain slot whole-buffer dirty and coversOutput forever.
+    void setFlushFull()
+    {
+        renderRegion = WDamageRegion(true);
+    }
+
+    static bool traceDamage()
+    {
+        static const bool on = qEnvironmentVariableIntValue("WAYLIB_TRACE_DAMAGE") != 0;
+        return on;
+    }
+
+    void setTrackedRoot(QSGNode *r)
+    {
+        trackedRoot = r;
+    }
+
+    const WDamageRegion &lastRenderRegion() const
+    {
+        return renderRegion;
+    }
+
+    const WDamageRegion &lastFlushRegion() const
+    {
+        return flush;
+    }
+
+    const WPixmanRegion &pendingRegion() const
+    {
+        return renderRegion.region;
+    }
+
+    void setDamage(WDamageRegion f, WDamageRegion r, const QRect &outRect)
+    {
+        // Both arguments are dead after this call; swap instead of copying the
+        // pixman regions (a copy assignment allocates and copies every rect).
+        std::swap(flush, f);
+        std::swap(renderRegion, r);
+        outputRect = outRect;
+    }
+};
+
+void Renderer::createDamageTree()
+{
+    if (m_damageTree)
+        return;
+
+    auto damageTree = std::make_unique<DamageTree>();
+    damageTree->nodes = &m_nodes;
+
+    QSGNode *trackedRoot = m_damageTrackedRoot;
+    if (!trackedRoot || !m_nodes.contains(trackedRoot))
+        trackedRoot = rootNode();
+    m_damageTrackedRoot = trackedRoot;
+    damageTree->setTrackedRoot(trackedRoot);
+    if (Node *shadowRoot = m_nodes.value(trackedRoot))
+        damageTree->addExistingSubtree(shadowRoot);
+
+    damageTree->markFull();
+    damageTree->modeSwitchFull = true;
+    m_damageTree = std::move(damageTree);
+}
+
+void Renderer::destroyDamageTree()
+{
+    if (!m_damageTree)
+        return;
+
+    m_damageTree->detachNodes();
+    m_damageTree.reset();
+}
+
 Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMode renderMode)
     : QSGRenderer(ctx)
     , m_context(ctx)
@@ -1049,6 +2033,10 @@ Renderer::Renderer(QSGDefaultRenderContext *ctx, QSGRendererInterface::RenderMod
         qDebug("Batch thresholds: nodes: %d vertices: %d srb pool: %d buffer pool: %d",
                m_batchNodeThreshold, m_batchVertexThreshold, m_srbPoolThreshold, m_bufferPoolSizeLimit);
     }
+
+    m_damageMode = defaultDamageMode();
+    if (m_damageMode != DamageMode::Off)
+        createDamageTree();
 }
 
 static void qsg_wipeBuffer(Buffer *buffer)
@@ -1074,6 +2062,7 @@ static void qsg_wipeBatch(Batch *batch)
 
 Renderer::~Renderer()
 {
+    destroyDamageTree();
     if (m_rhi) {
         // Clean up batches and buffers
         for (int i = 0; i < m_opaqueBatches.size(); ++i)
@@ -1123,6 +2112,7 @@ void Renderer::destroyGraphicsResources()
 
     qDeleteAll(m_samplers);
     m_stencilClipCommon.reset();
+    m_damageClear.reset();
     delete m_dummyTexture;
     m_visualizer->releaseResources();
 }
@@ -1381,15 +2371,21 @@ void Renderer::nodeWasAdded(QSGNode *node, Node *shadowParent)
 
     Node *snode = m_nodeAllocator.allocate();
     snode->sgNode = node;
+    snode->localRectFn = localRectFnFor(node);
     m_nodes.insert(node, snode);
     if (shadowParent)
         shadowParent->append(snode);
 
+    if (m_damageTree)
+        m_damageTree->nodeWasAdded(snode);
+
     if (node->type() == QSGNode::GeometryNodeType) {
         snode->data = m_elementAllocator.allocate();
-        snode->element()->setNode(static_cast<QSGGeometryNode *>(node));
+        snode->element()->setNode(static_cast<QSGGeometryNode*>(node));
+        snode->element()->damage = snode->damage;
 
     } else if (node->type() == QSGNode::ClipNodeType) {
+        ++m_clipNodeCount;
         snode->data = new ClipBatchRootInfo;
         m_rebuild |= FullRebuild;
 
@@ -1397,6 +2393,7 @@ void Renderer::nodeWasAdded(QSGNode *node, Node *shadowParent)
         QSGRenderNode *rn = static_cast<QSGRenderNode *>(node);
         RenderNodeElement *e = new RenderNodeElement(rn);
         snode->data = e;
+        e->damage = snode->damage;
         Q_ASSERT(!m_renderNodeElements.contains(rn));
         m_renderNodeElements.insert(e->renderNode, e);
         if (!rn->flags().testFlag(QSGRenderNode::DepthAwareRendering))
@@ -1424,6 +2421,9 @@ void Renderer::nodeWasRemoved(Node *node)
         }
     }
 
+    if (m_damageTree)
+        m_damageTree->nodeWasRemoved(node);
+
     if (node->type() == QSGNode::GeometryNodeType) {
         Element *e = node->element();
         if (e) {
@@ -1442,6 +2442,7 @@ void Renderer::nodeWasRemoved(Node *node)
         }
 
     } else if (node->type() == QSGNode::ClipNodeType) {
+        --m_clipNodeCount;
         removeBatchRootFromParent(node);
         delete node->clipInfo();
         m_rebuild |= FullRebuild;
@@ -1493,12 +2494,300 @@ void Renderer::turnNodeIntoBatchRoot(Node *node)
     }
 
     SHADOWNODE_TRAVERSE(node)
-            nodeChangedBatchRoot(child, node);
+    nodeChangedBatchRoot(child, node);
 }
 
+const WDamageRegion &Renderer::lastRenderRegion() const
+{
+    if (!tracksDamage()) {
+        static const WDamageRegion s_full(true);
+        return s_full;
+    }
+    return m_damageTree->lastRenderRegion();
+}
+
+const WDamageRegion &Renderer::lastFlushRegion() const
+{
+    if (!tracksDamage()) {
+        static const WDamageRegion s_full(true);
+        return s_full;
+    }
+    return m_damageTree->lastFlushRegion();
+}
+
+bool Renderer::isBackdropRenderNode(const QSGRenderNode *node) const
+{
+    if (!m_damageTree)
+        return false;
+    auto *damage = m_damageTree->damageOf(node);
+    return damage && damage->toBackdrop();
+}
+
+Renderer::BackdropRevision Renderer::backdropRevision(const QSGRenderNode *node,
+                                                      const QRect &sampleScissor) const
+{
+    if (!clipsDrawToDamage() || !isCompositorOutputPass()
+        || !m_damageTree->unknownBounds.isEmpty() || !m_nestedScissors.isEmpty()
+        || !viewportRect().contains(sampleScissor))
+        return {};
+    auto *damage = m_damageTree->damageOf(node);
+    auto *backdrop = damage ? damage->toBackdrop() : nullptr;
+    if (!backdrop || backdrop->isWorldDataDirty())
+        return {};
+    // A scissored redraw can omit part of the sample under opaque foreground.
+    // Such a copy can contain old canvas pixels and must not outlive this pass.
+    if (m_damageTree->scissorEnabled) {
+        WPixmanRegion missing(sampleScissor);
+        for (const QRect &scissor : m_damageTree->nativeScissors)
+            missing -= scissor;
+        if (!missing.isEmpty())
+            return {};
+    }
+    return { backdrop->id(), backdrop->sampleRevision(), m_damageTree->backdropSceneRevision };
+}
+
+WSGDamageTracker *Renderer::damageTracker() const
+{
+    return m_damageTree ? &m_damageTree->tracker : nullptr;
+}
+
+void Renderer::setDamage(WDamageRegion flush,
+                         WDamageRegion renderRegion,
+                         const QRect &targetSceneRect)
+{
+    if (!m_damageTree)
+        return;
+    // Consume a pending mode-switch full here (not in the caller): a switch
+    // between commit() and setDamage() would otherwise be overwritten unseen.
+    // One-shot: cleared unconditionally so a stored full can never self-latch.
+    const bool switchFull = m_damageTree->modeSwitchFull;
+    m_damageTree->modeSwitchFull = false;
+    // markFull() requests from the previous frame are consumed here as well;
+    // they must survive this call, which otherwise replaces both regions with
+    // the viewport's damage.
+    const bool fullRequested = m_damageTree->fullRequested;
+    m_damageTree->fullRequested = false;
+    const QRect effectiveTargetSceneRect =
+        targetSceneRect.isEmpty() ? deviceRect() : targetSceneRect;
+    if (switchFull || fullRequested) {
+        m_damageTree->setDamage(WDamageRegion(true), WDamageRegion(true),
+                                effectiveTargetSceneRect);
+        return;
+    }
+
+    m_damageTree->setDamage(std::move(flush), std::move(renderRegion),
+                            effectiveTargetSceneRect);
+
+    // renderRegion = scene + bufferAgeSceneDamage + visibleBackdropRegion. The first
+    // two are built by the caller; the third is added here: a backdrop blit
+    // copies its whole sample region out of the framebuffer, so any redraw
+    // inside one has to cover the whole sample, or a partial repaint leaves the
+    // previous frame in the rest of it and the effect samples that stale
+    // content. This is drawing work only, so it widens the render region and
+    // never the flush region.
+    if (m_damageTree->renderRegion.isFull)
+        return;
+    const QList<QRect> &samples = m_damageTree->tracker.visibleBackdropSamples();
+    if (samples.isEmpty())
+        return;
+    WPixmanRegion renderRedraw = m_damageTree->renderRegion.region;
+    const WPixmanRegion visibleBackdropRegion =
+        redrawRegionForBackdropSamples(renderRedraw, samples) - renderRedraw;
+    if (visibleBackdropRegion.isEmpty())
+        return;
+    renderRedraw += visibleBackdropRegion;
+    if (Q_UNLIKELY(WSGDamageLog::debugEnabled())) {
+        WSGDamageLog::debug() << "backdrop widening:" << samples.size() << "samples,"
+                              << WSGDamageLog::describe(m_damageTree->renderRegion.region, false)
+                              << "->" << WSGDamageLog::describe(renderRedraw, false);
+    }
+    m_damageTree->renderRegion = WDamageRegion(std::move(renderRedraw), false);
+}
+
+void Renderer::setDamageScissorTarget(QRhiRenderTarget *rt)
+{
+    if (m_damageTree)
+        m_damageTree->scissorTarget = rt;
+}
+
+bool Renderer::isCompositorOutputPass() const
+{
+    // Off mode has no damage-pass filtering; render every blitter normally.
+    if (!m_damageTree)
+        return true;
+    return m_damageTree->scissorTarget
+        && renderTarget().rt == m_damageTree->scissorTarget;
+}
+
+namespace {
+struct DamageTrackingState
+{
+    bool enabled = true;
+};
+}
+
+Q_GLOBAL_STATIC(DamageTrackingState, damageTrackingState)
+
+void Renderer::setDamageTrackingEnabled(bool enabled)
+{
+    damageTrackingState()->enabled = enabled;
+}
+
+bool Renderer::damageTrackingEnabled()
+{
+    return damageTrackingState()->enabled;
+}
+
+Renderer::DamageMode Renderer::defaultDamageMode()
+{
+    const QByteArray env = qgetenv("WAYLIB_DAMAGE");
+    if (env.isEmpty())
+        return damageTrackingEnabled() ? DamageMode::Full : DamageMode::Off;
+
+    static const DamageMode parsed = []() {
+        const QByteArray raw = qgetenv("WAYLIB_DAMAGE");
+        const QByteArray v = raw.trimmed().toLower();
+        if (v == "0" || v == "off" || v == "false" || v == "no" || v == "none") {
+            qCInfo(lcWlRenderer) << "WAYLIB_DAMAGE=" << raw.constData()
+                                 << "(off: no tracker, present whole buffer)";
+            return DamageMode::Off;
+        }
+        if (v == "commit" || v == "output" || v == "present" || v == "report") {
+            qCInfo(lcWlRenderer) << "WAYLIB_DAMAGE=" << raw.constData()
+                                 << "(commit: track and report, draw fullscreen)";
+            return DamageMode::Commit;
+        }
+        if (v == "1" || v == "on" || v == "true" || v == "yes" || v == "full" || v == "manage")
+            return DamageMode::Full;
+        qCWarning(lcWlRenderer) << "Unknown WAYLIB_DAMAGE=" << raw.constData() << ", using full";
+        return DamageMode::Full;
+    }();
+    return parsed;
+}
+
+void Renderer::setNestedScissors(const QVector<QRect> &scissors)
+{
+    m_nestedScissors = scissors;
+    m_nestedScissors.removeIf([](const QRect &r) { return r.isEmpty(); });
+}
+
+void Renderer::setDamageMode(DamageMode mode)
+{
+    if (m_damageMode == mode)
+        return;
+    m_damageMode = mode;
+    if (mode == DamageMode::Off) {
+        destroyDamageTree();
+        // The clear pass only exists for damage tracking; drop its pipeline and
+        // buffers so disabling the feature releases the GPU resources.
+        m_damageClear.reset();
+    } else if (!m_damageTree) {
+        createDamageTree();
+    } else {
+        m_damageTree->markFull();
+        m_damageTree->modeSwitchFull = true;
+    }
+    qCDebug(lcWlRenderer) << "damage mode"
+                          << (mode == DamageMode::Off          ? "off"
+                                  : mode == DamageMode::Commit ? "commit"
+                                                               : "full")
+                          << "for renderer" << this;
+}
+
+static bool textureRenderTargetPreservesColor(QRhiRenderTarget *rt)
+{
+    if (!rt || rt->resourceType() != QRhiResource::TextureRenderTarget)
+        return false;
+    return static_cast<QRhiTextureRenderTarget*>(rt)->flags().testFlag(
+        QRhiTextureRenderTarget::PreserveColorContents);
+}
+
+static QRect sceneRectToNativeScissorImpl(const QMatrix4x4 &projectionWithNativeNDC,
+                                          const QRect &viewportRect, const QRectF &bbox)
+{
+    if (bbox.isEmpty())
+        return { };
+
+    const QMatrix4x4 &m = projectionWithNativeNDC;
+    // Same mapping as updateClipState(): only axis-aligned (or 90°) orthographic.
+    if (!qFuzzyIsNull(m(3, 0)) || !qFuzzyIsNull(m(3, 1)))
+        return { };
+
+    const bool noRotate = qFuzzyIsNull(m(0, 1)) && qFuzzyIsNull(m(1, 0));
+    const bool isRotate90 = qFuzzyIsNull(m(0, 0)) && qFuzzyIsNull(m(1, 1));
+    if (!noRotate && !isRotate90)
+        return { };
+
+    const qreal invW = qFuzzyIsNull(m(3, 3)) ? 1.0 : 1.0 / m(3, 3);
+    qreal fx1, fy1, fx2, fy2;
+    if (noRotate) {
+        fx1 = (bbox.left() * m(0, 0) + m(0, 3)) * invW;
+        fy1 = (bbox.bottom() * m(1, 1) + m(1, 3)) * invW;
+        fx2 = (bbox.right() * m(0, 0) + m(0, 3)) * invW;
+        fy2 = (bbox.top() * m(1, 1) + m(1, 3)) * invW;
+    } else {
+        fx1 = (bbox.bottom() * m(0, 1) + m(0, 3)) * invW;
+        fy1 = (bbox.left() * m(1, 0) + m(1, 3)) * invW;
+        fx2 = (bbox.top() * m(0, 1) + m(0, 3)) * invW;
+        fy2 = (bbox.right() * m(1, 0) + m(1, 3)) * invW;
+    }
+
+    if (fx1 > fx2)
+        qSwap(fx1, fx2);
+    if (fy1 > fy2)
+        qSwap(fy1, fy2);
+
+    // Outward rounding: a 1px pad would draw the pass outside the damage it
+    // was culled for, leaving the underlying blitter unrepainted there.
+    // @p viewportRect is where the projection lands in the target, so it
+    // contributes both the scale and the origin.
+    const qint32 ix1 = viewportRect.x() + qFloor((fx1 + 1) * viewportRect.width() * qreal(0.5));
+    const qint32 iy1 = viewportRect.y() + qFloor((fy1 + 1) * viewportRect.height() * qreal(0.5));
+    const qint32 ix2 = viewportRect.x() + qCeil((fx2 + 1) * viewportRect.width() * qreal(0.5));
+    const qint32 iy2 = viewportRect.y() + qCeil((fy2 + 1) * viewportRect.height() * qreal(0.5));
+    QRect native(ix1, iy1, ix2 - ix1, iy2 - iy1);
+    return native.intersected(viewportRect);
+}
+
+QRect Renderer::sceneRectToNativeScissor(const QRectF &bbox) const
+{
+    return sceneRectToNativeScissorImpl(projectionMatrixWithNativeNDC(0),
+                                        viewportRect(), bbox);
+}
+
+// Same cap as wlr_damage_ring: too many rects collapse to extents.
+static constexpr int kMaxDamageScissorRects = 20;
+
+void Renderer::logFlushRegion()
+{
+    if (!m_damageTree)
+        return;
+    // Nested QSGLayer / extra-QRhi content that reuses this Renderer must
+    // not clip its draw to the output pass's scene-space scissors.
+    if (m_damageTree->scissorTarget
+        && renderTarget().rt != m_damageTree->scissorTarget)
+        return;
+    if (Q_UNLIKELY(WSGDamageLog::debugEnabled())) {
+        const QString region = WSGDamageLog::describe(lastRenderRegion().region,
+                                                      lastRenderRegion().isFull);
+        WSGDamageLog::debug() << "flush compositor dirty to damage ring:" << region;
+    }
+}
 
 void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
 {
+    // Pin the output scene root. Nested QSGLayer / blitter content
+    // setRootNode() on a reused renderer must not retarget the tracker to
+    // an offscreen WRenderBufferNode tree.
+    if (m_damageTree) {
+        if (QSGNode *root = rootNode()) {
+            if (!m_damageTrackedRoot)
+                m_damageTrackedRoot = root;
+            m_damageTree->setTrackedRoot(m_damageTrackedRoot);
+        }
+        if (m_damageTree->scissorTarget)
+            WSGDamageLog::beginOutputFrame("scene graph dirty (sync)");
+    }
 #ifndef QT_NO_DEBUG_OUTPUT
     if (Q_UNLIKELY(debug_change())) {
         QDebug debug = qDebug();
@@ -1543,6 +2832,10 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
             Q_ASSERT(m_nodes.value(node) == 0);
         } else if (!blocked && !sn) {
             nodeChanged(node, QSGNode::DirtyNodeAdded);
+        } else if (!blocked && sn && tracksDamage()) {
+            // hideSource unhide: already in the shadow tree, so Added did
+            // not run. Recopy descendant blitters.
+            m_damageTree->revealSubtree(node);
         }
         return;
     }
@@ -1558,8 +2851,11 @@ void Renderer::nodeChanged(QSGNode *node, QSGNode::DirtyState state)
             nodeWasAdded(node, m_nodes.value(node->parent()));
     }
 
-    // Mark this node dirty in the shadow tree.
     Node *shadowNode = m_nodes.value(node);
+    if (m_damageTree && !(state & QSGNode::DirtyNodeRemoved) && shadowNode)
+        m_damageTree->nodeChanged(shadowNode, state);
+
+    // Mark this node dirty in the shadow tree.
 
     // Blocked subtrees won't have shadow nodes, so we can safely abort
     // here..
@@ -1698,10 +2994,15 @@ void Renderer::buildRenderLists(QSGNode *node)
                     buildRenderLists(child);
             m_nextRenderOrder = info->lastOrder + 1;
         } else {
-            int currentOrder = m_nextRenderOrder;
+            const int currentOrder = m_nextRenderOrder;
+            const int first = m_opaqueRenderList.size() + m_alphaRenderList.size();
             QSGNODE_TRAVERSE(node)
                 buildRenderLists(child);
-            int padding = qMax((m_nextRenderOrder - currentOrder) >> 2, m_minimumOrderPadding);
+            // Reserve space for actual draws, not for padding already reserved
+            // by nested roots. Compounding that padding at every clip loses
+            // depth precision and eventually overflows the order counter.
+            const int count = m_opaqueRenderList.size() + m_alphaRenderList.size() - first;
+            const int padding = qMax(count / 4, m_minimumOrderPadding);
             info->firstOrder = currentOrder;
             info->availableOrders = padding;
             info->lastOrder = m_nextRenderOrder + padding;
@@ -2483,6 +3784,12 @@ void Renderer::uploadBatch(Batch *b)
 
     unmap(&b->vbo);
     unmap(&b->ibo, true);
+    if (!b->vbo.buf || (ibufferSize && !b->ibo.buf)) {
+        // Do not cache an incomplete upload. The retry may have no new
+        // geometry change to set needsUpload again.
+        passStatus().valid = false;
+        return;
+    }
 
     if (Q_UNLIKELY(debug_upload() || debug_pools()))
         qDebug() << "  --- vertex/index buffers unmapped, batch upload completed... vbo pool size" << m_vboPoolCost << "ibo pool size" << m_iboPoolCost;
@@ -2495,11 +3802,17 @@ void Renderer::uploadBatch(Batch *b)
 
 void Renderer::applyClipStateToGraphicsState()
 {
-    m_gstate.usesScissor = (m_currentClipState.type & ClipState::ScissorClip);
+    m_gstate.usesScissor = (m_damageTree && m_damageTree->scissorEnabled)
+        || (m_currentClipState.type & ClipState::ScissorClip)
+        || !m_nestedScissors.isEmpty();
     m_gstate.stencilTest = (m_currentClipState.type & ClipState::StencilClip);
 }
 
-QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, bool firstStencilClipInBatch)
+// An 8-bit stencil attachment cannot encode more than 255 nested masks.
+// At 0xfe the intersection can be reduced to 1 with a single INVERT.
+static constexpr int CompactStencilRef = 0xfe;
+
+QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, StencilOp op)
 {
     QRhiGraphicsPipeline *ps = m_rhi->newGraphicsPipeline();
     ps->setFlags(QRhiGraphicsPipeline::UsesStencilRef);
@@ -2509,7 +3822,11 @@ QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, bool fi
     ps->setSampleCount(renderTarget().rt->sampleCount());
     ps->setStencilTest(true);
     QRhiGraphicsPipeline::StencilOpState stencilOp;
-    if (firstStencilClipInBatch) {
+    if (op == StencilOp::Compact) {
+        stencilOp.compareOp = QRhiGraphicsPipeline::Equal;
+        stencilOp.failOp = QRhiGraphicsPipeline::StencilZero;
+        stencilOp.passOp = QRhiGraphicsPipeline::Invert;
+    } else if (op != StencilOp::Intersect) {
         stencilOp.compareOp = QRhiGraphicsPipeline::Always;
         stencilOp.failOp = QRhiGraphicsPipeline::Keep;
         stencilOp.depthFailOp = QRhiGraphicsPipeline::Keep;
@@ -2523,13 +3840,21 @@ QRhiGraphicsPipeline *Renderer::buildStencilPipeline(const Batch *batch, bool fi
     ps->setStencilFront(stencilOp);
     ps->setStencilBack(stencilOp);
 
-    ps->setTopology(m_stencilClipCommon.topology);
+    if (op == StencilOp::Clear || op == StencilOp::Compact) {
+        QRhiVertexInputLayout layout;
+        layout.setBindings({QRhiVertexInputBinding(2 * sizeof(float))});
+        layout.setAttributes({QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute::Float2, 0)});
+        ps->setVertexInputLayout(layout);
+        ps->setTopology(QRhiGraphicsPipeline::Triangles);
+    } else {
+        ps->setVertexInputLayout(m_stencilClipCommon.inputLayout);
+        ps->setTopology(m_stencilClipCommon.topology);
+    }
 
     ps->setMultiViewCount(renderTarget().multiViewCount);
 
     ps->setShaderStages({ QRhiShaderStage(QRhiShaderStage::Vertex, m_stencilClipCommon.vs),
                           QRhiShaderStage(QRhiShaderStage::Fragment, m_stencilClipCommon.fs) });
-    ps->setVertexInputLayout(m_stencilClipCommon.inputLayout);
     ps->setShaderResourceBindings(batch->stencilClipState.srb); // use something, it just needs to be layout-compatible
     ps->setRenderPassDescriptor(renderTarget().rpDesc);
 
@@ -2549,11 +3874,10 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
     // the prepare steps, m_currentClipState is used. It should not be used in
     // the render steps afterwards.
 
-    // The stenciling logic is slightly different from Qt 5's direct OpenGL version
-    // as we cannot just randomly clear the stencil buffer. We now put all clip
-    // shapes into the stencil buffer for all batches in the frame. This means
-    // that the number of total clips in a scene is reduced (since the stencil
-    // value cannot exceed 255) but we do not need any clears inbetween.
+    // QRhi cannot clear just the stencil attachment mid-pass. Normally
+    // consecutive masks use distinct references. After a foreign writer or
+    // before recycling a reference, prepend a stencil-only draw to the next
+    // mask. It runs even when that batch's color is culled.
 
     Q_ASSERT(m_rhi);
     batch->stencilClipState.updateStencilBuffer = false;
@@ -2606,12 +3930,14 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
             if (fy1 > fy2)
                 qSwap(fy1, fy2);
 
-            QRect deviceRect = this->deviceRect();
+            // The projection lands in viewportRect, not the whole target: the
+            // scissor has to use its origin and size too.
+            const QRect viewport = viewportRect();
 
-            qint32 ix1 = qRound((fx1 + 1) * deviceRect.width() * qreal(0.5));
-            qint32 iy1 = qRound((fy1 + 1) * deviceRect.height() * qreal(0.5));
-            qint32 ix2 = qRound((fx2 + 1) * deviceRect.width() * qreal(0.5));
-            qint32 iy2 = qRound((fy2 + 1) * deviceRect.height() * qreal(0.5));
+            qint32 ix1 = viewport.x() + qRound((fx1 + 1) * viewport.width() * qreal(0.5));
+            qint32 iy1 = viewport.y() + qRound((fy1 + 1) * viewport.height() * qreal(0.5));
+            qint32 ix2 = viewport.x() + qRound((fx2 + 1) * viewport.width() * qreal(0.5));
+            qint32 iy2 = viewport.y() + qRound((fy2 + 1) * viewport.height() * qreal(0.5));
 
             if (!(clipType & ClipState::ScissorClip)) {
                 clipType |= ClipState::ScissorClip;
@@ -2620,9 +3946,12 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                 scissorRect &= QRect(ix1, iy1, ix2 - ix1, iy2 - iy1);
             }
         } else {
-            clipType |= ClipState::StencilClip;
-
             const QSGGeometry *g = clip->geometry();
+            if (!g) {
+                clip = clip->clipList();
+                continue;
+            }
+            clipType |= ClipState::StencilClip;
             Q_ASSERT(g->attributeCount() > 0);
 
             const int vertexByteSize = g->sizeOfVertex() * g->vertexCount();
@@ -2643,6 +3972,24 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
     }
 
     if (clipType & ClipState::StencilClip) {
+        static constexpr float triangle[] = {-1, -1, 3, -1, -1, 3};
+        const bool clear = m_currentClipState.stencilRef + stencilClipNodes.size() > 255;
+        const bool deep = stencilClipNodes.size() > 255;
+        batch->stencilClipState.clearBeforeDraw = clear;
+        if (clear) {
+            m_currentClipState.stencilRef = 0;
+            totalVSize += sizeof(triangle);
+            totalUSize += aligned(StencilClipUbufSize, m_ubufAlignment);
+        }
+        if (m_rhi->backend() == QRhi::Vulkan) {
+            // Unlike material pipelines these are shared across all targets
+            // of the renderer. A format change also changes pass compatibility.
+            const auto format = renderTarget().rpDesc->serializedFormat();
+            if (m_stencilClipCommon.renderTargetDescription != format) {
+                m_stencilClipCommon.reset();
+                m_stencilClipCommon.renderTargetDescription = format;
+            }
+        }
         bool rebuildVBuf = false;
         if (!batch->stencilClipState.vbuf) {
             batch->stencilClipState.vbuf = m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, totalVSize);
@@ -2656,6 +4003,7 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                 qWarning("Failed to build stencil clip vertex buffer");
                 delete batch->stencilClipState.vbuf;
                 batch->stencilClipState.vbuf = nullptr;
+                passStatus().valid = false;
                 return;
             }
         }
@@ -2674,6 +4022,7 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                     qWarning("Failed to build stencil clip index buffer");
                     delete batch->stencilClipState.ibuf;
                     batch->stencilClipState.ibuf = nullptr;
+                    passStatus().valid = false;
                     return;
                 }
             }
@@ -2690,8 +4039,10 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         if (rebuildUBuf) {
             if (!batch->stencilClipState.ubuf->create()) {
                 qWarning("Failed to build stencil clip uniform buffer");
-                delete batch->stencilClipState.ubuf;
-                batch->stencilClipState.ubuf = nullptr;
+                // A resized buffer may already have an SRB pointing at it.
+                // Rebuild both on retry, even if the address is recycled.
+                batch->stencilClipState.reset();
+                passStatus().valid = false;
                 return;
             }
         }
@@ -2705,6 +4056,7 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
                 qWarning("Failed to build stencil clip srb");
                 delete batch->stencilClipState.srb;
                 batch->stencilClipState.srb = nullptr;
+                passStatus().valid = false;
                 return;
             }
         }
@@ -2712,6 +4064,13 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         quint32 vOffset = 0;
         quint32 iOffset = 0;
         quint32 uOffset = 0;
+        if (clear) {
+            m_resourceUpdates->updateDynamicBuffer(batch->stencilClipState.vbuf, 0, sizeof(triangle), triangle);
+            m_resourceUpdates->updateDynamicBuffer(batch->stencilClipState.ubuf, 0, StencilClipUbufSize,
+                                                   QMatrix4x4().constData());
+            vOffset = sizeof(triangle);
+            uOffset = StencilClipUbufSize;
+        }
         for (const QSGClipNode *clip : stencilClipNodes) {
             const QSGGeometry *g = clip->geometry();
             const QSGGeometry::Attribute *a = g->attributes();
@@ -2759,6 +4118,9 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
             // then N+1, N+1, N+2, N+3, ... for the next batch,
             // and so on.
             // Note the different stencilOp for the first and the subsequent clips.
+            drawCall.compactBeforeDraw = deep && m_currentClipState.stencilRef == CompactStencilRef;
+            if (drawCall.compactBeforeDraw)
+                m_currentClipState.stencilRef = 1;
             drawCall.stencilRef = firstStencilClipInBatch ? m_currentClipState.stencilRef + 1 : m_currentClipState.stencilRef;
             m_currentClipState.stencilRef += 1;
 
@@ -2774,12 +4136,24 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
         if (!m_stencilClipCommon.fs.isValid())
             m_stencilClipCommon.fs = QSGMaterialShaderPrivate::loadShader(QLatin1String(":/qt-project.org/scenegraph/shaders_ng/stencilclip.frag.qsb"));
 
+        if (clear && !m_stencilClipCommon.clearPs)
+            m_stencilClipCommon.clearPs = buildStencilPipeline(batch, StencilOp::Clear);
+
+        if (deep && !m_stencilClipCommon.compactPs)
+            m_stencilClipCommon.compactPs = buildStencilPipeline(batch, StencilOp::Compact);
+
         if (!m_stencilClipCommon.replacePs)
-            m_stencilClipCommon.replacePs = buildStencilPipeline(batch, true);
+            m_stencilClipCommon.replacePs = buildStencilPipeline(batch, StencilOp::Replace);
 
         if (!m_stencilClipCommon.incrPs)
-            m_stencilClipCommon.incrPs = buildStencilPipeline(batch, false);
+            m_stencilClipCommon.incrPs = buildStencilPipeline(batch, StencilOp::Intersect);
 
+        if ((clear && !m_stencilClipCommon.clearPs) || (deep && !m_stencilClipCommon.compactPs)
+            || !m_stencilClipCommon.replacePs
+            || !m_stencilClipCommon.incrPs) {
+            passStatus().valid = false;
+            return;
+        }
         batch->stencilClipState.updateStencilBuffer = true;
     }
 
@@ -2790,6 +4164,20 @@ void Renderer::updateClipState(const QSGClipNode *clipList, Batch *batch)
 
     applyClipStateToGraphicsState();
     batch->clipState = m_currentClipState;
+}
+
+void Renderer::resetStencilMask(const Batch *batch, StencilOp op)
+{
+    const bool compact = op == StencilOp::Compact;
+    auto *cb = renderTarget().cb;
+    cb->setGraphicsPipeline(compact ? m_stencilClipCommon.compactPs : m_stencilClipCommon.clearPs);
+    cb->setViewport(m_pstate.viewport);
+    const QRhiCommandBuffer::DynamicOffset offset(0, 0);
+    cb->setShaderResources(batch->stencilClipState.srb, 1, &offset);
+    cb->setStencilRef(compact ? CompactStencilRef : 0);
+    const QRhiCommandBuffer::VertexInput vertices(batch->stencilClipState.vbuf, 0);
+    cb->setVertexInput(0, 1, &vertices);
+    cb->draw(3);
 }
 
 void Renderer::enqueueStencilDraw(const Batch *batch)
@@ -2803,6 +4191,9 @@ void Renderer::enqueueStencilDraw(const Batch *batch)
 
     QRhiCommandBuffer *cb = renderTarget().cb;
     const int count = batch->stencilClipState.drawCalls.size();
+    const bool clear = batch->stencilClipState.clearBeforeDraw;
+    if (clear)
+        resetStencilMask(batch, StencilOp::Clear);
     for (int i = 0; i < count; ++i) {
         const StencilClipState::StencilDrawCall &drawCall(batch->stencilClipState.drawCalls.at(i));
         QRhiShaderResourceBindings *srb = batch->stencilClipState.srb;
@@ -2810,7 +4201,10 @@ void Renderer::enqueueStencilDraw(const Batch *batch)
         if (i == 0) {
             cb->setGraphicsPipeline(m_stencilClipCommon.replacePs);
             cb->setViewport(m_pstate.viewport);
-        } else if (i == 1) {
+        } else if (i == 1 || drawCall.compactBeforeDraw) {
+            if (drawCall.compactBeforeDraw) {
+                resetStencilMask(batch, StencilOp::Compact);
+            }
             cb->setGraphicsPipeline(m_stencilClipCommon.incrPs);
             cb->setViewport(m_pstate.viewport);
         }
@@ -3053,6 +4447,8 @@ QRhiTexture *Renderer::dummyTexture()
                 img.fill(0);
                 m_resourceUpdates->uploadTexture(m_dummyTexture, img);
             }
+        } else {
+            delete std::exchange(m_dummyTexture, nullptr);
         }
     }
     return m_dummyTexture;
@@ -3162,7 +4558,16 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
 
         if (nextTex.contains(nullptr)) {
             qWarning("No QSGTexture provided from updateSampledImage(). This is wrong.");
-            continue;
+            passStatus().valid = false;
+            return;
+        }
+
+        if (m_preparingContext) {
+            for (auto *texture : std::as_const(nextTex)) {
+                auto *provider = WSGTextureProvider::providerForTexture(texture);
+                if (provider && !m_preparingContext->sampledProviders.contains(provider))
+                    m_preparingContext->sampledProviders.append(provider);
+            }
         }
 
         bool hasDirtySamplerOptions = false;
@@ -3197,7 +4602,10 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
                     if (!sampler->create()) {
                         qWarning("Failed to build sampler");
                         delete sampler;
-                        continue;
+                        // Force a new lookup for the same texture on retry.
+                        pd->textureBindingTable[binding].clear();
+                        passStatus().valid = false;
+                        return;
                     }
                     m_samplers[samplerDesc] = sampler;
                 }
@@ -3220,6 +4628,10 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
                 // valid and we still need to provide something to the shader.
                 if (!texture)
                     texture = dummyTexture();
+                if (!texture) {
+                    passStatus().valid = false;
+                    return;
+                }
 
                 QRhiSampler *sampler = pd->samplerBindingTable[binding].at(i);
 
@@ -3306,8 +4718,11 @@ void Renderer::updateMaterialDynamicData(ShaderManager::Shader *sms,
         break;
     case SrbAction::Rebake:
         e->srb->setBindings(bindings.cbegin(), bindings.cend());
-        if (!e->srb->create())
+        if (!e->srb->create()) {
             qWarning("Failed to build srb");
+            delete std::exchange(e->srb, nullptr);
+            passStatus().valid = false;
+        }
         break;
     default:
         Q_ASSERT_X(false, "updateMaterialDynamicData", "No srb action set, this cannot happen");
@@ -3345,6 +4760,13 @@ void Renderer::updateMaterialStaticData(ShaderManager::Shader *sms,
 bool Renderer::prepareRenderMergedBatch(Batch *batch, PreparedRenderBatch *renderBatch)
 {
     if (batch->vertexCount == 0 || batch->indexCount == 0)
+        return false;
+
+    // Cull with the same region the damage clear and the draw scissor use.
+    // The previous visibility-based check (isCulled) could skip a batch whose
+    // pixels lie inside the clear/scissor region, leaving the clear color or
+    // the layer behind it where the batch content belongs.
+    if (isCompositorOutputPass() && clipsDrawToDamage() && !batchIntersectsDamage(batch))
         return false;
 
     Element *e = batch->first;
@@ -3441,7 +4863,7 @@ bool Renderer::prepareRenderMergedBatch(Batch *batch, PreparedRenderBatch *rende
     updateMaterialStaticData(sms, renderState, material, batch, &pendingGStatePop);
 
     char *directUpdatePtr = nullptr;
-    if (batch->ubuf->nativeBuffer().slotCount == 0)
+    if (batch->ubuf && batch->ubuf->nativeBuffer().slotCount == 0)
         directUpdatePtr = batch->ubuf->beginFullDynamicBufferUpdateForCurrentFrame();
 
     updateMaterialDynamicData(sms, renderState, material, batch, e, 0, ubufSize, directUpdatePtr);
@@ -3452,7 +4874,7 @@ bool Renderer::prepareRenderMergedBatch(Batch *batch, PreparedRenderBatch *rende
     m_gstate.drawMode = QSGGeometry::DrawingMode(g->drawingMode());
     m_gstate.lineWidth = g->lineWidth();
 
-    const bool hasPipeline = ensurePipelineState(e, sms);
+    const bool hasPipeline = passStatus().valid && ensurePipelineState(e, sms);
 
     if (pendingGStatePop)
         m_gstate = m_gstateStack.pop();
@@ -3502,7 +4924,7 @@ void Renderer::checkLineWidth(QSGGeometry *g)
     }
 }
 
-static void runNodeDrawCallbacks(const Batch *batch)
+void Renderer::runNodeDrawCallbacks(const Batch *batch)
 {
     for (Element *e = batch->first; e; e = e->nextInBatch) {
         if (!e->drawCallbackNode)
@@ -3519,6 +4941,8 @@ void Renderer::renderMergedBatch(PreparedRenderBatch *renderBatch, bool depthPos
 {
     const Batch *batch = renderBatch->batch;
     if (!batch->vbo.buf || !batch->ibo.buf)
+        return;
+    if (!batchIntersectsDamage(batch))
         return;
 
     Element *e = batch->first;
@@ -3541,7 +4965,9 @@ void Renderer::renderMergedBatch(PreparedRenderBatch *renderBatch, bool depthPos
         cb->setVertexInput(VERTEX_BUFFER_BINDING, useDepthBuffer() ? 2 : 1, vbufBindings,
                            batch->ibo.buf, draw.indices,
                            m_uint32IndexForRhi ? QRhiCommandBuffer::IndexUInt32 : QRhiCommandBuffer::IndexUInt16);
-        cb->drawIndexed(draw.indexCount);
+        drawWithDamageScissors(cb, batch, [&] {
+            cb->drawIndexed(draw.indexCount);
+        });
     }
 
     if (!depthPostPass && batch->hasDrawCallbacks)
@@ -3551,6 +4977,13 @@ void Renderer::renderMergedBatch(PreparedRenderBatch *renderBatch, bool depthPos
 bool Renderer::prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *renderBatch)
 {
     if (batch->vertexCount == 0)
+        return false;
+
+    // Cull with the same region the damage clear and the draw scissor use.
+    // The previous visibility-based check (isCulled) could skip a batch whose
+    // pixels lie inside the clear/scissor region, leaving the clear color or
+    // the layer behind it where the batch content belongs.
+    if (isCompositorOutputPass() && clipsDrawToDamage() && !batchIntersectsDamage(batch))
         return false;
 
     Element *e = batch->first;
@@ -3647,7 +5080,7 @@ bool Renderer::prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *ren
     e = batch->first;
 
     char *directUpdatePtr = nullptr;
-    if (batch->ubuf->nativeBuffer().slotCount == 0)
+    if (batch->ubuf && batch->ubuf->nativeBuffer().slotCount == 0)
         directUpdatePtr = batch->ubuf->beginFullDynamicBufferUpdateForCurrentFrame();
 
     while (e) {
@@ -3685,7 +5118,9 @@ bool Renderer::prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *ren
         // since everything else is the same for all elements in the batch.
         // (except if the material modified blend state)
         if (!ps || m_gstate.drawMode != prevDrawMode || m_gstate.lineWidth != prevLineWidth || pendingGStatePop) {
-            if (!ensurePipelineState(e, sms)) {
+            if (!passStatus().valid || !ensurePipelineState(e, sms)) {
+                if (directUpdatePtr)
+                    batch->ubuf->endFullDynamicBufferUpdateForCurrentFrame();
                 if (pendingGStatePop)
                     m_gstate = m_gstateStack.pop();
                 return false;
@@ -3733,6 +5168,8 @@ void Renderer::renderUnmergedBatch(PreparedRenderBatch *renderBatch, bool depthP
     const Batch *batch = renderBatch->batch;
     if (!batch->vbo.buf)
         return;
+    if (!batchIntersectsDamage(batch))
+        return;
 
     Element *e = batch->first;
 
@@ -3751,18 +5188,20 @@ void Renderer::renderUnmergedBatch(PreparedRenderBatch *renderBatch, bool depthP
         setGraphicsPipeline(cb, batch, e, depthPostPass);
 
         const QRhiCommandBuffer::VertexInput vbufBinding(batch->vbo.buf, vOffset);
-        if (g->indexCount()) {
-            if (batch->ibo.buf) {
+        drawWithDamageScissors(cb, batch, [&] {
+            if (g->indexCount()) {
+                if (batch->ibo.buf) {
                 cb->setVertexInput(VERTEX_BUFFER_BINDING, 1, &vbufBinding,
                                    batch->ibo.buf, iOffset,
                                    effectiveIndexSize == sizeof(quint32) ? QRhiCommandBuffer::IndexUInt32
-                                                                         : QRhiCommandBuffer::IndexUInt16);
-                cb->drawIndexed(g->indexCount());
+                                           : QRhiCommandBuffer::IndexUInt16);
+                    cb->drawIndexed(g->indexCount());
+                }
+            } else {
+                cb->setVertexInput(VERTEX_BUFFER_BINDING, 1, &vbufBinding);
+                cb->draw(g->vertexCount());
             }
-        } else {
-            cb->setVertexInput(VERTEX_BUFFER_BINDING, 1, &vbufBinding);
-            cb->draw(g->vertexCount());
-        }
+        });
 
         vOffset += g->sizeOfVertex() * g->vertexCount();
         iOffset += g->indexCount() * effectiveIndexSize;
@@ -3780,10 +5219,10 @@ void Renderer::setViewportAndScissors(QRhiCommandBuffer *cb, const Batch *batch)
         m_pstate.viewportSet = true;
         cb->setViewport(m_pstate.viewport);
     }
-    if (batch->clipState.type & ClipState::ScissorClip) {
-        m_pstate.scissorSet = true;
-        cb->setScissor(batch->clipState.scissor);
-    } else {
+
+    const bool needScissor = (m_damageTree && m_damageTree->scissorEnabled)
+        || (batch->clipState.type & ClipState::ScissorClip);
+    if (!needScissor) {
         // Regardless of the ps not using scissor, the scissor may need to be
         // reset, depending on the backend. So set the viewport again, which in
         // turn also sets the scissor on backends where a scissor rect is
@@ -3792,15 +5231,149 @@ void Renderer::setViewportAndScissors(QRhiCommandBuffer *cb, const Batch *batch)
             m_pstate.scissorSet = false;
             cb->setViewport(m_pstate.viewport);
         }
+        clearGlScissorForNoScissorBatch();
+        return;
     }
+
+    QVarLengthArray<QRect, kMaxDamageScissorRects> rects;
+    collectScissorRectsForBatch(batch, &rects);
+    QRect cover;
+    for (const QRect &r : std::as_const(rects))
+        cover = cover.united(r);
+    if (cover.width() <= 0 || cover.height() <= 0)
+        cover = this->deviceRect();
+    m_pstate.scissorSet = true;
+    cb->setScissor(QRhiScissor(cover.x(), cover.y(), cover.width(), cover.height()));
 }
 
+void Renderer::collectScissorRectsForBatch(const Batch *batch,
+                                           QVarLengthArray<QRect, 20> *out) const
+{
+    out->clear();
+    QRect clipRect;
+    const bool hasClip = batch && (batch->clipState.type & ClipState::ScissorClip);
+    if (hasClip) {
+        const auto s = batch->clipState.scissor.scissor();
+        clipRect = QRect(s[0], s[1], s[2], s[3]);
+    }
+
+    if (m_damageTree && m_damageTree->scissorEnabled
+        && !m_damageTree->nativeScissors.isEmpty()) {
+        for (const QRect &r : std::as_const(m_damageTree->nativeScissors)) {
+            const QRect s = hasClip ? r.intersected(clipRect) : r;
+            if (s.width() > 0 && s.height() > 0)
+                out->append(s);
+        }
+        return;
+    }
+    if (hasClip && clipRect.width() > 0 && clipRect.height() > 0)
+        out->append(clipRect);
+}
+
+bool Renderer::batchIntersectsDamage(const Batch *batch) const
+{
+    if (!m_damageTree)
+        return true;
+    const bool clippedToDamage = m_damageTree->scissorEnabled;
+    if (clippedToDamage && m_damageTree->sceneScissors.isEmpty())
+        return false;
+    for (Element *el = batch->first; el; el = el->nextInBatch) {
+        if (!el->damage)
+            return true;
+        // Unknown raster extent stores no world bounds; an empty rect would
+        // intersect nothing and wrongly skip the batch in Full mode.
+        const QSGNode *sg = el->isRenderNode
+            ? static_cast<const QSGNode*>(static_cast<const RenderNodeElement*>(el)->renderNode)
+            : static_cast<const QSGNode*>(el->node);
+        if (sg && m_damageTree->hasUnknownBounds(sg))
+            return true;
+        // Out-of-world nodes have invalid world data: keep the batch instead
+        // of consuming stale bounds (same conservative rule as isCulled()).
+        if (el->damage->isWorldDataDirty())
+            return true;
+        if (clippedToDamage) {
+            const QRect bounds = el->damage->worldBounds();
+            if (bounds.isEmpty())
+                return true;
+            if (!m_damageTree->sceneScissors.intersects(bounds))
+                continue;
+        }
+        // A node fully covered by front opaque content has no on-screen
+        // pixels; do not paint it over that content merely because its raw
+        // bounds intersect the render damage. The visible region already has
+        // front opaque removed. Do not intersect it with the damage scissor:
+        // the buffer-age scissor can be rotated or clipped by the viewport,
+        // and intersecting there dropped edge pixels of visible content.
+        WPixmanRegion visible(el->damage->worldVisibleRegion());
+        if (visible.isEmpty())
+            continue;
+        return true;
+    }
+    return false;
+}
+
+template<typename DrawFn>
+void Renderer::drawWithDamageScissors(QRhiCommandBuffer *cb, const Batch *batch, DrawFn &&draw)
+{
+    if (!m_pstate.viewportSet) {
+        m_pstate.viewportSet = true;
+        cb->setViewport(m_pstate.viewport);
+    }
+
+    const bool needScissor = (m_damageTree && m_damageTree->scissorEnabled)
+        || (batch->clipState.type & ClipState::ScissorClip);
+    if (!needScissor) {
+        if (!m_nestedScissors.isEmpty()) {
+            for (const QRect &r : std::as_const(m_nestedScissors)) {
+                m_pstate.scissorSet = true;
+                cb->setScissor(QRhiScissor(r.x(), r.y(), r.width(), r.height()));
+                draw();
+            }
+            return;
+        }
+        // Regardless of the ps not using scissor, the scissor may need to be
+        // reset, depending on the backend. So set the viewport again, which in
+        // turn also sets the scissor on backends where a scissor rect is
+        // always-on (Vulkan).
+        if (m_pstate.scissorSet) {
+            m_pstate.scissorSet = false;
+            cb->setViewport(m_pstate.viewport);
+        }
+        clearGlScissorForNoScissorBatch();
+        draw();
+        return;
+    }
+
+    QVarLengthArray<QRect, kMaxDamageScissorRects> rects;
+    collectScissorRectsForBatch(batch, &rects);
+    if (!m_nestedScissors.isEmpty()) {
+        for (const QRect &r : std::as_const(rects)) {
+            for (const QRect &nested : std::as_const(m_nestedScissors)) {
+                const QRect s = r.intersected(nested);
+                if (s.isEmpty())
+                    continue;
+                m_pstate.scissorSet = true;
+                cb->setScissor(QRhiScissor(s.x(), s.y(), s.width(), s.height()));
+                draw();
+            }
+        }
+        return;
+    }
+    for (const QRect &r : std::as_const(rects)) {
+        m_pstate.scissorSet = true;
+        cb->setScissor(QRhiScissor(r.x(), r.y(), r.width(), r.height()));
+        draw();
+    }
+}
 
 void Renderer::setGraphicsPipeline(QRhiCommandBuffer *cb, const Batch *batch, Element *e, bool depthPostPass)
 {
     cb->setGraphicsPipeline(depthPostPass ? e->depthPostPassPs : e->ps);
 
-    setViewportAndScissors(cb, batch);
+    if (!m_pstate.viewportSet) {
+        m_pstate.viewportSet = true;
+        cb->setViewport(m_pstate.viewport);
+    }
 
     if (batch->clipState.type & ClipState::StencilClip) {
         Q_ASSERT(e->ps->flags().testFlag(QRhiGraphicsPipeline::UsesStencilRef));
@@ -3854,17 +5427,93 @@ void Renderer::deleteRemovedElements()
     m_elementsToDelete.reset();
 }
 
+void Renderer::finishDamagePassLogs(bool recorded)
+{
+    if (!tracksDamage())
+        return;
+    if (isCompositorOutputPass()
+        || (!renderTarget().rt && m_damageTree->scissorTarget)) {
+        WSGDamageLog::endOutputFrame(recorded ? "draw recorded" : "prepare only, nothing to draw");
+        return;
+    }
+    if (m_damageTree->scissorTarget)
+        WSGDamageLog::endNestedPass();
+}
+
+bool Renderer::hasBackdropNodes() const
+{
+    return std::any_of(m_renderNodeElements.cbegin(), m_renderNodeElements.cend(),
+                       [](const RenderNodeElement *element) {
+        return dynamic_cast<const WRenderBufferNode *>(element->renderNode) != nullptr;
+    });
+}
+
+bool Renderer::needsDepthStencil() const
+{
+    if (useDepthBuffer() || m_clipNodeCount > 0 || m_inheritedClip)
+        return true;
+    return std::any_of(m_renderNodeElements.cbegin(), m_renderNodeElements.cend(),
+                       [](const RenderNodeElement *element) {
+        const auto *blitter = dynamic_cast<const WRenderBufferNode *>(element->renderNode);
+        return blitter && blitter->contentHasClip();
+    });
+}
+
+PassStatus &Renderer::passStatus()
+{
+    return m_inlineOwner ? *m_inlineOwner : m_untracked;
+}
+
+bool Renderer::prepareTextureSampling(const RenderPassContext &ctx)
+{
+    auto *window = activeVulkanRenderWindow();
+    if (!window || m_rhi->backend() != QRhi::Vulkan)
+        return true;
+    QRhiTexture *texture = nullptr;
+    if (auto *target = renderTarget().rt;
+        target->resourceType() == QRhiResource::TextureRenderTarget) {
+        const auto desc = static_cast<QRhiTextureRenderTarget *>(target)->description();
+        if (desc.colorAttachmentCount())
+            texture = desc.colorAttachmentAt(0)->texture();
+    }
+    return window->prepareTextureSampling(ctx.sampledProviders, texture, ctx.unknownSamples);
+}
+
 void Renderer::render()
 {
+    m_renderSucceeded = false;
     // Gracefully handle the lack of a render target - some autotests may rely
     // on this in odd cases.
-    if (!renderTarget().rt)
+    if (!renderTarget().rt) {
+        logFlushRegion();
+        finishDamagePassLogs(false);
         return;
+    }
 
+    m_untracked = {};
+    auto *window = activeVulkanRenderWindow();
+    const auto checkpoint = window ? window->textureSamplingCheckpoint() : 0;
     prepareRenderPass(&m_mainRenderPassContext);
-    beginRenderPass(&m_mainRenderPassContext);
-    recordRenderPass(&m_mainRenderPassContext);
-    endRenderPass(&m_mainRenderPassContext);
+    const bool contextValid = m_mainRenderPassContext.valid && passStatus().valid;
+    // An empty damage scissor list means there is nothing to draw this cycle,
+    // not that rendering failed. Upstream explicit renders force a draw even
+    // on an idle scene, so treating this as failure would discard the output
+    // and mark the whole viewport dirty for the next frame.
+    const bool noDamage = m_damageTree && m_damageTree->scissorEnabled
+        && m_damageTree->nativeScissors.isEmpty();
+    const bool prepared = contextValid && !noDamage
+        && prepareTextureSampling(m_mainRenderPassContext);
+    if (prepared) {
+        beginRenderPass(&m_mainRenderPassContext);
+        recordRenderPass(&m_mainRenderPassContext);
+        endRenderPass(&m_mainRenderPassContext);
+    } else {
+        m_mainRenderPassContext.valid = false;
+    }
+    const bool released = !window || window->finishTextureSampling(checkpoint);
+    m_renderSucceeded = (prepared || (contextValid && noDamage))
+        && released && passStatus().valid;
+    finishDamagePassLogs(prepared && m_renderSucceeded);
 }
 
 // An alternative to render() is to call prepareInline() and renderInline() at
@@ -3875,11 +5524,26 @@ void Renderer::render()
 
 void Renderer::prepareInline()
 {
+    m_untracked = {};
+    if (m_inlineOwner && !static_cast<QRhiTextureRenderTarget *>(renderTarget().rt)
+                              ->description().depthStencilBuffer() && needsDepthStencil()) {
+        // An inline preprocess can introduce a clip after canvas acquisition.
+        m_inlineOwner->valid = false;
+        return;
+    }
     prepareRenderPass(&m_mainRenderPassContext);
+    if (!m_mainRenderPassContext.valid || !prepareTextureSampling(m_mainRenderPassContext))
+        passStatus().valid = false;
 }
 
 void Renderer::renderInline()
 {
+    if (!passStatus().valid) {
+        // Qt still pairs prepareSceneInline and renderSceneInline to restore
+        // its renderer state. Do not record an incomplete list of batches.
+        m_mainRenderPassContext.valid = false;
+        return;
+    }
     recordRenderPass(&m_mainRenderPassContext);
 }
 
@@ -3889,6 +5553,19 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
         qWarning("prepareRenderPass() called with an already prepared render pass context");
 
     ctx->valid = true;
+    ctx->sampledProviders.clear();
+    ctx->unknownSamples = false;
+    const QScopedValueRollback preparing(m_preparingContext,
+                                        m_rhi->backend() == QRhi::Vulkan ? ctx : nullptr);
+    if (tracksDamage()) {
+        if (isCompositorOutputPass()) {
+            m_damageTree->nestedSkipBlitters.clear();
+            WSGDamageLog::beginOutputPrepare();
+        } else {
+            m_damageTree->nestedSkipBlitters.clear();
+            WSGDamageLog::beginNestedPass();
+        }
+    }
 
     if (Q_UNLIKELY(debug_dump())) {
         qDebug("\n");
@@ -4058,15 +5735,83 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
             | QRhiGraphicsPipeline::G
             | QRhiGraphicsPipeline::B
             | QRhiGraphicsPipeline::A;
-    m_gstate.usesScissor = false;
+    const bool isOutputPass = isCompositorOutputPass();
+    if (m_damageTree) {
+        const bool preservesColor = textureRenderTargetPreservesColor(renderTarget().rt);
+        const bool fullRenderRegion = lastRenderRegion().isFull;
+        m_damageTree->scissorEnabled =
+            isOutputPass && clipsDrawToDamage() && !fullRenderRegion
+            && preservesColor;
+        // A preserved target must clear the render region before drawing.
+        // For a full region no damage scissor is needed, but the clear still
+        // has to cover the whole target; otherwise transparent content can
+        // blend over or leave old pixels from the previous frame.
+        m_damageTree->damageClearEnabled =
+            isOutputPass && preservesColor
+            && (fullRenderRegion || m_damageTree->scissorEnabled);
+    }
+    m_gstate.usesScissor = (m_damageTree && m_damageTree->scissorEnabled)
+        || !m_nestedScissors.isEmpty();
     m_gstate.stencilTest = false;
 
     m_gstate.sampleCount = renderTarget().rt->sampleCount();
     m_gstate.multiViewCount = renderTarget().multiViewCount;
 
+    if (m_damageTree) {
+        m_damageTree->nativeScissors.clear();
+        m_damageTree->sceneScissors = { };
+        if (m_damageTree->damageClearEnabled && lastRenderRegion().isFull) {
+            QRect full = viewportRect();
+            if (full.width() <= 0 || full.height() <= 0)
+                full = this->deviceRect();
+            if (full.width() > 0 && full.height() > 0)
+                m_damageTree->nativeScissors.append(full);
+        } else if (m_damageTree->scissorEnabled) {
+            // sceneScissors is the scene-space form of renderRegion; nativeScissors
+            // below is the same region mapped to device pixels. Both derive from
+            // renderRegion so culling and the clear/draw scissor agree.
+            WPixmanRegion renderRegion = m_damageTree->lastRenderRegion().region;
+            if (!renderRegion.isEmpty()) {
+                if (renderRegion.rectCount() > kMaxDamageScissorRects)
+                    renderRegion = WPixmanRegion(renderRegion.boundingRect());
+                // The scissor and the damage clear cover exactly this region, so
+                // batch culling has to compare against it too. With the original
+                // fragmented region, a batch whose bounds fall inside the merged
+                // rect but outside the individual rects would be cleared and then
+                // skipped, leaving the clear color where its content should be
+                // (scene items disappear while surface batches keep drawing).
+                m_damageTree->sceneScissors = renderRegion;
+                QRegion native;
+                int count = 0;
+                const pixman_box32_t *rects = renderRegion.rectangles(&count);
+                for (int i = 0; i < count && rects; ++i) {
+                    const QRect r(rects[i].x1, rects[i].y1,
+                                  rects[i].x2 - rects[i].x1, rects[i].y2 - rects[i].y1);
+                    const QRect s = sceneRectToNativeScissor(r);
+                    if (s.width() > 0 && s.height() > 0)
+                        native += s;
+                }
+                if (native.isEmpty()) {
+                    // Mapping failed; pipelines already have UsesScissor.
+                    QRect fallback = viewportRect();
+                    if (fallback.width() <= 0 || fallback.height() <= 0)
+                        fallback = this->deviceRect();
+                    if (fallback.width() > 0 && fallback.height() > 0)
+                        m_damageTree->nativeScissors.append(fallback);
+                } else {
+                    if (native.rectCount() > kMaxDamageScissorRects)
+                        native = QRegion(native.boundingRect());
+                    for (const QRect &r : std::as_const(native))
+                        m_damageTree->nativeScissors.append(r);
+                }
+            }
+        }
+    }
     ctx->opaqueRenderBatches.clear();
     if (Q_LIKELY(renderOpaque)) {
         for (int i = 0, ie = m_opaqueBatches.size(); i != ie; ++i) {
+            if (!passStatus().valid)
+                break;
             Batch *b = m_opaqueBatches.at(i);
             PreparedRenderBatch renderBatch;
             bool ok;
@@ -4097,6 +5842,8 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
     ctx->alphaRenderBatches.clear();
     if (Q_LIKELY(renderAlpha)) {
         for (int i = 0, ie = m_alphaBatches.size(); i != ie; ++i) {
+            if (!passStatus().valid)
+                break;
             Batch *b = m_alphaBatches.at(i);
             PreparedRenderBatch renderBatch;
             bool ok;
@@ -4121,8 +5868,27 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
     if (m_visualizer->mode() != Visualizer::VisualizeNothing)
         m_visualizer->prepareVisualize();
 
+    if (m_damageTree && m_damageTree->damageClearEnabled && tracksDamage()
+        && !m_damageTree->nativeScissors.isEmpty()) {
+        ctx->valid = prepareDamageClear();
+    }
     renderTarget().cb->resourceUpdate(m_resourceUpdates);
     m_resourceUpdates = nullptr;
+
+    logFlushRegion();
+    if (tracksDamage() && Q_UNLIKELY(WSGDamageLog::debugEnabled())) {
+        if (!isCompositorOutputPass() && clipsDrawToDamage()
+            && !m_damageTree->nestedSkipBlitters.isEmpty()) {
+            WSGDamageLog::debug() << "nested pass skipped blitter draw:"
+                                << m_damageTree->nestedSkipBlitters.join(QLatin1String("; "));
+        }
+        if (isCompositorOutputPass()) {
+            WSGDamageLog::endOutputPrepare(
+                WSGDamageLog::describe(lastRenderRegion().region, lastRenderRegion().isFull));
+        }
+    }
+
+
 }
 
 void Renderer::beginRenderPass(RenderPassContext *)
@@ -4144,6 +5910,136 @@ void Renderer::beginRenderPass(RenderPassContext *)
         m_renderPassRecordingCallbacks.start(m_renderPassRecordingCallbacks.userData);
 }
 
+QVector<QRect> Renderer::damageScissors() const
+{
+    if (!m_damageTree)
+        return { };
+    return m_damageTree->nativeScissors;
+}
+
+bool Renderer::prepareDamageClear()
+{
+    // The flatcolor shader takes one matrix per view.
+    if (renderTarget().multiViewCount > 1)
+        return false;
+
+    if (!m_damageClear.vs.isValid()) {
+        m_damageClear.vs = QSGMaterialShaderPrivate::loadShader(
+            QLatin1String(":/qt-project.org/scenegraph/shaders_ng/flatcolor.vert.qsb"));
+    }
+    if (!m_damageClear.fs.isValid()) {
+        m_damageClear.fs = QSGMaterialShaderPrivate::loadShader(
+            QLatin1String(":/qt-project.org/scenegraph/shaders_ng/flatcolor.frag.qsb"));
+    }
+    if (!m_damageClear.vs.isValid() || !m_damageClear.fs.isValid())
+        return false;
+
+    if (!m_damageClear.ubuf) {
+        std::unique_ptr<QRhiBuffer> uniforms(m_rhi->newBuffer(QRhiBuffer::Dynamic,
+                                                            QRhiBuffer::UniformBuffer,
+                                                            20 * sizeof(float)));
+        std::unique_ptr<QRhiBuffer> vertices(m_rhi->newBuffer(QRhiBuffer::Immutable,
+                                                            QRhiBuffer::VertexBuffer,
+                                                            4 * 4 * sizeof(float)));
+        if (!uniforms->create() || !vertices->create())
+            return false;
+
+        std::unique_ptr<QRhiShaderResourceBindings> bindings(m_rhi->newShaderResourceBindings());
+        bindings->setBindings({
+            QRhiShaderResourceBinding::uniformBuffer(
+                0, QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
+                uniforms.get()),
+        });
+        if (!bindings->create())
+            return false;
+
+        // Full-target triangle strip in NDC; the scissor selects the region.
+        const float verts[] = { -1.f, -1.f, 0.f, 1.f,
+                                1.f, -1.f, 0.f, 1.f,
+                                -1.f, 1.f, 0.f, 1.f,
+                                1.f, 1.f, 0.f, 1.f };
+        m_resourceUpdates->uploadStaticBuffer(vertices.get(), verts);
+        m_damageClear.ubuf = uniforms.release();
+        m_damageClear.vbuf = vertices.release();
+        m_damageClear.srb = bindings.release();
+    }
+
+    const auto damageClearFormat = renderTarget().rpDesc->serializedFormat();
+    if (!m_damageClear.ps || m_damageClear.rpDescFormat != damageClearFormat) {
+        delete m_damageClear.ps;
+        m_damageClear.ps = nullptr;
+        auto *ps = m_rhi->newGraphicsPipeline();
+        ps->setTopology(QRhiGraphicsPipeline::TriangleStrip);
+        // Without this the GL backend keeps the scissor test disabled and the
+        // full-target quad would clear the whole pass.
+        ps->setFlags(QRhiGraphicsPipeline::UsesScissor);
+        ps->setShaderStages({ QRhiShaderStage(QRhiShaderStage::Vertex, m_damageClear.vs),
+                              QRhiShaderStage(QRhiShaderStage::Fragment, m_damageClear.fs) });
+        QRhiVertexInputLayout layout;
+        layout.setBindings({ QRhiVertexInputBinding(4 * sizeof(float)) });
+        layout.setAttributes({ QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute::Float4, 0) });
+        ps->setVertexInputLayout(layout);
+        ps->setShaderResourceBindings(m_damageClear.srb);
+        ps->setRenderPassDescriptor(renderTarget().rpDesc);
+        ps->setSampleCount(renderTarget().rt->sampleCount());
+        if (!ps->create()) {
+            qCWarning(lcWlRenderer, "Failed to build the damage clear pipeline");
+            delete ps;
+            return false;
+        }
+        m_damageClear.ps = ps;
+        m_damageClear.rpDescFormat = damageClearFormat;
+    }
+
+    QMatrix4x4 identity;
+    float buf[20];
+    memcpy(buf, identity.constData(), 16 * sizeof(float));
+    buf[16] = float(m_pstate.clearColor.redF());
+    buf[17] = float(m_pstate.clearColor.greenF());
+    buf[18] = float(m_pstate.clearColor.blueF());
+    buf[19] = float(m_pstate.clearColor.alphaF());
+    // Upload with the regular batch data, outside the open QRhi render pass.
+    m_resourceUpdates->updateDynamicBuffer(m_damageClear.ubuf, 0, sizeof(buf), buf);
+    return true;
+}
+
+void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
+{
+    if (m_damageTree->nativeScissors.isEmpty())
+        return;
+
+    // Replace the damaged pixels before blending translucent content over
+    // them; the rest of the preserved attachment still holds valid pixels.
+    cb->setViewport(m_pstate.viewport);
+    cb->setGraphicsPipeline(m_damageClear.ps);
+    cb->setShaderResources(m_damageClear.srb);
+    QRhiCommandBuffer::VertexInput vin[] = { { m_damageClear.vbuf, 0 } };
+    cb->setVertexInput(0, 1, vin);
+    for (const QRect &r : std::as_const(m_damageTree->nativeScissors)) {
+        if (r.width() <= 0 || r.height() <= 0)
+            continue;
+        cb->setScissor(QRhiScissor(r.x(), r.y(), r.width(), r.height()));
+        cb->draw(4);
+    }
+
+    // The clear never touches the tracked shader/pipeline state, but it does
+    // leave a scissor and viewport recorded.
+    m_pstate.viewportSet = true;
+    m_pstate.scissorSet = true;
+}
+
+void Renderer::recordBatch(PreparedRenderBatch *prepared)
+{
+    if (!passStatus().valid)
+        return;
+    if (prepared->batch->merged)
+        renderMergedBatch(prepared);
+    else if (prepared->batch->isRenderNode)
+        renderRhiRenderNode(prepared->batch);
+    else
+        renderUnmergedBatch(prepared);
+}
+
 void Renderer::recordRenderPass(RenderPassContext *ctx)
 {
     // prepareRenderPass and recordRenderPass must always be called together.
@@ -4154,22 +6050,26 @@ void Renderer::recordRenderPass(RenderPassContext *ctx)
     // or
     //    prepare, record
 
-    if (!ctx->valid)
+    if (!ctx->valid) {
         qWarning("recordRenderPass() called without a prepared render pass context");
+        return;
+    }
 
     ctx->valid = false;
+
+    if (tracksDamage() && isCompositorOutputPass())
+        WSGDamageLog::beginOutputDraw();
 
     QRhiCommandBuffer *cb = renderTarget().cb;
     cb->debugMarkBegin(QByteArrayLiteral("Qt Quick scene render"));
 
+    if (m_damageTree && m_damageTree->damageClearEnabled && tracksDamage())
+        renderDamageClear(cb);
+
     for (int i = 0, ie = ctx->opaqueRenderBatches.size(); i != ie; ++i) {
         if (i == 0)
             cb->debugMarkMsg(QByteArrayLiteral("Qt Quick opaque batches"));
-        PreparedRenderBatch *renderBatch = &ctx->opaqueRenderBatches[i];
-        if (renderBatch->batch->merged)
-            renderMergedBatch(renderBatch);
-        else
-            renderUnmergedBatch(renderBatch);
+        recordBatch(&ctx->opaqueRenderBatches[i]);
     }
 
     for (int i = 0, ie = ctx->alphaRenderBatches.size(); i != ie; ++i) {
@@ -4179,13 +6079,7 @@ void Renderer::recordRenderPass(RenderPassContext *ctx)
             else
                 cb->debugMarkMsg(QByteArrayLiteral("Qt Quick alpha batches"));
         }
-        PreparedRenderBatch *renderBatch = &ctx->alphaRenderBatches[i];
-        if (renderBatch->batch->merged)
-            renderMergedBatch(renderBatch);
-        else if (renderBatch->batch->isRenderNode)
-            renderRhiRenderNode(renderBatch->batch);
-        else
-            renderUnmergedBatch(renderBatch);
+        recordBatch(&ctx->alphaRenderBatches[i]);
     }
 
     if (m_renderMode == QSGRendererInterface::RenderMode3D) {
@@ -4243,10 +6137,18 @@ struct RenderNodeState : public QSGRenderNode::RenderState
 
     const QMatrix4x4 *m_projectionMatrix;
     QRect m_scissorRect;
+    QVector<QRect> m_scissorRects;
     int m_stencilValue;
     bool m_scissorEnabled;
     bool m_stencilEnabled;
 };
+
+QVector<QRect> renderStateScissorRects(const QSGRenderNode::RenderState *state)
+{
+    if (auto *s = dynamic_cast<const RenderNodeState *>(state))
+        return s->m_scissorRects;
+    return { };
+}
 
 bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBatch)
 {
@@ -4262,13 +6164,30 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
         m_current_projection_matrix_native_ndc[viewIndex] = projectionMatrixWithNativeNDC(viewIndex);
 
     Q_ASSERT(batch->first->isRenderNode);
-    RenderNodeElement *e = static_cast<RenderNodeElement *>(batch->first);
+    RenderNodeElement *e = static_cast<RenderNodeElement*>(batch->first);
+
+    // Damage-aware blitter handling: skip blitters in nested QSGLayer /
+    // MultiEffect passes while tracking. Whether a blitter's footprint must be
+    // refreshed is already decided by the damage graph (its backdrop node's
+    // damage, old and new bounds included); the renderer does not query it a
+    // second time.
+    if (auto *blit = dynamic_cast<WRenderBufferNode*>(e->renderNode)) {
+        if (!isCompositorOutputPass() || (m_rhi->backend() == QRhi::Vulkan
+                                         && !WRenderHelper::lookupBuffer(renderTarget().rt))) {
+            if (m_damageTree && Q_UNLIKELY(WSGDamageLog::debugEnabled()))
+                m_damageTree->nestedSkipBlitters.append(blit->debugLabel());
+            return false;
+        }
+    }
+    if (m_preparingContext && !dynamic_cast<WRenderBufferNode *>(e->renderNode))
+        m_preparingContext->unknownSamples = true;
 
     setActiveRhiShader(nullptr, nullptr);
 
     QSGRenderNodePrivate *rd = QSGRenderNodePrivate::get(e->renderNode);
     rd->m_clip_list = nullptr;
     if (m_renderMode != QSGRendererInterface::RenderMode3D) {
+        rd->m_clip_list = m_inheritedClip;
         QSGNode *clip = e->renderNode->parent();
         while (clip != rootNode()) {
             if (clip->type() == QSGNode::ClipNodeType) {
@@ -4280,6 +6199,7 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
         updateClipState(rd->m_clip_list, batch);
     }
 
+    // Base (QSGBatchRenderer) path: local matrix from the transform chain.
     QSGNode *xform = e->renderNode->parent();
     QMatrix4x4 matrix;
     QSGNode *root = rootNode();
@@ -4289,7 +6209,7 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
     }
     while (xform != root) {
         if (xform->type() == QSGNode::TransformNodeType) {
-            matrix = matrix * static_cast<QSGTransformNode *>(xform)->combinedMatrix();
+            matrix = matrix * static_cast<QSGTransformNode*>(xform)->combinedMatrix();
             break;
         }
         xform = xform->parent();
@@ -4321,6 +6241,14 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
 
     e->renderNode->prepare();
 
+    if (e->renderNode->changedStates().testFlag(QSGRenderNode::StencilState)) {
+        // An inline renderer can both erase our mask and leave its own
+        // references, even if this render node had no parent clip. Treat
+        // the whole reference space as occupied until the next stencil draw.
+        m_currentClipState.reset();
+        m_currentClipState.stencilRef = 255;
+    }
+
     renderBatch->batch = batch;
     renderBatch->sms = nullptr;
 
@@ -4329,6 +6257,8 @@ bool Renderer::prepareRhiRenderNode(Batch *batch, PreparedRenderBatch *renderBat
 
 void Renderer::renderRhiRenderNode(const Batch *batch)
 {
+    if (!batchIntersectsDamage(batch))
+        return;
     if (batch->clipState.type & ClipState::StencilClip)
         enqueueStencilDraw(batch);
 
@@ -4339,17 +6269,130 @@ void Renderer::renderRhiRenderNode(const Batch *batch)
     // Expose only the first matrix through the state object, the rest are
     // queriable through the QSGRenderNode getters anyway.
     state.m_projectionMatrix = &rd->m_projectionMatrix[0];
-    const std::array<int, 4> scissor = batch->clipState.scissor.scissor();
-    state.m_scissorRect = QRect(scissor[0], scissor[1], scissor[2], scissor[3]);
     state.m_stencilValue = batch->clipState.stencilRef;
-    state.m_scissorEnabled = batch->clipState.type & ClipState::ScissorClip;
     state.m_stencilEnabled = batch->clipState.type & ClipState::StencilClip;
+
+    const bool clipScissor = batch->clipState.type & ClipState::ScissorClip;
+    QRect clipRect;
+    if (clipScissor) {
+        const std::array<int, 4> s = batch->clipState.scissor.scissor();
+        clipRect = QRect(s[0], s[1], s[2], s[3]);
+        if (clipRect.width() <= 0 || clipRect.height() <= 0)
+            return;
+    }
 
     const QSGRenderNode::StateFlags changes = e->renderNode->changedStates();
 
     QRhiCommandBuffer *cb = renderTarget().cb;
-    setViewportAndScissors(cb, batch);
     const bool needsExternal = !e->renderNode->flags().testFlag(QSGRenderNode::NoExternalRendering);
+
+    // Exact combined scissor region, intersected with any enclosing nested
+    // pass. Damage regions are disjoint, so every scissor stays disjoint and
+    // repeating a geometry draw under them cannot double-blend.
+    QVector<QRect> scissorRects;
+    const bool damageScissor = m_damageTree && m_damageTree->scissorEnabled;
+    if (damageScissor) {
+        QVarLengthArray<QRect, kMaxDamageScissorRects> rects;
+        collectScissorRectsForBatch(batch, &rects);
+        if (rects.isEmpty()) {
+            // No damaged pixels under the clip. Bounded nodes draw nothing
+            // new, but unbounded ones (empty rect) still run once for their
+            // side effects under the clip.
+            if (!e->renderNode->rect().isEmpty())
+                return;
+            if (clipScissor)
+                scissorRects.append(clipRect);
+        } else {
+            scissorRects.reserve(rects.size());
+            for (const QRect &r : std::as_const(rects))
+                scissorRects.append(r);
+        }
+    } else if (clipScissor) {
+        scissorRects.append(clipRect);
+    }
+
+    if (!m_nestedScissors.isEmpty()) {
+        if (scissorRects.isEmpty()) {
+            scissorRects = m_nestedScissors;
+        } else {
+            QVector<QRect> clipped;
+            clipped.reserve(scissorRects.size() * m_nestedScissors.size());
+            for (const QRect &r : std::as_const(scissorRects)) {
+                for (const QRect &nested : std::as_const(m_nestedScissors)) {
+                    const QRect s = r.intersected(nested);
+                    if (!s.isEmpty())
+                        clipped.append(s);
+                }
+            }
+            scissorRects = std::move(clipped);
+        }
+        if (scissorRects.isEmpty())
+            return;
+    }
+
+    // Repeatable (bounded-rect) nodes redraw once per exact scissor rect, so
+    // render() is never asked to cover the gaps of a combined damage region.
+    if (e->renderNode->flags().testFlag(QSGRenderNode::BoundedRectRendering)
+        && !scissorRects.isEmpty()) {
+        if (!m_pstate.viewportSet) {
+            m_pstate.viewportSet = true;
+            cb->setViewport(m_pstate.viewport);
+        }
+        for (const QRect &r : std::as_const(scissorRects)) {
+            m_pstate.scissorSet = true;
+            cb->setScissor(QRhiScissor(r.x(), r.y(), r.width(), r.height()));
+            state.m_scissorRect = r;
+            state.m_scissorRects = { r };
+            state.m_scissorEnabled = true;
+            if (needsExternal)
+                cb->beginExternal();
+            e->renderNode->render(&state);
+            if (needsExternal)
+                cb->endExternal();
+        }
+        rd->m_matrix = nullptr;
+        rd->m_clip_list = nullptr;
+        if ((changes & QSGRenderNode::ViewportState)
+                || (changes & QSGRenderNode::ScissorState))
+        {
+            // Reset both flags if either is reported as changed, since with the rhi
+            // it could be setViewport() that will record the resetting of the scissor.
+            m_pstate.viewportSet = false;
+            m_pstate.scissorSet = false;
+        }
+        return;
+    }
+
+    // Non-repeatable nodes render once. The public RenderState exposes the
+    // bounding scissor rectangle (what the graphics API can apply), while the
+    // exact combined region is carried internally for nested renderers, whose
+    // inner batches redraw each exact scissor rect.
+    QRect scissorBounds;
+    for (const QRect &r : std::as_const(scissorRects))
+        scissorBounds = scissorBounds.united(r);
+    state.m_scissorRects = scissorRects;
+    if (m_nestedScissors.isEmpty()) {
+        state.m_scissorRect = clipRect;
+        state.m_scissorEnabled = clipScissor;
+    } else {
+        state.m_scissorRect = scissorBounds;
+        state.m_scissorEnabled = !scissorRects.isEmpty();
+    }
+    if (!m_pstate.viewportSet) {
+        m_pstate.viewportSet = true;
+        cb->setViewport(m_pstate.viewport);
+    }
+    if (scissorRects.isEmpty()) {
+        if (m_pstate.scissorSet) {
+            m_pstate.scissorSet = false;
+            cb->setViewport(m_pstate.viewport);
+        }
+        clearGlScissorForNoScissorBatch();
+    } else {
+        m_pstate.scissorSet = true;
+        cb->setScissor(QRhiScissor(scissorBounds.x(), scissorBounds.y(),
+                                   scissorBounds.width(), scissorBounds.height()));
+    }
     if (needsExternal)
         cb->beginExternal();
     e->renderNode->render(&state);
@@ -4503,6 +6546,6 @@ void Visualizer::visualizeChangesPrepare(Node *n, uint parentChanges)
 
 } // namespace WSGBatchRenderer
 
-QT_END_NAMESPACE
+WAYLIB_SERVER_END_NAMESPACE
 
 #include "moc_wsgbatchrenderer_p.cpp"

@@ -9,6 +9,7 @@
 #include <QSGTextureProvider>
 #include <private/qsgplaintexture_p.h>
 #include <private/qquickitem_p.h>
+#include "wayliblogging.h"
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
@@ -97,6 +98,9 @@ public:
     Content *content = nullptr;
     QQuickItem *container = nullptr;
     mutable BlitTextureProvider *tp = nullptr;
+    int damageExpansion = 0;
+    int contentRevision = 0;
+    bool contentChanged = false;
 };
 
 class Q_DECL_HIDDEN Content : public QQuickItem
@@ -245,6 +249,39 @@ void WRenderBufferBlitter::setOffscreen(bool newOffscreen)
         Q_EMIT offscreenChanged();
 }
 
+int WRenderBufferBlitter::damageExpansion() const
+{
+    W_DC(WRenderBufferBlitter);
+    return d->damageExpansion;
+}
+
+void WRenderBufferBlitter::setDamageExpansion(int px)
+{
+    W_D(WRenderBufferBlitter);
+    px = qMax(0, px);
+    if (d->damageExpansion == px)
+        return;
+    d->damageExpansion = px;
+    update();
+    Q_EMIT damageExpansionChanged();
+}
+
+int WRenderBufferBlitter::contentRevision() const
+{
+    return d_func()->contentRevision;
+}
+
+void WRenderBufferBlitter::setContentRevision(int revision)
+{
+    W_D(WRenderBufferBlitter);
+    if (d->contentRevision == revision)
+        return;
+    d->contentRevision = revision;
+    d->contentChanged = true;
+    update();
+    Q_EMIT contentRevisionChanged();
+}
+
 void WRenderBufferBlitter::invalidateSceneGraph()
 {
     W_D(WRenderBufferBlitter);
@@ -264,13 +301,22 @@ static void onTextureChanged(WRenderBufferNode *node, void *data) {
 QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]] QQuickItem::UpdatePaintNodeData *oldData)
 {
 
+    W_D(WRenderBufferBlitter);
     auto node = static_cast<WRenderBufferNode*>(oldNode);
+    qCDebug(lcWlRenderBuffer) << "updatePaintNode" << objectName() << size()
+                              << "visible" << isVisible() << "existing" << bool(node);
     if (Q_LIKELY(node)) {
         node->resize(size());
+        node->setDamageExpansion(d->damageExpansion);
+        // The effect subtree is drawn by the blitter's inline renderer.
+        // Its source and geometry can stay unchanged when its pixels change.
+        if (d->contentChanged) {
+            node->markDirty(QSGNode::DirtyForceUpdate);
+            d->contentChanged = false;
+        }
         return node;
     }
 
-    W_D(WRenderBufferBlitter);
     if (window()->graphicsApi() == QSGRendererInterface::Software) {
         node = WRenderBufferNode::createSoftwareNode(this);
     } else {
@@ -278,8 +324,10 @@ QSGNode *WRenderBufferBlitter::updatePaintNode(QSGNode *oldNode, [[maybe_unused]
     }
 
     node->setContentItem(d->container);
-    node->setTextureChangedCallback(onTextureChanged, d);
+    node->setTextureChangedCallback(onTextureChanged, d, this);
     node->resize(size());
+    node->setDamageExpansion(d->damageExpansion);
+    d->contentChanged = false;
     onTextureChanged(node, d);
 
     return node;
@@ -303,6 +351,10 @@ void WRenderBufferBlitter::geometryChange(const QRectF &newGeometry, const QRect
 
     if (d->container)
         d->container->setSize(newGeometry.size());
+    // The render node keeps the size used for the copy and the damage graph's
+    // backdrop bounds; without a paint-node update it keeps the old size and
+    // only the old part of a resized blur is ever copied and repainted.
+    update();
 }
 
 void WRenderBufferBlitter::releaseResources()

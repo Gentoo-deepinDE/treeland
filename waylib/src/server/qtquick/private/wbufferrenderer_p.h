@@ -3,188 +3,87 @@
 
 #pragma once
 
-#include <wscopedvalue.h>
-#include <wlr_fwd.h>
-#include <wglobal.h>
+#include "wbufferrenderer.h"
+#include "woutputrenderwindow.h"
+#include "wrenderhelper.h"
+#include "wsgviewport_p.h"
+
 #include <wpointer.h>
-#include <woutputrenderwindow.h>
-#include <wrenderhelper.h>
+
+#include <wsgtextureprovider.h>
+
+#include <private/qquickitem_p.h>
+#include <private/qsgrenderer_p.h>
+
+#include <memory>
 
 #include <wlr_all.h>
 
-#include <QQuickItem>
-#include <QQuickRenderTarget>
-#include <private/qsgrenderer_p.h>
-
-#include <optional>
-
-Q_MOC_INCLUDE(<private/qsgplaintexture_p.h>)
-
-QT_BEGIN_NAMESPACE
-class QRhiRenderTarget;
-class QSGPlainTexture;
-class QSGRenderContext;
-namespace WSGBatchRenderer {
-class Renderer;
-}
-QT_END_NAMESPACE
-
-struct pixman_region32;
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
-class WSGTextureProvider;
-
-// Results of one scene-graph walk over a render source. Both the Vulkan
-// backdrop decision in beginRender() and the texture-sampling preparation in
-// render() need the same traversal, so it runs once per source per pass.
-struct WActiveSourceItems {
-    QVector<WSGTextureProvider *> textureProviders;
-    bool hasRenderBufferBlitter = false;
-};
-class WAYLIB_SERVER_EXPORT WBufferRenderer : public QQuickItem
+class Q_DECL_HIDDEN WBufferRendererPrivate : public QQuickItemPrivate
 {
-    friend class WOutputRenderWindow;
-    friend class WOutputRenderWindowPrivate;
-    friend class OutputHelper;
-    Q_OBJECT
-
+    Q_DECLARE_PUBLIC(WBufferRenderer)
 public:
-    enum RenderFlag {
-        DontConfigureSwapchain = 1,
-        DontTestSwapchain = 2,
-        RedirectOpenGLContextDefaultFrameBufferObject = 4,
-        UseCursorFormats = 8,
-    };
-    Q_DECLARE_FLAGS(RenderFlags, RenderFlag)
+    WBufferRendererPrivate()
+        : cacheBuffer(true)
+        , hideSource(false)
+        , selfManagedRenderer(false)
+    {
+    }
 
-    explicit WBufferRenderer(QQuickItem *parent = nullptr);
-    ~WBufferRenderer();
-
-    WOutput *output() const;
-    void setOutput(WOutput *output);
-
-    int sourceCount() const;
-    QList<QQuickItem*> sourceList() const;
-    void setSourceList(QList<QQuickItem *> sources, bool hideSource);
-
-    bool cacheBuffer() const;
-    void setCacheBuffer(bool newCacheBuffer);
-
-    void lockCacheBuffer(QObject *owner);
-    void unlockCacheBuffer(QObject *owner);
-
-    QColor clearColor() const;
-    void setClearColor(const QColor &clearColor);
-
-    QSGRenderer *currentRenderer() const;
-    WSGBatchRenderer::Renderer *currentBatchRenderer() const;
-    qreal currentDevicePixelRatio() const;
-    const QMatrix4x4 &currentWorldTransform() const;
-    wlr_buffer *currentBuffer() const;
-    wlr_buffer *lastBuffer() const;
-    QRhiTexture *currentRenderTarget() const;
-    QRhiRenderTarget *currentVulkanBackdropResumeTarget() const;
-    bool isColorPreserved() const;
-    const wlr_damage_ring *damageRing() const;
-    wlr_damage_ring *damageRing();
-
-    bool isTextureProvider() const override;
-    QSGTextureProvider *textureProvider() const override;
-    WSGTextureProvider *wTextureProvider() const;
-
-    static QTransform inputMapToOutput(const QRectF &sourceRect, const QRectF &targetRect,
-                                       const QSize &pixelSize, const qreal devicePixelRatio);
-
-Q_SIGNALS:
-    void sceneGraphChanged();
-    void devicePixelRatioChanged();
-    void cacheBufferChanged();
-    void beforeRendering();
-    void afterRendering();
-
-protected:
-    wlr_buffer *beginRender(const QSize &pixelSize, qreal devicePixelRatio,
-                            uint32_t format, RenderFlags flags = {},
-                            WGlobal::ColorLoadPolicy mode = WGlobal::ColorLoadPolicy::DontCare);
-    bool render(int sourceIndex, const QMatrix4x4 &renderMatrix,
-                const QRectF &sourceRect = {}, const QRectF &targetRect = {},
-                std::optional<bool> preserveColorContents = std::nullopt);
-    void endRender();
-    void componentComplete() override;
-
-private:
     inline WOutputRenderWindow *renderWindow() const {
-        return qobject_cast<WOutputRenderWindow*>(window());
+        return qobject_cast<WOutputRenderWindow *>(window);
     }
 
     inline bool shouldCacheBuffer() const {
-        return m_cacheBuffer || !m_cacheBufferLocker.isEmpty();
+        return cacheBuffer || !cacheBufferLocker.isEmpty();
     }
-
-    void updateTextureProvider();
-    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
-
-    Q_SLOT void invalidateSceneGraph();
-    void releaseResources() override;
-    void cleanTextureProvider();
-    bool isPrimaryOutputRendererForVulkan() const;
-    void retireSwapchain(wlr_swapchain *swapchain, bool defer);
-    void cleanupRetiredResources(bool force = false);
 
     inline bool isRootItem(const QQuickItem *source) const {
-        return nullptr == source;
+        return source == nullptr;
     }
 
-    void resetSources();
-    void destroySource(int index);
-    int indexOfSource(QQuickItem *item);
-    QSGRenderer *ensureRenderer(int sourceIndex, QSGRenderContext *rc);
-
-    WUniquePointer<wlr_swapchain> m_swapchain;
-    WRenderHelper *m_renderHelper = nullptr;
-    WPointer<wlr_buffer> m_lastBuffer;
-    QList<wlr_swapchain *> m_retiredSwapchains;
+    inline bool isSoftwareRenderer() const {
+        // ensureRenderer() stores the batch-renderer cast in batchRenderer;
+        // the window software renderer is the non-batch case.
+        return renderer && !batchRenderer;
+    }
 
     struct RenderState {
-        RenderFlags flags;
-        WGlobal::ColorLoadPolicy colorLoadPolicy = WGlobal::ColorLoadPolicy::DontCare;
-        QSGRenderContext *context;
-        QSGRenderer *renderer;
-        WSGBatchRenderer::Renderer *batchRenderer;
+        QSGRenderContext *context = nullptr;
         QMatrix4x4 worldTransform;
-        QSize pixelSize;
-        qreal devicePixelRatio;
-        WBufferUnlockPtr buffer;
+        // Borrowed: the caller owns the buffer and keeps it locked.
+        WBufferGuard target;
         WRenderHelper::RenderTarget renderTarget;
         QSGRenderTarget sgRenderTarget;
-        QQuickRenderTarget preserveRenderTarget;
-        QSGRenderTarget preserveSgRenderTarget;
-        QQuickRenderTarget vulkanBackdropResumeRenderTarget;
-        QSGRenderTarget vulkanBackdropResumeSgRenderTarget;
-        QSGRenderTarget activeSgRenderTarget;
-        // One entry per WBufferRenderer source, filled by beginRender().
-        QList<WActiveSourceItems> activeSourceItems;
-        QRegion dirty;
-        bool vulkanBackdropActive = false;
-        bool renderBufferReleasedForCache = false;
+        // beginRender() redirected the GL default FBO to this target; the
+        // matching endRender() must restore it.
+        bool defaultFboRedirected = false;
+        quint64 consumedViewportFrameIndex = -1;
     } state;
 
-    QPointer<WOutput> m_output;
+    WRenderHelper *renderHelper = nullptr;
+    WPointer<wlr_buffer> lastBuffer;
 
-    struct Data {
-        QQuickItem *source = nullptr; // Don't using QPointer, See isRootItem
-        QSGRenderer *renderer = nullptr;
-    };
+    QPointer<WOutput> output;
+    QSize pixelSize;
+    qreal devicePixelRatio = 1.0;
+    std::weak_ptr<WSGViewport> viewport;
+    QPointer<QQuickItem> source;
+    QSGRenderer *renderer = nullptr;
+    WSGBatchRenderer::Renderer *batchRenderer = nullptr;
+    QMetaObject::Connection sourceDestroyed;
+    WDamageRegion lastFlushRegion;
+    WDamageRegion lastRenderRegion;
+    mutable std::unique_ptr<WSGTextureProvider> textureProvider;
+    QColor clearColor = Qt::transparent;
+    QList<QObject *> cacheBufferLocker;
+    bool sceneDirty = true;
 
-    QList<Data> m_sourceList;
-    WDamageRing m_damageRing;
-    mutable std::unique_ptr<WSGTextureProvider> m_textureProvider;
-    QColor m_clearColor = Qt::transparent;
-    QList<QObject*> m_cacheBufferLocker;
-
-    uint m_cacheBuffer:1;
-    uint m_hideSource:1;
+    uint cacheBuffer : 1;
+    uint hideSource : 1;
+    uint selfManagedRenderer : 1;
 };
 
 WAYLIB_SERVER_END_NAMESPACE
-Q_DECLARE_OPERATORS_FOR_FLAGS(WAYLIB_SERVER_NAMESPACE::WBufferRenderer::RenderFlags)

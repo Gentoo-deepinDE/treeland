@@ -14,6 +14,7 @@
 #include "interfaces/multitaskviewinterface.h"
 #include "interfaces/plugininterface.h"
 #include "core/waylandserver.h"
+#include "portal/portalmanager.h"
 #include "session/session.h"
 #include "treelanduserconfig.hpp"
 #include "utils/cmdline.h"
@@ -101,17 +102,16 @@ public:
         auto initializeTreeland = [this, q, initialUid, onInitialized = std::move(onInitialized)] {
             server = qmlEngine->singletonInstance<WaylandServer *>("Treeland", "WaylandServer");
             connect(server, &WaylandServer::requestQuit, q, &Treeland::quit, Qt::QueuedConnection);
-            if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan) {
-                connect(server->window(),
-                        &QQuickWindow::sceneGraphError,
-                        q,
-                        [] (QQuickWindow::SceneGraphError error, const QString &message) {
-                            qCCritical(lcTlCore) << "Scene graph rendering failed; exiting compositor"
-                                                 << "error" << error
-                                                 << "message" << message;
-                            QCoreApplication::exit(EXIT_FAILURE);
-                        });
-            }
+            connect(server->window(),
+                    &QQuickWindow::sceneGraphError,
+                    q,
+                    [] (QQuickWindow::SceneGraphError error, const QString &message) {
+                        qCCritical(lcTlCore) << "Scene graph rendering failed; exiting compositor"
+                                             << "backend" << QQuickWindow::sceneGraphBackend()
+                                             << "error" << error
+                                             << "message" << message;
+                        QCoreApplication::exit(EXIT_FAILURE);
+                    });
 
 #ifndef DISABLE_XWAYLAND
             if (qEnvironmentVariableIsEmpty("WLR_XWAYLAND"))
@@ -345,6 +345,32 @@ class Compositor1Adaptor: public QDBusAbstractAdaptor
                 "      <arg type=\"u\" name=\"uid\"/>\n"
                 "      <arg type=\"b\" name=\"connected\"/>\n"
                 "    </signal>\n"
+                "    <method name=\"PortalBeginPortal\">\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"x\"/>\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"y\"/>\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"width\"/>\n"
+                "      <arg direction=\"in\" type=\"i\" name=\"height\"/>\n"
+                "      <arg direction=\"out\" type=\"b\" name=\"result\"/>\n"
+                "    </method>\n"
+                "    <method name=\"PortalCancelPortal\"/>\n"
+                "    <method name=\"PortalListWindows\">\n"
+                "      <arg direction=\"out\" type=\"a(sssiiii)\" name=\"windows\"/>\n"
+                "    </method>\n"
+                "    <method name=\"PortalGetLayout\">\n"
+                "      <arg direction=\"out\" type=\"a(sssiiii)\" name=\"windows\"/>\n"
+                "    </method>\n"
+                "    <signal name=\"PortalDragStarted\">\n"
+                "      <arg type=\"s\" name=\"mimeTypes\"/>\n"
+                "    </signal>\n"
+                "    <signal name=\"PortalDragEnded\"/>\n"
+                "    <signal name=\"PortalDropped\">\n"
+                "      <arg type=\"s\" name=\"uuid\"/>\n"
+                "      <arg type=\"b\" name=\"accepted\"/>\n"
+                "    </signal>\n"
+                "    <signal name=\"PortalClosed\"/>\n"
+                "    <signal name=\"PortalFullscreenChanged\">\n"
+                "      <arg type=\"b\" name=\"fullscreen\"/>\n"
+                "    </signal>\n"
                 "  </interface>\n"
                 "")
 public:
@@ -375,6 +401,30 @@ public Q_SLOTS: // METHODS
         parent()->XWaylandName();
     }
 #endif
+
+    bool PortalBeginPortal(int x, int y, int width, int height)
+    {
+        auto *portal = WaylandServer::instance()->portalManager();
+        return portal && portal->BeginPortal(x, y, width, height);
+    }
+
+    void PortalCancelPortal()
+    {
+        if (auto *portal = WaylandServer::instance()->portalManager())
+            portal->CancelPortal();
+    }
+
+    QList<PortalWindowInfo> PortalListWindows()
+    {
+        auto *portal = WaylandServer::instance()->portalManager();
+        return portal ? portal->ListWindows() : QList<PortalWindowInfo>{};
+    }
+
+    QList<PortalWindowInfo> PortalGetLayout()
+    {
+        auto *portal = WaylandServer::instance()->portalManager();
+        return portal ? portal->GetLayout() : QList<PortalWindowInfo>{};
+    }
 
 Q_SIGNALS: // SIGNALS
     void SessionChanged();

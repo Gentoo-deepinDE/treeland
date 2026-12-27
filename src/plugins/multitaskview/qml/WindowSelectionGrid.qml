@@ -43,6 +43,7 @@ Item {
         id: surfaceModel
         workspace: root.workspace
         output: root.output
+        active: multitaskview.status === Multitaskview.Active
         layoutArea: root.mapToItem(output.outputItem, Qt.rect(surfaceGridView.x, surfaceGridView.y, surfaceGridView.width, surfaceGridView.height))
     }
 
@@ -51,6 +52,54 @@ Item {
         function onAboutToExit() {
             surfaceModel.updateZOrder()
         }
+        function onSameAppSwitchRequested(prev) {
+            root.switchSameApp(prev)
+        }
+        function onKeyboardFocusLostToContainer() {
+            root.regainKeyboardFocus()
+        }
+    }
+
+    function regainKeyboardFocus() {
+        if (!visible || multitaskview.status !== Multitaskview.Active)
+            return
+        // Of several surviving grids, the first to run takes the focus.
+        if (multitaskview.hasKeyboardFocus())
+            return
+        root.forceActiveFocus()
+    }
+
+    // Move the highlight to the next/previous window of the same application.
+    // The shortcut path uses this too, since it consumes the key press.
+    function switchSameApp(prev) {
+        const repeater = windowLoader.item
+        // The delegates animate through Behavior with the same duration as this
+        // transition, so its running state is the completion signal.
+        if (!visible || !loaderFinished || !repeater
+                || surfaceGridView.state !== "taskview" || enterTransition.running)
+            return
+        // Focus can sit on a delegate (hover or a previous switch) and a non
+        // FocusScope root reports activeFocus false then, so find the selected
+        // delegate first. Only the grid holding the selection may switch: focus
+        // is unique per QML window, while several output grids can be visible.
+        let base = -1
+        for (let i = 0; i < repeater.count; ++i) {
+            const delegate = repeater.itemAt(i)
+            if (delegate && delegate.activeFocus) {
+                base = i
+                break
+            }
+        }
+        // Without a focused delegate, count from the most recently used window
+        // (model row 0) so a plain keyboard entry still moves the highlight.
+        if (base < 0) {
+            if (!root.activeFocus)
+                return
+            base = 0
+        }
+        const target = prev ? surfaceModel.prevSameAppIndex(base)
+                            : surfaceModel.nextSameAppIndex(base)
+        repeater.itemAt(target)?.forceActiveFocus()
     }
 
     Flickable {
@@ -88,6 +137,7 @@ Item {
         ]
         transitions: [
             Transition {
+                id: enterTransition
                 to: "taskview"
                 enabled: root.enableAnimation
                 SequentialAnimation {
@@ -255,7 +305,7 @@ Item {
                             return;
                         if (hovered) {
                             surfaceItemDelegate.forceActiveFocus()
-                        } else {
+                        } else if (surfaceItemDelegate.activeFocus) {
                             root.forceActiveFocus()
                         }
                     }
@@ -327,35 +377,31 @@ Item {
                             anchors.fill: parent
                             color: "transparent"
                         }
-                        onClicked: {
-                            surfaceItemDelegate.visible = false
-                            surfaceItemDelegate.wrapper.closeSurface()
-                        }
+                        // The client may reject the close request; the model removes
+                        // the thumbnail when the surface actually unmaps or is removed.
+                        onClicked: surfaceItemDelegate.wrapper.closeSurface()
                     }
                     Keys.onPressed: function (event) {
+                        const workspace = root.multitaskview.desktop.workspace
+                        const workspaceIndex = root.multitaskview.workspaceIndexForShortcut(
+                            event.nativeScanCode, event.key, event.modifiers)
+                        // Only move to a workspace that exists; otherwise the key keeps its
+                        // navigation meaning.
+                        const targetWorkspace = workspaceIndex >= 0 && wrapper
+                            ? workspace.modelAt(workspaceIndex) : null
+                        if (targetWorkspace) {
+                            // KeyNavigation would move the focus here, because Shift turns a keypad
+                            // digit into a navigation key; accept the event and move the window.
+                            event.accepted = true
+                            workspace.moveSurfaceTo(wrapper, targetWorkspace.id)
+                            return
+                        }
                         if (event.modifiers === Qt.NoModifier) {
                             if (event.key === Qt.Key_Enter || event.key === Qt.Key_Return) {
                                 multitaskview.exit(wrapper)
                             } else if (event.key === Qt.Key_Delete) {
                                 wrapper.closeSurface()
                             }
-                        } else if (event.modifiers === (Qt.MetaModifier | Qt.ShiftModifier)) {
-                            const workspaceNumKeys = [Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6]
-                            const workspaceNumComposedKeys = [Qt.Key_Exclam, Qt.Key_At, Qt.Key_NumberSign, Qt.Key_Dollar, Qt.Key_Percent, Qt.Key_AsciiCircum]
-                            if (workspaceNumKeys.includes(event.key)
-                                    || workspaceNumComposedKeys.includes(event.key)) {
-                                let index = workspaceNumKeys.includes(event.key) ?
-                                        workspaceNumKeys.indexOf(event.key) : workspaceNumComposedKeys.indexOf(event.key)
-                                const ws = root.multitaskview.desktop.workspace.modelAt(index)
-                                if (ws && wrapper)
-                                    root.multitaskview.desktop.workspace.moveSurfaceTo(wrapper, ws.id)
-                            }
-                        } else if (event.modifiers === Qt.AltModifier
-                                   && event.key === Qt.Key_QuoteLeft && loaderFinished) {
-                            surfaceRepeater.itemAt(surfaceModel.nextSameAppIndex(index)).forceActiveFocus()
-                        } else if (event.modifiers === (Qt.AltModifier | Qt.ShiftModifier)
-                                   && event.key === Qt.Key_AsciiTilde && loaderFinished) {
-                            surfaceRepeater.itemAt(surfaceModel.prevSameAppIndex(index)).forceActiveFocus()
                         }
                     }
                     KeyNavigation.right: (loaderFinished && loadedWindowCount > 0) ? surfaceRepeater.itemAt(rightIndex) : null
@@ -378,9 +424,9 @@ Item {
 
                         contentItem: Text {
                             text: wrapper.shellSurface.title
+                            textFormat: Text.PlainText
                             elide: Qt.ElideRight
-                            font.family: root.multitaskview.desktop.config.font
-                            font.pointSize: root.multitaskview.desktop.config.fontSize / 10
+                            font: D.DTK.fontManager.t6
                         }
                         background: Item {
                             Rectangle {
@@ -452,7 +498,7 @@ Item {
                 opacity: multitaskview.taskviewVal
                 contentItem: Text {
                     text: qsTr("No windows")
-                    font.pixelSize: 20
+                    font: D.DTK.fontManager.t4
                     elide: Qt.ElideRight
                     anchors.fill: parent
                     horizontalAlignment: Qt.AlignHCenter

@@ -11,8 +11,8 @@
 #include "placement/placement.h"
 #include "seat/seatmanager.h"
 #include "surface/surfacewrapper.h"
-#include "treelandconfig.hpp"
 #include "treelanduserconfig.hpp"
+#include "dconfig/effectlevel.h"
 #include "workspace/workspace.h"
 
 #include <wcursor.h>
@@ -25,20 +25,500 @@
 #include <wseat.h>
 #include <winputdevice.h>
 
+#include <QDateTime>
 #include <QQuickWindow>
+
+#include <cmath>
+#include <functional>
 
 WAYLIB_SERVER_USE_NAMESPACE
 
 namespace {
 
-void setPrimaryOutputConfig(Output *output)
+bool windowRectsOverlap(const QRectF &a, const QRectF &b)
+{
+    const qreal width = std::min(a.right(), b.right()) - std::max(a.left(), b.left());
+    const qreal height = std::min(a.bottom(), b.bottom()) - std::max(a.top(), b.top());
+    return width > 0.5 && height > 0.5;
+}
+
+qreal windowRectsOverlapArea(const QRectF &a, const QRectF &b)
+{
+    const qreal width = std::max<qreal>(0.0, std::min(a.right(), b.right()) - std::max(a.left(), b.left()));
+    const qreal height = std::max<qreal>(0.0, std::min(a.bottom(), b.bottom()) - std::max(a.top(), b.top()));
+    return width * height;
+}
+
+bool windowSlideBackEnabled()
 {
     auto *server = WaylandServer::instance();
-    if (!server || !output)
-        return;
+    return server && server->isEffectEnabled(server->config(), EffectLevel::WindowSlideBack);
+}
 
-    auto *config = server->globalConfig();
-    config->setPrimaryOutputId(output->getOutputId());
+bool windowSlideFrontEnabled()
+{
+    // The two slide modes are mutually exclusive; slide back wins if both
+    // configuration bits are somehow enabled at once.
+    if (windowSlideBackEnabled())
+        return false;
+    auto *server = WaylandServer::instance();
+    return server && server->isEffectEnabled(server->config(), EffectLevel::WindowSlideFront);
+}
+
+bool windowSlideEffectEnabled()
+{
+    auto *server = WaylandServer::instance();
+    return server
+        && (server->isEffectEnabled(server->config(), EffectLevel::WindowSlideBack)
+            || server->isEffectEnabled(server->config(), EffectLevel::WindowSlideFront));
+}
+
+bool windowStackedAvoidanceEnabled()
+{
+    auto *server = WaylandServer::instance();
+    return server && !windowSlideEffectEnabled()
+        && server->isEffectEnabled(server->config(), EffectLevel::WindowStackedAvoidance);
+}
+
+bool windowCollisionPushEnabled()
+{
+    auto *server = WaylandServer::instance();
+    return server && !windowSlideEffectEnabled()
+        && server->isEffectEnabled(server->config(), EffectLevel::WindowCollisionPush);
+}
+
+bool isNormalAvoidanceWindow(SurfaceWrapper *surface)
+{
+    if (!surface || !surface->shellSurface())
+        return false;
+    const auto type = surface->type();
+    if (type != SurfaceWrapper::Type::XdgToplevel && type != SurfaceWrapper::Type::XWayland)
+        return false;
+    // Normal free-floating windows plus half-screen and quarter-screen tiled
+    // windows participate in avoidance and slide effects.
+    return surface->isNormal() || surface->isTiling();
+}
+
+bool isWindowAvoidanceCandidate(SurfaceWrapper *surface, SurfaceWrapper *active,
+                                Output *activeOutput, int currentWorkspace)
+{
+    if (!surface || surface == active || !isNormalAvoidanceWindow(surface))
+        return false;
+    if (surface->isXWaylandBypassManager() || surface->isMinimized())
+        return false;
+    if (surface->isInputPopupLike() || surface->isIMCandidatePanel() || surface->isSnapMask())
+        return false;
+    if (surface->workspaceId() != -1 && currentWorkspace >= 0
+        && !surface->showOnWorkspace(currentWorkspace))
+        return false;
+    if (activeOutput && surface->ownsOutput() && surface->ownsOutput() != activeOutput)
+        return false;
+    if (surface->isAnimationRunning() || surface->isWindowAnimationRunning())
+        return false;
+    return true;
+}
+
+struct AvoidanceCost
+{
+    qreal movedOverlap = 0;
+    qreal revealedOverlap = 0;
+    qreal obstacleOverlap = 0;
+    qreal movement = 0;
+    qreal preference = 0;
+};
+
+int compareAvoidanceValue(qreal a, qreal b, qreal epsilon = 0.5)
+{
+    if (a < b - epsilon)
+        return -1;
+    if (a > b + epsilon)
+        return 1;
+    return 0;
+}
+
+int compareAvoidanceCost(const AvoidanceCost &a, const AvoidanceCost &b)
+{
+    if (int c = compareAvoidanceValue(a.movedOverlap, b.movedOverlap))
+        return c;
+    if (int c = compareAvoidanceValue(a.revealedOverlap, b.revealedOverlap))
+        return c;
+    if (int c = compareAvoidanceValue(a.obstacleOverlap, b.obstacleOverlap))
+        return c;
+    if (int c = compareAvoidanceValue(a.movement, b.movement))
+        return c;
+    return compareAvoidanceValue(a.preference, b.preference, 0.25);
+}
+
+bool avoidanceCostBetter(const AvoidanceCost &a, const AvoidanceCost &b)
+{
+    return compareAvoidanceCost(a, b) < 0;
+}
+
+bool avoidanceCostCanBeat(const AvoidanceCost &partial, const AvoidanceCost &best)
+{
+    int c = compareAvoidanceValue(partial.movedOverlap, best.movedOverlap);
+    if (c > 0)
+        return false;
+    if (c < 0)
+        return true;
+    c = compareAvoidanceValue(partial.revealedOverlap, best.revealedOverlap);
+    if (c > 0)
+        return false;
+    if (c < 0)
+        return true;
+    c = compareAvoidanceValue(partial.obstacleOverlap, best.obstacleOverlap);
+    if (c > 0)
+        return false;
+    if (c < 0)
+        return true;
+    c = compareAvoidanceValue(partial.movement, best.movement);
+    if (c > 0)
+        return false;
+    if (c < 0)
+        return true;
+    return partial.preference <= best.preference + 0.25;
+}
+
+AvoidanceCost addAvoidanceCost(const AvoidanceCost &a, const AvoidanceCost &b)
+{
+    return { a.movedOverlap + b.movedOverlap,
+             a.revealedOverlap + b.revealedOverlap,
+             a.obstacleOverlap + b.obstacleOverlap,
+             a.movement + b.movement,
+             a.preference + b.preference };
+}
+
+struct AvoidanceCandidate
+{
+    QRectF rect;
+    AvoidanceCost local;
+};
+
+struct AvoidancePlan
+{
+    QList<QRectF> targets;
+    AvoidanceCost cost;
+    bool valid = false;
+};
+
+AvoidancePlan planAvoidanceSetOnce(const QRectF &area, const QList<QRectF> &revealed,
+                                   const QList<QRectF> &obstacles,
+                                   const QList<QRectF> &movers, qreal gap)
+{
+    const int count = movers.size();
+    if (count == 0 || !area.isValid() || area.isEmpty())
+        return {};
+
+    QRectF revealedUnion;
+    for (const QRectF &rect : revealed)
+        revealedUnion = revealedUnion.isNull() ? rect : revealedUnion.united(rect);
+
+    constexpr int nodeBudget = 8000;
+    constexpr int candidateCap = 96;
+    constexpr int beamWidth = 32;
+
+    auto clampInsideArea = [&area](int index, const QList<QRectF> &originals, QPointF pos) {
+        const QSizeF size = originals.at(index).size();
+        if (size.width() <= area.width())
+            pos.setX(qBound(area.left(), pos.x(), area.right() - size.width()));
+        else
+            pos.setX(area.left());
+        if (size.height() <= area.height())
+            pos.setY(qBound(area.top(), pos.y(), area.bottom() - size.height()));
+        else
+            pos.setY(area.top());
+        pos.setX(std::round(pos.x()));
+        pos.setY(std::round(pos.y()));
+        return QRectF(pos, size);
+    };
+
+    QList<QList<AvoidanceCandidate>> candidates(count);
+    for (int i = 0; i < count; ++i) {
+        const QRectF original = movers.at(i);
+        const qreal width = original.width();
+        const qreal height = original.height();
+        QList<qreal> xs;
+        QList<qreal> ys;
+        auto addX = [&](qreal x) {
+            if (width <= area.width())
+                x = qBound(area.left(), x, area.right() - width);
+            else
+                x = area.left();
+            xs.append(std::round(x));
+        };
+        auto addY = [&](qreal y) {
+            if (height <= area.height())
+                y = qBound(area.top(), y, area.bottom() - height);
+            else
+                y = area.top();
+            ys.append(std::round(y));
+        };
+        for (qreal fraction : { 0.0, 0.5, 1.0 }) {
+            addX(area.left() + (area.width() - width) * fraction);
+            addY(area.top() + (area.height() - height) * fraction);
+        }
+        for (const QRectF &rect : revealed) {
+            addX(rect.left() - gap - width);
+            addX(rect.right() + gap);
+            addX(rect.left());
+            addX(rect.right() - width);
+            addX(rect.center().x() - width / 2);
+            addY(rect.top() - gap - height);
+            addY(rect.bottom() + gap);
+            addY(rect.top());
+            addY(rect.bottom() - height);
+            addY(rect.center().y() - height / 2);
+        }
+        for (const QRectF &rect : obstacles) {
+            addX(rect.left() - gap - width);
+            addX(rect.right() + gap);
+            addX(rect.left());
+            addX(rect.right() - width);
+            addY(rect.top() - gap - height);
+            addY(rect.bottom() + gap);
+            addY(rect.top());
+            addY(rect.bottom() - height);
+        }
+        for (int j = 0; j < count; ++j) {
+            if (j == i)
+                continue;
+            const QRectF &other = movers.at(j);
+            addX(other.left() - gap - width);
+            addX(other.right() + gap);
+            addX(other.left());
+            addX(other.right() - width);
+            addY(other.top() - gap - height);
+            addY(other.bottom() + gap);
+            addY(other.top());
+            addY(other.bottom() - height);
+        }
+        auto sortUnique = [](QList<qreal> values) {
+            std::sort(values.begin(), values.end());
+            values.erase(std::unique(values.begin(), values.end(),
+                                     [](qreal a, qreal b) { return std::abs(a - b) < 0.5; }),
+                         values.end());
+            return values;
+        };
+        xs = sortUnique(xs);
+        ys = sortUnique(ys);
+
+        const QPointF centerDelta =
+            original.center() - (revealedUnion.isNull() ? original.center() : revealedUnion.center());
+        const int preferredAxis = std::abs(centerDelta.x()) >= std::abs(centerDelta.y()) ? 0 : 1;
+        const qreal preferredSign =
+            preferredAxis == 0 ? (centerDelta.x() >= 0 ? 1.0 : -1.0)
+                               : (centerDelta.y() >= 0 ? 1.0 : -1.0);
+
+        QList<AvoidanceCandidate> list;
+        for (qreal x : xs) {
+            for (qreal y : ys) {
+                const QRectF rect = clampInsideArea(i, movers, QPointF(x, y));
+                if (std::abs(rect.left() - original.left()) < 0.5
+                    && std::abs(rect.top() - original.top()) < 0.5) {
+                    continue;
+                }
+                qreal revealedOverlap = 0;
+                qreal obstacleOverlap = 0;
+                for (const QRectF &revealedRect : revealed)
+                    revealedOverlap += windowRectsOverlapArea(rect, revealedRect);
+                for (const QRectF &obstacle : obstacles)
+                    obstacleOverlap += windowRectsOverlapArea(rect, obstacle);
+                const qreal dx = rect.left() - original.left();
+                const qreal dy = rect.top() - original.top();
+                const qreal movement = std::abs(dx) + std::abs(dy);
+                const int axis = std::abs(dx) >= std::abs(dy) ? 0 : 1;
+                const qreal sign = axis == 0 ? (dx >= 0 ? 1.0 : -1.0) : (dy >= 0 ? 1.0 : -1.0);
+                qreal preference = (axis == preferredAxis && sign == preferredSign) ? 0.0 : 1.0;
+                if (axis != preferredAxis)
+                    preference += 0.1;
+                AvoidanceCandidate candidate;
+                candidate.rect = rect;
+                candidate.local = { 0, revealedOverlap, obstacleOverlap, movement, preference };
+                list.append(candidate);
+            }
+        }
+        std::sort(list.begin(), list.end(), [](const AvoidanceCandidate &a, const AvoidanceCandidate &b) {
+            return avoidanceCostBetter(a.local, b.local);
+        });
+        QList<AvoidanceCandidate> unique;
+        for (const AvoidanceCandidate &candidate : list) {
+            bool duplicate = false;
+            for (const AvoidanceCandidate &kept : unique) {
+                if (std::abs(kept.rect.left() - candidate.rect.left()) < 0.5
+                    && std::abs(kept.rect.top() - candidate.rect.top()) < 0.5) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate)
+                unique.append(candidate);
+            if (unique.size() >= candidateCap)
+                break;
+        }
+        if (unique.isEmpty()) {
+            // A window that fills the whole area has no other position.
+            AvoidanceCandidate candidate;
+            candidate.rect = original;
+            qreal revealedOverlap = 0;
+            qreal obstacleOverlap = 0;
+            for (const QRectF &revealedRect : revealed)
+                revealedOverlap += windowRectsOverlapArea(original, revealedRect);
+            for (const QRectF &obstacle : obstacles)
+                obstacleOverlap += windowRectsOverlapArea(original, obstacle);
+            candidate.local = { 0, revealedOverlap, obstacleOverlap, 0, 0 };
+            unique.append(candidate);
+        }
+        candidates[i] = unique;
+    }
+
+    QList<int> order;
+    for (int i = 0; i < count; ++i)
+        order.append(i);
+    auto zeroOverlapCount = [&candidates](int index) {
+        int result = 0;
+        for (const AvoidanceCandidate &candidate : candidates.at(index)) {
+            if (candidate.local.revealedOverlap <= 0.5
+                && candidate.local.obstacleOverlap <= 0.5) {
+                ++result;
+            }
+        }
+        return result;
+    };
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const int zeroA = zeroOverlapCount(a);
+        const int zeroB = zeroOverlapCount(b);
+        if (zeroA != zeroB)
+            return zeroA < zeroB;
+        return movers.at(a).width() * movers.at(a).height()
+            > movers.at(b).width() * movers.at(b).height();
+    });
+
+    struct BeamState
+    {
+        QList<QRectF> rects;
+        AvoidanceCost cost;
+    };
+
+    QList<QRectF> bestRects;
+    AvoidanceCost bestCost;
+    bool hasBest = false;
+
+    if (count <= 4) {
+        QList<QRectF> chosen(count);
+        int nodes = 0;
+        std::function<void(int, const AvoidanceCost &)> dfs =
+            [&](int depth, const AvoidanceCost &cost) {
+                if (nodes++ > nodeBudget)
+                    return;
+                if (depth == count) {
+                    if (!hasBest || avoidanceCostBetter(cost, bestCost)) {
+                        bestCost = cost;
+                        bestRects = chosen;
+                        hasBest = true;
+                    }
+                    return;
+                }
+                const int index = order.at(depth);
+                for (const AvoidanceCandidate &candidate : candidates.at(index)) {
+                    if (nodes > nodeBudget)
+                        return;
+                    AvoidanceCost add = candidate.local;
+                    for (int placed = 0; placed < depth; ++placed) {
+                        const int otherIndex = order.at(placed);
+                        add.movedOverlap += windowRectsOverlapArea(candidate.rect,
+                                                                  chosen.at(otherIndex));
+                    }
+                    const AvoidanceCost next = addAvoidanceCost(cost, add);
+                    if (hasBest && !avoidanceCostCanBeat(next, bestCost))
+                        continue;
+                    chosen[index] = candidate.rect;
+                    dfs(depth + 1, next);
+                }
+            };
+        dfs(0, AvoidanceCost{});
+    } else {
+        QList<BeamState> beam;
+        beam.append(BeamState{});
+        for (int depth = 0; depth < count; ++depth) {
+            const int index = order.at(depth);
+            QList<BeamState> next;
+            for (const BeamState &state : beam) {
+                for (const AvoidanceCandidate &candidate : candidates.at(index)) {
+                    AvoidanceCost add = candidate.local;
+                    for (const QRectF &placed : state.rects)
+                        add.movedOverlap += windowRectsOverlapArea(candidate.rect, placed);
+                    BeamState expanded;
+                    expanded.rects = state.rects;
+                    expanded.rects.append(candidate.rect);
+                    expanded.cost = addAvoidanceCost(state.cost, add);
+                    next.append(std::move(expanded));
+                }
+            }
+            std::sort(next.begin(), next.end(), [](const BeamState &a, const BeamState &b) {
+                return avoidanceCostBetter(a.cost, b.cost);
+            });
+            if (next.size() > beamWidth)
+                next.resize(beamWidth);
+            beam = std::move(next);
+        }
+        if (!beam.isEmpty()) {
+            const BeamState &best = beam.constFirst();
+            bestRects.resize(count);
+            for (int depth = 0; depth < count; ++depth)
+                bestRects[order.at(depth)] = best.rects.at(depth);
+            bestCost = best.cost;
+            hasBest = true;
+        }
+    }
+
+    if (!hasBest)
+        return {};
+    AvoidancePlan plan;
+    plan.targets = bestRects;
+    plan.cost = bestCost;
+    plan.valid = true;
+    return plan;
+}
+
+AvoidancePlan planAvoidanceTargets(const QRectF &area, const QList<QRectF> &revealed,
+                                   const QList<QRectF> &obstacles,
+                                   const QList<QRectF> &movers, qreal gap)
+{
+    AvoidancePlan plan = planAvoidanceSetOnce(area, revealed, obstacles, movers, gap);
+    const bool perfect = plan.valid && plan.cost.movedOverlap <= 0.5
+        && plan.cost.revealedOverlap <= 0.5 && plan.cost.obstacleOverlap <= 0.5;
+    if (perfect || gap <= 0.0)
+        return plan;
+
+    AvoidancePlan packed = planAvoidanceSetOnce(area, revealed, obstacles, movers, 0.0);
+    if (!packed.valid)
+        return plan;
+    if (!plan.valid)
+        return packed;
+    if (compareAvoidanceValue(packed.cost.movedOverlap, plan.cost.movedOverlap) < 0
+        || (compareAvoidanceValue(packed.cost.movedOverlap, plan.cost.movedOverlap) == 0
+            && compareAvoidanceValue(packed.cost.revealedOverlap, plan.cost.revealedOverlap) < 0)
+        || (compareAvoidanceValue(packed.cost.movedOverlap, plan.cost.movedOverlap) == 0
+            && compareAvoidanceValue(packed.cost.revealedOverlap, plan.cost.revealedOverlap) == 0
+            && compareAvoidanceValue(packed.cost.obstacleOverlap, plan.cost.obstacleOverlap) < 0)) {
+        return packed;
+    }
+    return plan;
+}
+
+QRectF avoidanceWorkArea(SurfaceWrapper *surface)
+{
+    if (!surface)
+        return {};
+    Output *output = surface->ownsOutput();
+    if (!output && WaylandServer::instance()) {
+        if (auto *root = WaylandServer::instance()->rootContainer())
+            output = root->outputAt(surface->geometry().center());
+    }
+    if (!output)
+        return {};
+    const QRectF area = output->validGeometry();
+    return area.isValid() && !area.isEmpty() ? area : QRectF();
 }
 
 }
@@ -105,7 +585,8 @@ void RootSurfaceContainer::init(WServer *server)
     m_dragSurfaceItem->setVisible(false);
 
     QObject::connect(m_cursor, &WCursor::positionChanged, this, [this] {
-        m_dragSurfaceItem->setPosition(m_cursor->position());
+        if (m_dragSurfaceItem->surface())
+            m_dragSurfaceItem->setPosition(m_cursor->position());
         updateCursorOutput();
     });
 
@@ -153,11 +634,16 @@ void RootSurfaceContainer::destroyForSurface(SurfaceWrapper *wrapper)
 
 void RootSurfaceContainer::addOutput(Output *output)
 {
+    addOutput(output, true);
+}
+
+void RootSurfaceContainer::addOutput(Output *output, bool addToLayout)
+{
     m_outputModel->addObject(output);
-    if (auto *native = output->output())
-        m_outputLayout->autoAdd(native);
-    if (!m_primaryOutput)
-        setPrimaryOutput(output);
+    if (addToLayout) {
+        if (auto *native = output->output())
+            m_outputLayout->autoAdd(native);
+    }
 
     // Register all outputs (including primary and proxy/copy) to ensure
     // LayerSurfaceContainer is initialized for every active display.
@@ -171,36 +657,36 @@ void RootSurfaceContainer::addOutput(Output *output)
         updateSurfaceOutputs(s, SurfaceWrapper::OutputsUpdateReason::AddOutput);
     }
 
-    // A disabled output is dropped by updateSurfaceOutputs(), and a surface can
-    // be left with no output at all (e.g. the screen was turned off by DPMS)
-    // until it is re-enabled. That is not a geometry change, so nothing would
-    // recompute the outputs: the surface would keep an empty frame pacing output
-    // and freeze forever. Recompute here once the output is really enabled
-    // again, which also covers the first enable commit of a newly added output.
-    // A member slot instead of a lambda: Output is recreated (mirror/extension
-    // switching) while its WOutput lives on, so the handler must not capture it,
-    // and UniqueConnection keeps one handler per WOutput however often the
-    // output is registered again.
-    if (auto *native = output->output())
-        QObject::connect(native,
-                         &WOutput::enabledChanged,
-                         this,
-                         &RootSurfaceContainer::onOutputEnabledChanged,
-                         Qt::UniqueConnection);
+    // An output that is not part of the desktop is dropped by
+    // updateSurfaceOutputs(), and a surface can be left with no output at all
+    // until the output joins the desktop. That is not a geometry change, so
+    // nothing would recompute the outputs: the surface would keep an empty frame
+    // pacing output and freeze forever. Recompute here once the output really is
+    // part of the desktop, which also covers the first activation of a newly
+    // added output. Keyed on Output and not on WOutput: this is about desktop
+    // membership, so DPMS (which only switches the panel) must not trigger it.
+    // UniqueConnection keeps one handler per Output however often it is
+    // registered again.
+    QObject::connect(output,
+                     &Output::activeChanged,
+                     this,
+                     &RootSurfaceContainer::onOutputActiveChanged,
+                     Qt::UniqueConnection);
 }
 
-void RootSurfaceContainer::onOutputEnabledChanged()
+void RootSurfaceContainer::onOutputActiveChanged()
 {
-    // enabledChanged() carries no argument, read the new state from the sender.
-    // Disabling keeps the previous behaviour (the lists are cleared only when
-    // something recomputes them); re-enabling is the case that has to heal.
-    auto *woutput = qobject_cast<WOutput *>(sender());
-    if (!woutput || !woutput->isEnabled())
+    // activeChanged() carries no argument, read the new state from the sender.
+    // Leaving the desktop keeps the previous behaviour (the lists are cleared
+    // only when something recomputes them); joining it is the case that has to
+    // heal.
+    auto *output = qobject_cast<Output *>(sender());
+    if (!output || !output->isActive())
         return;
 
-    // The initial output scan disables outputs, so the first valid geometry of
-    // the primary output shows up here. The placement itself happens once: a
-    // later enable does not move the pointer.
+    // The initial output scan leaves outputs inactive until they are restored, so
+    // the first valid geometry of the primary output shows up here. The placement
+    // itself happens once: a later activation does not move the pointer.
     placeCursorOnPrimaryOutput();
 
     // Layer surfaces keep the outputs their OutputLayerSurfaceContainer gave
@@ -219,32 +705,28 @@ void RootSurfaceContainer::removeOutput(Output *output)
 {
     m_outputModel->removeObject(output);
 
-    // Move the primary output away from the removed one *before* the sub containers
-    // are torn down: LayerSurfaceContainer::removeOutput() re-homes layer surfaces
-    // without an explicit output to primaryOutput(), and that must never be the
-    // output being removed (its OutputLayerSurfaceContainer is already gone by
-    // then).
-    movePrimaryOutputAwayFrom(output);
-
     // Finish any move/resize that grabbed a surface on this output before its
     // containers are torn down, so the seats still see them (same order as
     // removeBySubContainer()).
     for (auto *container : std::as_const(m_seatContainers)) {
         if (container->moveResizeSurface() &&
             container->moveResizeSurface()->ownsOutput() == output) {
-            container->endMoveResize();
+            container->endMoveResize(/*alignLayerPosition=*/false,
+                                     SeatSurfaceManager::MoveResizeEnd::Discard);
         }
     }
 
     // The pointer only moves after startup when the output it sits on goes
     // away: dropping it from the layout snaps the pointer to the nearest edge of
     // the remaining outputs, which is why it has to be centered again.
+    auto *native = output->output();
+    const bool inLayout = native && m_outputLayout->outputs().contains(native);
     const QPointF cursorPosition = m_cursor->position();
-    const bool cursorWasOnOutput = output->geometry().contains(cursorPosition);
+    const bool cursorWasOnOutput = inLayout && output->geometry().contains(cursorPosition);
 
-    // A wrapper that is already invalidated has no native output left to drop
-    // from the layout.
-    if (auto *native = output->output())
+    // A wrapper that is already invalidated or intentionally off-layout
+    // (e.g. mirror or disabled output) has no layout entry to drop.
+    if (inLayout)
         m_outputLayout->remove(native);
     SurfaceContainer::removeOutput(output);
 
@@ -253,8 +735,14 @@ void RootSurfaceContainer::removeOutput(Output *output)
 
     auto *seat = WaylandServer::instance()->seat();
     Output *target = m_primaryOutput.data();
-    if (!target)
-        target = m_outputModel->objects().value(0);
+    if (!target) {
+        for (Output *candidate : std::as_const(m_outputModel->objects())) {
+            if (candidate && candidate->isSource()) {
+                target = candidate;
+                break;
+            }
+        }
+    }
     if (!seat || !target || target->geometry().isEmpty())
         return;
 
@@ -280,8 +768,7 @@ void RootSurfaceContainer::cancelMoveResize(SurfaceWrapper *surface)
     // Check all seat containers
     for (auto *container : std::as_const(m_seatContainers)) {
         if (container->moveResizeSurface() == surface) {
-            container->endMoveResize();
-            return;
+            container->cancelMoveResize(surface);
         }
     }
 }
@@ -299,6 +786,18 @@ SurfaceWrapper *RootSurfaceContainer::moveResizeSurface() const
 bool RootSurfaceContainer::isInMoveResize() const
 {
     return isInMoveResizeForSeat(nullptr);
+}
+
+bool RootSurfaceContainer::isSurfaceInMoveResize(const SurfaceWrapper *surface) const
+{
+    if (!surface)
+        return false;
+
+    for (auto *container : std::as_const(m_seatContainers)) {
+        if (container->moveResizeSurface() == surface)
+            return true;
+    }
+    return false;
 }
 
 void RootSurfaceContainer::startMove(SurfaceWrapper *surface)
@@ -341,24 +840,12 @@ void RootSurfaceContainer::addBySubContainer(SurfaceContainer *sub, SurfaceWrapp
         setupSurfaceRequestHandlers(surface);
 
         if (!surface->ownsOutput()) {
-            auto parentSurface = surface->parentSurface();
-            auto output = parentSurface ? parentSurface->ownsOutput() : cursorOutput();
-            if (!output)
-                output = primaryOutput();
-
-            if (auto xdgPopupSurface = qobject_cast<WXdgPopupSurface *>(surface->shellSurface())) {
-                if (parentSurface->type() != SurfaceWrapper::Type::Layer) {
-                    // If parentSurface is Layer surface, follow parentSurface->ownsOutput
-                    // getPopupPosition() is in the parent's surface coordinates;
-                    // map it through the parent wrapper (content offset + paddings).
-                    auto pos = parentSurface->position()
-                        + parentSurface->mapFromSurface(xdgPopupSurface->getPopupPosition());
-                    if (auto op = wlr_output_layout_output_at(m_outputLayout->handle(), pos.x(), pos.y()))
-                        output =
-                            WaylandServer::instance()->getOutput(WOutput::fromHandle(op));
-                }
+            Output *output = outputForPopup(surface);
+            if (!output) {
+                auto *parentSurface = surface->parentSurface();
+                output = parentSurface ? parentSurface->ownsOutput() : cursorOutput();
             }
-            surface->setOwnsOutput(output);
+            surface->setOwnsOutput(output ? output : primaryOutput());
         }
 
         connect(surface, &SurfaceWrapper::geometryChanged, this, [this, surface] {
@@ -372,18 +859,22 @@ void RootSurfaceContainer::addBySubContainer(SurfaceContainer *sub, SurfaceWrapp
 void RootSurfaceContainer::removeBySubContainer(SurfaceContainer *sub, SurfaceWrapper *surface)
 {
     // End move/resize for this surface in all containers
-    for (auto *container : std::as_const(m_seatContainers)) {
-        if (container->moveResizeSurface() == surface) {
-            container->endMoveResize();
-        }
+    cancelMoveResize(surface);
+
+    if (m_collisionActive == surface) {
+        clearCollisionEntries(false, avoidanceContainer());
+        m_collisionActive = nullptr;
     }
+    m_collisionEntries.removeIf([surface](const AvoidanceEntry &entry) {
+        return !entry.surface || entry.surface == surface;
+    });
 
     SurfaceContainer::removeBySubContainer(sub, surface);
 }
 
 bool RootSurfaceContainer::filterSurfaceGeometryChanged(SurfaceWrapper *surface,
                                                         QRectF &newGeometry,
-                                                        [[maybe_unused]] const QRectF &oldGeometry)
+                                                        const QRectF &oldGeometry)
 {
     // Keep the opposite edge at its position when the drag began.
     auto adjustForResize = [](QRectF &geometry,
@@ -403,13 +894,13 @@ bool RootSurfaceContainer::filterSurfaceGeometryChanged(SurfaceWrapper *surface,
     for (auto *container : std::as_const(m_seatContainers)) {
         auto &mrState = container->moveResizeState();
         if (mrState.surface == surface) {
-            const auto &edges = mrState.edges;
-            if (edges != 0 && mrState.settingPositionFlag) {
+            if (mrState.settingPositionFlag) {
                 // CRITICAL: Return true ONLY during recursive updates to prevent infinite loops
                 Q_ASSERT(newGeometry.size() == oldGeometry.size());
                 return true;
             }
 
+            const auto &edges = mrState.edges;
             if (edges != 0) {
                 QRectF adjustedGeo = newGeometry;
                 adjustForResize(adjustedGeo, mrState.startGeometry, edges);
@@ -422,24 +913,33 @@ bool RootSurfaceContainer::filterSurfaceGeometryChanged(SurfaceWrapper *surface,
                 }
                 return false;
             }
+
+            // Size changed while moving: re-anchor on the grab point so the
+            // window shrinks under the cursor, not into its old corner.
+            if (newGeometry.size() != oldGeometry.size()) {
+                WSeat *draggingSeat = container->seat();
+                if (draggingSeat && draggingSeat->cursor()) {
+                    const QPointF aligned = surface->alignToPixelGrid(
+                        container->anchoredPosition(draggingSeat->cursor()->position(),
+                                                    newGeometry.size()));
+                    if (aligned != newGeometry.topLeft()) {
+                        newGeometry.moveTopLeft(aligned);
+                        mrState.settingPositionFlag = true;
+                        surface->setPosition(aligned);
+                        mrState.settingPositionFlag = false;
+                    }
+                }
+            }
+            return false;
         }
     }
 
     return false;
 }
 
-bool RootSurfaceContainer::filterSurfaceStateChange(SurfaceWrapper *surface,
-                                                    [[maybe_unused]] SurfaceWrapper::State newState,
-                                                    [[maybe_unused]] SurfaceWrapper::State oldState)
+void RootSurfaceContainer::endInteractiveMoveResize(SurfaceWrapper *surface)
 {
-    // Check all per-seat containers for move/resize state
-    for (auto *container : std::as_const(m_seatContainers)) {
-        const auto &mrState = container->moveResizeState();
-        if (mrState.surface == surface && mrState.edges != 0)
-            return true;
-    }
-
-    return false;
+    cancelMoveResize(surface);
 }
 
 WOutputLayout *RootSurfaceContainer::outputLayout() const
@@ -477,47 +977,52 @@ Output *RootSurfaceContainer::outputAt(const QPointF &pos) const
     return WaylandServer::instance()->getOutput(WOutput::fromHandle(o));
 }
 
+Output *RootSurfaceContainer::outputForPopup(SurfaceWrapper *surface) const
+{
+    auto *xdgPopup = qobject_cast<WXdgPopupSurface *>(surface->shellSurface());
+    if (!xdgPopup)
+        return nullptr;
+
+    SurfaceWrapper *root = surface->parentSurface();
+    while (root && root->type() == SurfaceWrapper::Type::XdgPopup)
+        root = root->parentSurface();
+    if (!root)
+        return nullptr;
+
+    if (root->type() == SurfaceWrapper::Type::Layer)
+        return root->ownsOutput();
+
+    return outputForAnchor(root->position() + root->mapFromSurface(xdgPopup->getToplevelAnchorPoint()));
+}
+
+Output *RootSurfaceContainer::outputForAnchor(const QPointF &globalAnchor) const
+{
+    if (auto *out = outputAt(globalAnchor))
+        return out;
+
+    double lx = 0.0;
+    double ly = 0.0;
+    wlr_output_layout_closest_point(m_outputLayout->handle(), nullptr,
+                                    globalAnchor.x(), globalAnchor.y(), &lx, &ly);
+    return outputAt(QPointF(lx, ly));
+}
+
 Output *RootSurfaceContainer::primaryOutput() const
 {
     return m_primaryOutput;
 }
 
-void RootSurfaceContainer::setPrimaryOutput(Output *newPrimaryOutput, bool updateDconfig)
+void RootSurfaceContainer::setPrimaryOutput(Output *output)
 {
-    if (m_primaryOutput != newPrimaryOutput) {
-        m_primaryOutput = newPrimaryOutput;
+    if (m_primaryOutput != output) {
+        m_primaryOutput = output;
         Q_EMIT primaryOutputChanged();
-        if (updateDconfig)
-            setPrimaryOutputConfig(newPrimaryOutput);
     }
 
     // The configured primary output is only resolved at the end of the initial
     // output scan, after the first output already became primary, and the call
     // that resolves it may not change the primary at all.
     placeCursorOnPrimaryOutput();
-}
-
-void RootSurfaceContainer::movePrimaryOutputAwayFrom(const Output *output)
-{
-    if (!output || m_primaryOutput != output)
-        return;
-
-    // Entries of the layout can be in intermediate states (copy mode replacement,
-    // pending outputs) where getOutput() cannot resolve them, so skip those instead
-    // of giving up on the first one. Without a remaining output the primary becomes
-    // null: layer surfaces created without an explicit output are then closed
-    // instead of being re-homed to the output being removed.
-    for (auto *o : m_outputLayout->outputs()) {
-        if (o == output->output()) {
-            continue;
-        }
-        if (auto *candidate = WaylandServer::instance()->getOutput(o)) {
-            setPrimaryOutput(candidate);
-            return;
-        }
-    }
-
-    setPrimaryOutput(nullptr);
 }
 
 const QList<Output *> &RootSurfaceContainer::outputs() const
@@ -572,6 +1077,14 @@ void RootSurfaceContainer::placeCursorOnPrimaryOutput()
     m_cursorPlaced = true;
 }
 
+bool RootSurfaceContainer::isActiveLayoutOutput(const Output *output) const
+{
+    if (!output || !output->isSource() || !m_outputLayout)
+        return false;
+    auto *native = output->output();
+    return output->isActive() && m_outputLayout->outputs().contains(native);
+}
+
 void RootSurfaceContainer::updateSurfaceOutputs(SurfaceWrapper *surface,
                                                 SurfaceWrapper::OutputsUpdateReason reason)
 {
@@ -579,18 +1092,20 @@ void RootSurfaceContainer::updateSurfaceOutputs(SurfaceWrapper *surface,
 
     const auto &allOutputs = m_outputModel->objects();
     int enabledOutputs = 0;
+    QSet<WOutput *> activeOutputs;
     for (auto *output : allOutputs) {
-        if (auto *native = output->output(); native && native->isEnabled())
-            ++enabledOutputs;
+        if (!output->isActive())
+            continue;
+        ++enabledOutputs;
+        activeOutputs.insert(output->output());
     }
 
     if (surface->type() != SurfaceWrapper::Type::Layer) {
         for (auto *output : m_outputModel->objects()) {
-            auto *native = output->output();
-            if (!native || !native->isEnabled())
+            if (!isActiveLayoutOutput(output))
                 continue;
 
-            outputs.append(native);
+            outputs.append(output->output());
             if (outputs.size() > 1)
                 break;
         }
@@ -598,26 +1113,25 @@ void RootSurfaceContainer::updateSurfaceOutputs(SurfaceWrapper *surface,
         if (outputs.size() != 1) {
             const QRectF geometry = surface->geometry();
             outputs = m_outputLayout->getIntersectedOutputs(geometry.toRect());
-            outputs.removeIf([](WOutput *output) {
-                return !output->isEnabled();
+            outputs.removeIf([&activeOutputs](WOutput *output) {
+                return !activeOutputs.contains(output);
             });
         }
     } else {
         // Unreachable today: every caller skips layer surfaces (see the loops in
-        // addOutput() and onOutputEnabledChanged()). This branch has no
-        // isEnabled() filter, so making it reachable needs one first, or a layer
-        // surface lands back on an output that is still off.
+        // addOutput() and onOutputActiveChanged()). This branch has no isActive()
+        // filter, so making it reachable needs one first, or a layer surface lands
+        // back on an output that is no longer part of the desktop.
         const QRectF geometry = surface->geometry();
         outputs = m_outputLayout->getIntersectedOutputs(geometry.toRect());
     }
     // A new window's initial position is (0,0) before placement, so geometry-based
     // intersection may not include ownsOutput. Add it to keep outputs consistent.
     auto *owns = surface->ownsOutput();
-    // output() is null once the wrapper was invalidated (its WOutput is gone),
-    // so reading it once is both the liveness check and the value we append.
-    WOutput *ownsOutput = owns ? owns->output() : nullptr;
-    if (surface->positionAutomatic() && ownsOutput && !outputs.contains(ownsOutput))
-        outputs.append(ownsOutput);
+    if (surface->positionAutomatic() && isActiveLayoutOutput(owns)) {
+        if (WOutput *ownsOutput = owns->output(); !outputs.contains(ownsOutput))
+            outputs.append(ownsOutput);
+    }
     surface->noteOutputsUpdate(reason,
                                enabledOutputs,
                                static_cast<int>(allOutputs.size()),
@@ -643,8 +1157,11 @@ void RootSurfaceContainer::ensureSurfaceNormalPositionValid(SurfaceWrapper *surf
 
     QList<QRectF> outputRects;
     outputRects.reserve(outputs().size());
-    for (auto o : std::as_const(outputs()))
+    for (auto o : std::as_const(outputs())) {
+        if (!isActiveLayoutOutput(o))
+            continue;
         outputRects << o->validGeometryForSurface(surface);
+    }
 
     const auto recovered = Placement::recoverVisibility(normalGeo,
                                                         surface->titlebarGeometry(),
@@ -941,7 +1458,9 @@ bool RootSurfaceContainer::beginMoveResizeForSeat(WSeat *seat, SurfaceWrapper *s
 
     if (container->moveResizeState().surface &&
         container->moveResizeState().surface != surface) {
-        container->endMoveResize();
+        // Keep the interrupted drag's geometry and count it as a committed user edit.
+        container->endMoveResize(/*alignLayerPosition=*/false,
+                                 SeatSurfaceManager::MoveResizeEnd::Commit);
     }
 
     const auto state = surface->surfaceState();
@@ -953,29 +1472,30 @@ bool RootSurfaceContainer::beginMoveResizeForSeat(WSeat *seat, SurfaceWrapper *s
     if (container->moveResizeSurface() != surface)
         return false;
 
+    // De-tile: keep tiledGeo as the grab reference so the cursor stays on the
+    // same relative grab point when the restored or client-negotiated size
+    // lands (immediately here if synchronous, or in filterSurfaceGeometryChanged
+    // once the client commits).
+    if (wasTiled && !tiledGeo.isEmpty() && container->moveResizeState().hasInitialPosition) {
+        auto &mrState = container->moveResizeState();
+        mrState.startGeometry = tiledGeo;
+        const QPointF aligned = surface->alignToPixelGrid(
+            container->anchoredPosition(mrState.initialPosition, surface->size()));
+        surface->setPosition(aligned);
+    }
+
     WSeat *actualSeat = seat ? seat : getDefaultSeat();
     const bool hasCursor = actualSeat && actualSeat->cursor();
     const QPointF cursor = hasCursor ? actualSeat->cursor()->position() : QPointF();
-
-    // De-tile: restore saved size, reposition so the cursor stays at the same
-    // relative grab ratio within the window
-    if (wasTiled && !tiledGeo.isEmpty() && hasCursor) {
-        const QSizeF restoredSize = surface->normalGeometry().isValid()
-            ? surface->normalGeometry().size()
-            : tiledGeo.size();
-        const qreal fx =
-            tiledGeo.width() > 0 ? (cursor.x() - tiledGeo.left()) / tiledGeo.width() : 0;
-        const qreal fy =
-            tiledGeo.height() > 0 ? (cursor.y() - tiledGeo.top()) / tiledGeo.height() : 0;
-        QPointF newPos(cursor.x() - fx * restoredSize.width(),
-                       cursor.y() - fy * restoredSize.height());
-        newPos = surface->alignToPixelGrid(newPos);
-        surface->setPosition(newPos);
-        container->moveResizeState().startGeometry = QRectF(newPos, restoredSize);
-    }
-
-    if (actualSeat && actualSeat->cursor())
+    if (hasCursor)
         container->moveResizeState().initialPosition = cursor;
+
+    const QRectF startGeometry = container->moveResizeState().startGeometry;
+    QPointF grabLocal(startGeometry.width() / 2,
+                      qMin(qreal(20), startGeometry.height() / 2));
+    if (hasCursor)
+        grabLocal = cursor - startGeometry.topLeft();
+    surface->beginInteractiveMoveResize(edges == Qt::Edges(), grabLocal);
 
     return true;
 }
@@ -1005,14 +1525,15 @@ QQuickItem *RootSurfaceContainer::ensureEdgeTilePreview()
 
 void RootSurfaceContainer::updateEdgeTilePreview(SurfaceWrapper::TileMode mode, Output *out, WSeat *seat)
 {
+    if (mode == SurfaceWrapper::TileMode::None || !out) {
+        if (m_edgeTilePreview)
+            m_edgeTilePreview->setVisible(false);
+        return;
+    }
+
     auto *preview = ensureEdgeTilePreview();
     if (!preview)
         return;
-
-    if (mode == SurfaceWrapper::TileMode::None || !out) {
-        preview->setVisible(false);
-        return;
-    }
 
     const QRectF geo = out->tileGeometry(mode);
     if (!geo.isValid()) {
@@ -1107,7 +1628,7 @@ void RootSurfaceContainer::detectEdgeTilingForSeat(WSeat *seat)
                     break;
                 }
                 for (Output *o : outputs()) {
-                    if (o == out)
+                    if (o == out || !isActiveLayoutOutput(o))
                         continue;
                     if (o->geometry().contains(samplePt)) {
                         innerBorder = true;
@@ -1143,11 +1664,400 @@ void RootSurfaceContainer::detectEdgeTilingForSeat(WSeat *seat)
     }
 }
 
+SeatSurfaceManager *RootSurfaceContainer::avoidanceContainer() const
+{
+    if (m_seatContainers.isEmpty())
+        return nullptr;
+    return getSeatContainerOrDefault(nullptr);
+}
+
+QList<SurfaceWrapper *> RootSurfaceContainer::surfacesAbove(SurfaceWrapper *surface) const
+{
+    QList<SurfaceWrapper *> result;
+    if (!surface || !surface->parentItem())
+        return result;
+    QQuickItem *parent = surface->parentItem();
+    const auto children = parent->childItems();
+    const int index = children.indexOf(surface);
+    if (index < 0)
+        return result;
+    for (int i = index + 1; i < children.size(); ++i) {
+        auto *wrapper = qobject_cast<SurfaceWrapper *>(children.at(i));
+        if (wrapper && wrapper->parentItem() == parent)
+            result.append(wrapper);
+    }
+    return result;
+}
+
+void RootSurfaceContainer::clearCollisionEntries(bool restore, SeatSurfaceManager *container)
+{
+    if (!container)
+        container = const_cast<RootSurfaceContainer *>(this)->avoidanceContainer();
+    if (restore && container) {
+        for (const auto &entry : std::as_const(m_collisionEntries)) {
+            if (entry.surface)
+                container->animateAvoidedWindow(entry.surface, entry.originalGeometry.topLeft());
+        }
+    }
+    m_collisionEntries.clear();
+}
+
+void RootSurfaceContainer::applyRaisedWindowEffects(SurfaceWrapper *active,
+                                                    const QList<SurfaceWrapper *> &coveringAbove)
+{
+    if (!active || !isNormalAvoidanceWindow(active))
+        return;
+    auto *container = avoidanceContainer();
+    if (!container)
+        return;
+
+    auto *server = WaylandServer::instance();
+    auto *workspace = server ? server->workspace() : nullptr;
+    const int currentWorkspace = workspace
+        ? (workspace->current() ? workspace->current()->id() : workspace->currentIndex())
+        : -1;
+    Output *activeOutput = outputAt(active->geometry().center());
+    if (!activeOutput)
+        activeOutput = active->ownsOutput();
+
+    QList<SurfaceWrapper *> covering;
+    for (SurfaceWrapper *other : coveringAbove) {
+        if (!isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace))
+            continue;
+        if (!windowRectsOverlap(active->geometry(), other->geometry()))
+            continue;
+        if (!covering.contains(other))
+            covering.append(other);
+    }
+    if (covering.isEmpty())
+        return;
+
+    // Ignore duplicate activation/raise notifications for the same surface
+    // and covering set in quick succession (for example a click activating a
+    // window followed immediately by its startSystemMove activation request).
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastRaiseEffectSurface == active && m_lastRaiseEffectTime > 0
+        && now - m_lastRaiseEffectTime < 1000) {
+        bool sameCovering = m_lastRaiseEffectCovering.size() == covering.size();
+        for (int i = 0; sameCovering && i < covering.size(); ++i)
+            sameCovering = m_lastRaiseEffectCovering.at(i) == covering.at(i);
+        if (sameCovering)
+            return;
+    }
+    m_lastRaiseEffectSurface = active;
+    m_lastRaiseEffectCovering.clear();
+    for (SurfaceWrapper *other : covering)
+        m_lastRaiseEffectCovering.append(other);
+    m_lastRaiseEffectTime = now;
+    if (container->hasActiveSlideAnimation())
+        container->finishSlideAnimations();
+
+    QList<QRectF> staticObstacles;
+    for (SurfaceWrapper *other : surfaces()) {
+        if (other == active || covering.contains(other))
+            continue;
+        if (!isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace))
+            continue;
+        staticObstacles.append(other->geometry());
+    }
+
+    QRectF area = activeOutput ? activeOutput->validGeometry() : avoidanceWorkArea(active);
+    if (!area.isValid() || area.isEmpty())
+        area = avoidanceWorkArea(active);
+
+    if (windowSlideFrontEnabled()) {
+        QList<QRectF> coverRects;
+        for (SurfaceWrapper *other : covering)
+            coverRects.append(other->geometry());
+        QRectF target = active->geometry();
+        if (area.isValid() && !area.isEmpty()) {
+            const AvoidancePlan plan = planAvoidanceTargets(
+                area, coverRects, staticObstacles, { active->geometry() }, 20.0);
+            if (plan.valid && !plan.targets.isEmpty())
+                target = plan.targets.constFirst();
+        }
+        // Slide front (back -> front): start visually behind the covering
+        // window(s), slide out from under them, then move above them at the
+        // midpoint and slide back over them to the original place.
+        active->stackBefore(covering.constFirst());
+        container->animateSlideWindow(active, target.topLeft(), active->position(),
+                                      active);
+        return;
+    }
+
+    // Slide back (front -> back) slides covering windows out above the raised
+    // window, then puts the raised window back on top at the midpoint so the
+    // covering windows slide back behind it.  Stacked-window avoidance uses
+    // the same displacement but keeps the windows where they are.
+    const bool slideBack = windowSlideBackEnabled();
+    if (slideBack) {
+        for (SurfaceWrapper *other : covering)
+            other->stackToLast();
+    }
+    QList<QRectF> moverRects;
+    for (SurfaceWrapper *other : covering)
+        moverRects.append(other->geometry());
+    AvoidancePlan plan;
+    if (area.isValid() && !area.isEmpty()) {
+        plan = planAvoidanceTargets(area, { active->geometry() }, staticObstacles,
+                                    moverRects, 20.0);
+    }
+    for (int i = 0; i < covering.size(); ++i) {
+        SurfaceWrapper *other = covering.at(i);
+        const QRectF original = other->geometry();
+        const QRectF target = (plan.valid && i < plan.targets.size())
+            ? plan.targets.at(i)
+            : original;
+        if (slideBack) {
+            container->animateSlideWindow(other,
+                                          target.topLeft(),
+                                          other->position(), active);
+        } else {
+            container->animateAvoidedWindow(other, target.topLeft());
+        }
+    }
+}
+
+QRectF RootSurfaceContainer::updateWindowAvoidance(SurfaceWrapper *active,
+                                                   const QRectF &proposedGeometry,
+                                                   bool clampActive,
+                                                   SeatSurfaceManager *container)
+{
+    if (!active || !container)
+        return proposedGeometry;
+
+    if (!isNormalAvoidanceWindow(active)) {
+        clearCollisionEntries(true, container);
+        return proposedGeometry;
+    }
+
+    QRectF proposed = proposedGeometry;
+    auto *server = WaylandServer::instance();
+    auto *workspace = server ? server->workspace() : nullptr;
+    const int currentWorkspace = workspace
+        ? (workspace->current() ? workspace->current()->id() : workspace->currentIndex())
+        : -1;
+    Output *activeOutput = outputAt(proposed.center());
+    if (!activeOutput)
+        activeOutput = active->ownsOutput();
+    const QRectF area = activeOutput ? activeOutput->validGeometry()
+                                     : avoidanceWorkArea(active);
+
+    auto &entries = m_collisionEntries;
+    entries.removeIf([](const AvoidanceEntry &entry) { return !entry.surface; });
+
+    auto findEntry = [&entries](SurfaceWrapper *surface) {
+        for (int i = 0; i < entries.size(); ++i) {
+            if (entries.at(i).surface == surface)
+                return i;
+        }
+        return -1;
+    };
+
+    // Windows whose original area no longer intersects the active window
+    // return to where they were before the active window pushed them away.
+    for (auto it = entries.begin(); it != entries.end();) {
+        SurfaceWrapper *other = it->surface;
+        if (!isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace)
+            || !windowRectsOverlap(proposed, it->originalGeometry)) {
+            if (other)
+                container->animateAvoidedWindow(other, it->originalGeometry.topLeft());
+            it = entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Avoid all overlapping normal/tiled windows, including windows that
+    // already overlapped when the window was activated or the drag started.
+    const auto allSurfaces = surfaces();
+    for (SurfaceWrapper *other : allSurfaces) {
+        if (!isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace))
+            continue;
+        if (findEntry(other) >= 0)
+            continue;
+        const QRectF original = other->geometry();
+        if (!windowRectsOverlap(proposed, original))
+            continue;
+        AvoidanceEntry entry;
+        entry.surface = other;
+        entry.originalGeometry = original;
+        entry.targetGeometry = original;
+        entries.append(entry);
+    }
+
+    if (entries.isEmpty())
+        return proposed;
+
+    auto planCurrent = [&]() -> AvoidancePlan {
+        QRectF planArea = area;
+        if (!planArea.isValid() || planArea.isEmpty()) {
+            planArea = proposed;
+            for (const auto &entry : std::as_const(entries))
+                planArea = planArea.united(entry.originalGeometry);
+            for (SurfaceWrapper *other : allSurfaces) {
+                if (!other || other == active || findEntry(other) >= 0)
+                    continue;
+                if (!isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace))
+                    continue;
+                planArea = planArea.united(other->geometry());
+            }
+            planArea = planArea.adjusted(-1, -1, 1, 1);
+        }
+        QList<QRectF> movers;
+        movers.reserve(entries.size());
+        for (const auto &entry : std::as_const(entries))
+            movers.append(entry.originalGeometry);
+        QList<QRectF> obstacles;
+        for (SurfaceWrapper *other : allSurfaces) {
+            if (!other || other == active || findEntry(other) >= 0)
+                continue;
+            if (!isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace))
+                continue;
+            obstacles.append(other->geometry());
+        }
+        return planAvoidanceTargets(planArea, { proposed }, obstacles, movers, 0.0);
+    };
+
+    AvoidancePlan lastPlan;
+    for (int pass = 0; pass < 4; ++pass) {
+        for (auto it = entries.begin(); it != entries.end();) {
+            SurfaceWrapper *other = it->surface;
+            if (!other
+                || !isWindowAvoidanceCandidate(other, active, activeOutput, currentWorkspace)
+                || !windowRectsOverlap(proposed, it->originalGeometry)) {
+                if (other)
+                    container->animateAvoidedWindow(other, it->originalGeometry.topLeft());
+                it = entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (entries.isEmpty())
+            return proposed;
+
+        const AvoidancePlan plan = planCurrent();
+        lastPlan = plan;
+        if (!plan.valid || plan.targets.size() != entries.size())
+            break;
+
+        if (clampActive) {
+            bool adjusted = false;
+            for (int i = 0; i < entries.size(); ++i) {
+                const QRectF &target = plan.targets.at(i);
+                if (!windowRectsOverlap(proposed, target))
+                    continue;
+                const qreal leftShift = proposed.right() - target.left();
+                const qreal rightShift = target.right() - proposed.left();
+                const qreal upShift = proposed.bottom() - target.top();
+                const qreal downShift = target.bottom() - proposed.top();
+                QRectF adjustedRect = proposed;
+                if (leftShift <= rightShift && leftShift <= upShift && leftShift <= downShift)
+                    adjustedRect.moveLeft(proposed.left() - leftShift);
+                else if (rightShift <= upShift && rightShift <= downShift)
+                    adjustedRect.moveLeft(proposed.left() + rightShift);
+                else if (upShift <= downShift)
+                    adjustedRect.moveTop(proposed.top() - upShift);
+                else
+                    adjustedRect.moveTop(proposed.top() + downShift);
+                adjustedRect.moveTopLeft(active->alignToPixelGrid(adjustedRect.topLeft()));
+                if (adjustedRect.topLeft() != proposed.topLeft()) {
+                    proposed = adjustedRect;
+                    adjusted = true;
+                    break;
+                }
+            }
+            if (adjusted)
+                continue;
+        }
+
+        for (int i = 0; i < entries.size(); ++i) {
+            SurfaceWrapper *other = entries.at(i).surface;
+            if (!other)
+                continue;
+            const QRectF target = plan.targets.at(i);
+            entries[i].targetGeometry = target;
+            container->animateAvoidedWindow(other, target.topLeft());
+        }
+        return proposed;
+    }
+
+    if (lastPlan.valid && lastPlan.targets.size() == entries.size()) {
+        for (int i = 0; i < entries.size(); ++i) {
+            SurfaceWrapper *other = entries.at(i).surface;
+            if (!other)
+                continue;
+            const QRectF target = lastPlan.targets.at(i);
+            entries[i].targetGeometry = target;
+            container->animateAvoidedWindow(other, target.topLeft());
+        }
+    }
+    return proposed;
+}
+
+bool RootSurfaceContainer::isSlideEffectRunning() const
+{
+    auto *container = const_cast<RootSurfaceContainer *>(this)->avoidanceContainer();
+    return container && container->hasActiveSlideAnimation();
+}
+
+void RootSurfaceContainer::onActiveSurfaceChanged(SurfaceWrapper *surface,
+                                                  const QList<SurfaceWrapper *> &coveringAbove)
+{
+    if (!surface || !isNormalAvoidanceWindow(surface))
+        return;
+    if (windowSlideEffectEnabled() || windowStackedAvoidanceEnabled())
+        applyRaisedWindowEffects(surface, coveringAbove);
+}
+
+void RootSurfaceContainer::refreshWindowAvoidance()
+{
+    // Avoidance is applied once when a window is raised / collides; only the
+    // collision-push tracking needs to be dropped if the feature is disabled.
+    if (windowCollisionPushEnabled())
+        return;
+    if (!m_collisionEntries.isEmpty() || m_collisionActive) {
+        clearCollisionEntries(false, avoidanceContainer());
+        m_collisionActive = nullptr;
+    }
+}
+
+QRectF RootSurfaceContainer::avoidOtherWindows(SeatSurfaceManager *container,
+                                               const QRectF &proposedGeometry)
+{
+    if (!container)
+        return proposedGeometry;
+    SurfaceWrapper *active = container->moveResizeState().surface;
+    if (!active)
+        return proposedGeometry;
+    if (!windowCollisionPushEnabled()) {
+        if (!m_collisionEntries.isEmpty() || m_collisionActive) {
+            clearCollisionEntries(false, container);
+            m_collisionActive = nullptr;
+        }
+        return proposedGeometry;
+    }
+    if (m_collisionActive != active) {
+        clearCollisionEntries(true, container);
+        m_collisionActive = active;
+    }
+    return updateWindowAvoidance(active, proposedGeometry,
+                                 container->moveResizeState().edges == Qt::Edges(), container);
+}
+
+void RootSurfaceContainer::finishWindowAvoidance(SeatSurfaceManager *container, bool restore)
+{
+    clearCollisionEntries(restore, container);
+    m_collisionActive = nullptr;
+}
+
 void RootSurfaceContainer::endMoveResizeForSeat(WSeat *seat)
 {
     auto *container = getSeatContainerOrDefault(seat);
     if (container) {
-        container->endMoveResize(/*alignLayerPosition=*/true);
+        container->endMoveResize(/*alignLayerPosition=*/true,
+                                 SeatSurfaceManager::MoveResizeEnd::Commit,
+                                 /*applyDetectedTile=*/true);
     }
     updateEdgeTilePreview(SurfaceWrapper::TileMode::None, nullptr);
 }

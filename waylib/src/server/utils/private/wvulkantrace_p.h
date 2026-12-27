@@ -4,6 +4,7 @@
 #pragma once
 
 #include <wglobal.h>
+
 #include <wlr_fwd.h>
 
 #include <QtCore/qglobal.h>
@@ -75,7 +76,9 @@ enum class Work {
     // cost apart from a Waylib one.
     QtBeginFrame,
     SyncBatch,
-    Count = SyncBatch,
+    // CPU time spent waiting on the submitted frame, outside endFrame().
+    GpuWait,
+    Count = GpuWait,
 };
 
 struct CleanupToken {

@@ -48,6 +48,13 @@ enum Feature : int
     DockPreview,
     CaptureToolbar,
     EdgeTilePreview,
+    WindowDragTranslucency,
+    WindowWobble,
+    WindowCloseShatter,
+    WindowStackedAvoidance,
+    WindowCollisionPush,
+    WindowSlideFront,
+    WindowSlideBack,
     FeatureCount,
 };
 
@@ -112,6 +119,13 @@ inline constexpr std::array<std::pair<QStringView, EffectLevel::Feature>,
         { u"animationDockPreview", EffectLevel::DockPreview },
         { u"animationCaptureToolbar", EffectLevel::CaptureToolbar },
         { u"animationEdgeTilePreview", EffectLevel::EdgeTilePreview },
+        { u"effectWindowDragTranslucency", EffectLevel::WindowDragTranslucency },
+        { u"effectWindowWobble", EffectLevel::WindowWobble },
+        { u"effectWindowCloseShatter", EffectLevel::WindowCloseShatter },
+        { u"effectWindowStackedAvoidance", EffectLevel::WindowStackedAvoidance },
+        { u"effectWindowCollisionPush", EffectLevel::WindowCollisionPush },
+        { u"effectWindowSlideFront", EffectLevel::WindowSlideFront },
+        { u"effectWindowSlideBack", EffectLevel::WindowSlideBack },
     } };
 
 inline bool parseEffectFeature(QStringView keyword, EffectLevel::Feature *out)
@@ -276,6 +290,13 @@ inline EffectMask effectMaskForConfig(const UserConfig *config)
     set(EffectLevel::DockPreview, config->animationDockPreview());
     set(EffectLevel::CaptureToolbar, config->animationCaptureToolbar());
     set(EffectLevel::EdgeTilePreview, config->animationEdgeTilePreview());
+    set(EffectLevel::WindowDragTranslucency, config->effectWindowDragTranslucency());
+    set(EffectLevel::WindowWobble, config->effectWindowWobble());
+    set(EffectLevel::WindowCloseShatter, config->effectWindowCloseShatter());
+    set(EffectLevel::WindowStackedAvoidance, config->effectWindowStackedAvoidance());
+    set(EffectLevel::WindowCollisionPush, config->effectWindowCollisionPush());
+    set(EffectLevel::WindowSlideFront, config->effectWindowSlideFront());
+    set(EffectLevel::WindowSlideBack, config->effectWindowSlideBack());
     return mask;
 }
 
@@ -361,4 +382,24 @@ inline void applyEffectMaskToConfig(UserConfig *config, EffectMask mask)
                    &UserConfig::animationCaptureToolbar, &UserConfig::setAnimationCaptureToolbar);
     syncEffectBool(config, mask, EffectLevel::EdgeTilePreview,
                    &UserConfig::animationEdgeTilePreview, &UserConfig::setAnimationEdgeTilePreview);
+    syncEffectBool(config, mask, EffectLevel::WindowDragTranslucency,
+                   &UserConfig::effectWindowDragTranslucency,
+                   &UserConfig::setEffectWindowDragTranslucency);
+    syncEffectBool(config, mask, EffectLevel::WindowWobble,
+                   &UserConfig::effectWindowWobble, &UserConfig::setEffectWindowWobble);
+    syncEffectBool(config, mask, EffectLevel::WindowCloseShatter,
+                   &UserConfig::effectWindowCloseShatter,
+                   &UserConfig::setEffectWindowCloseShatter);
+    syncEffectBool(config, mask, EffectLevel::WindowStackedAvoidance,
+                   &UserConfig::effectWindowStackedAvoidance,
+                   &UserConfig::setEffectWindowStackedAvoidance);
+    syncEffectBool(config, mask, EffectLevel::WindowCollisionPush,
+                   &UserConfig::effectWindowCollisionPush,
+                   &UserConfig::setEffectWindowCollisionPush);
+    syncEffectBool(config, mask, EffectLevel::WindowSlideFront,
+                   &UserConfig::effectWindowSlideFront,
+                   &UserConfig::setEffectWindowSlideFront);
+    syncEffectBool(config, mask, EffectLevel::WindowSlideBack,
+                   &UserConfig::effectWindowSlideBack,
+                   &UserConfig::setEffectWindowSlideBack);
 }

@@ -5,6 +5,8 @@
 #include "wayliblogging.h"
 #include "wrenderhelper.h"
 #include "woutput.h"
+#include "woutputviewport.h"
+#include "wpointer.h"
 #include "platformplugin/types.h"
 #include "private/wglobal_p.h"
 
@@ -19,6 +21,9 @@
 
 #include <QWindow>
 #include <QQuickWindow>
+#include <algorithm>
+#include <optional>
+#include <vector>
 #ifndef QT_NO_OPENGL
 #include <QOpenGLContext>
 #endif
@@ -29,11 +34,10 @@ WAYLIB_SERVER_BEGIN_NAMESPACE
 class Q_DECL_HIDDEN WOutputHelperPrivate : public WObjectPrivate
 {
 public:
-    WOutputHelperPrivate(WOutput *output, WOutputHelper *qq, bool c /*contentIsDirty*/)
+    WOutputHelperPrivate(WOutput *output, WOutputHelper *qq)
         : WObjectPrivate(qq)
         , output(output)
         , outputWindow(new QW::Window)
-        , contentIsDirty(c)
         , forceModeset(true)
     {
         wlr_output_state_init(&state);
@@ -42,14 +46,11 @@ public:
         outputWindow->setScreen(QWlrootsIntegration::instance()->getScreenFrom(output)->screen());
         outputWindow->create();
 
-        // In wlroots, damage is triggered after a cursor move.
-        // However, Waylib uses a custom cursor instead of having wlroots render it.
-        // So, we don't need to listen to the damage signal."
-        // (damage handled via wlr_output events.damage listener)
         QObject::connect(output, &WOutput::modeChanged, qq, [this] {
-            if (renderHelper)
+            if (renderHelper && this->output)
                 renderHelper->setSize(this->output->size());
         }, Qt::QueuedConnection); // reset buffer on later, because it's rendering
+        QObject::connect(output, &WOutput::beforeDestroy, qq, &WOutputHelper::invalidate);
     }
 
     ~WOutputHelperPrivate() {
@@ -68,23 +69,18 @@ public:
         return static_cast<QWlrootsOutputWindow*>(outputWindow->handle());
     }
 
-    void setContentIsDirty(bool newValue);
-
     wlr_buffer *acquireBuffer(wlr_swapchain **sc);
-
-    inline void update() {
-        setContentIsDirty(true);
-        wlr_output_schedule_frame(qwoutput());
-    }
 
     W_DECLARE_PUBLIC(WOutputHelper)
     WOutput *output;
     wlr_output_state state;
     wlr_output_layer_state_array layersCache;
+    std::vector<WBufferUnlockPtr> layerBuffers;
+    bool layersActive = false;
+    bool retryLayersInSoftware = false;
     QWindow *outputWindow;
     WRenderHelper *renderHelper = nullptr;
 
-    uint contentIsDirty:1;
     // The first commit of a helper must resynchronize the kernel CRTC mode.
     // After a VT switch, fbcon may leave the CRTC on a different mode than the
     // output's cached current_mode. A buffer/color-only commit then contains an
@@ -99,22 +95,57 @@ public:
     bool queryKernelMode(int *width, int *height, int *refresh) const;
 
     struct CommitJobEntry {
-        std::function<void(bool, WOutputHelper::ExtraState)> jobWithState;
+        WOutputHelper::CommitJobWithState jobWithState;
     };
     QList<CommitJobEntry> beforeCommitJobs;
     QList<CommitJobEntry> afterCommitJobs;
 
     // External state (mode/scale/transform/enabled) separate from internal (buffer/damage)
-    WOutputHelper::ExtraState extraState;
-};
+    WOutputHelper::ExtraState extraState = nullptr;
 
-void WOutputHelperPrivate::setContentIsDirty(bool newValue)
-{
-    if (contentIsDirty == newValue)
-        return;
-    contentIsDirty = newValue;
-    Q_EMIT q_func()->contentIsDirtyChanged();
-}
+    // ExtraState is shared and can be edited in place by a commit job.
+    // Remember values, not its address, before recording the primary pass.
+    struct FrameConfig {
+        uint32_t sequence, format, fields;
+        const wlr_output_mode *mode;
+        int width, height, refresh;
+        float scale;
+        wl_output_transform transform;
+        bool enabled;
+        const wlr_color_transform *color;
+        WOutputViewport *viewport;
+        QQuickItem *input;
+        QRectF source, target;
+        qreal dpr;
+        QMatrix4x4 transformMatrix;
+        WGlobal::ColorLoadPolicy load;
+        bool captureLocked, softwareCursorLocked, disableHardwareLayers, ignoreSoftwareLayers;
+        bool operator==(const FrameConfig &) const = default;
+    };
+    std::optional<FrameConfig> frameConfig;
+
+    FrameConfig currentConfig(WOutputViewport *viewport) const
+    {
+        const auto *out = qwoutput();
+        const auto *s = extraState.get();
+        const uint32_t fields = s ? s->committed : 0;
+        const bool mode = fields & WLR_OUTPUT_STATE_MODE;
+        const bool custom = mode && s->mode_type == WLR_OUTPUT_STATE_MODE_CUSTOM;
+        return {out->commit_seq, out->render_format, fields,
+                mode ? (custom ? nullptr : s->mode) : out->current_mode,
+                custom ? s->custom_mode.width : out->width,
+                custom ? s->custom_mode.height : out->height,
+                custom ? s->custom_mode.refresh : out->refresh,
+                fields & WLR_OUTPUT_STATE_SCALE ? s->scale : out->scale,
+                fields & WLR_OUTPUT_STATE_TRANSFORM ? s->transform : out->transform,
+                fields & WLR_OUTPUT_STATE_ENABLED ? s->enabled : out->enabled,
+                fields & WLR_OUTPUT_STATE_COLOR_TRANSFORM ? s->color_transform : nullptr,
+                viewport, viewport->input(), viewport->effectiveSourceRect(), viewport->targetRect(),
+                viewport->devicePixelRatio(), viewport->renderMatrix(), viewport->colorLoadPolicy(),
+                out->attach_render_locks > 0, out->software_cursor_locks > 0,
+                viewport->disableHardwareLayers(), viewport->ignoreSoftwareLayers()};
+    }
+};
 
 wlr_buffer *WOutputHelperPrivate::acquireBuffer(wlr_swapchain **sc)
 {
@@ -124,7 +155,7 @@ wlr_buffer *WOutputHelperPrivate::acquireBuffer(wlr_swapchain **sc)
     // The primary rendering path uses WOutput::configurePrimarySwapchain with
     // deferred replacement instead, so fail safely here rather than
     // introducing an untested retire mechanism.
-    if (output->renderer() && wlr_renderer_is_vk(output->renderer())) {
+    if (WRenderHelper::isVulkanRenderer(output->renderer())) {
         qCWarning(lcWlOutputHelper)
             << "acquireBuffer is not supported with the Vulkan renderer"
             << "output" << output;
@@ -143,6 +174,9 @@ wlr_buffer *WOutputHelperPrivate::acquireBuffer(wlr_swapchain **sc)
 
 bool WOutputHelperPrivate::queryKernelMode(int *width, int *height, int *refresh) const
 {
+    if (!output)
+        return false;
+
     wlr_output *wlrOutput = qwoutput();
     if (!wlrOutput || !wlr_output_is_drm(wlrOutput) || !wlrOutput->backend)
         return false;
@@ -181,6 +215,9 @@ bool WOutputHelperPrivate::queryKernelMode(int *width, int *height, int *refresh
 
 bool WOutputHelperPrivate::kernelModeMismatch() const
 {
+    if (!output)
+        return false;
+
     wlr_output *wlrOutput = qwoutput();
     if (!wlrOutput)
         return false;
@@ -206,16 +243,10 @@ bool WOutputHelperPrivate::kernelModeMismatch() const
     return kernelWidth != wlrOutput->width || kernelHeight != wlrOutput->height;
 }
 
-WOutputHelper::WOutputHelper(WOutput *output, bool contentIsDirty, QObject *parent)
-    : QObject(parent)
-    , WObject(*new WOutputHelperPrivate(output, this, contentIsDirty))
-{
-}
-
 WOutputHelper::WOutputHelper(WOutput *output, QObject *parent)
-    : WOutputHelper(output, true, parent)
+    : QObject(parent)
+    , WObject(*new WOutputHelperPrivate(output, this))
 {
-
 }
 
 WOutput *WOutputHelper::output() const
@@ -276,6 +307,8 @@ wlr_buffer *WOutputHelper::buffer() const
 QSize WOutputHelper::pendingSize() const
 {
     W_DC(WOutputHelper);
+    if (!d->output)
+        return {};
     if (d->extraState && (d->extraState->committed & WLR_OUTPUT_STATE_MODE)) {
         if (d->extraState->mode_type == WLR_OUTPUT_STATE_MODE_FIXED && d->extraState->mode)
             return QSize(d->extraState->mode->width, d->extraState->mode->height);
@@ -299,34 +332,129 @@ const pixman_region32 *WOutputHelper::damage() const
     return &d->state.damage;
 }
 
+// wlroots requires an entry for every existing layer, including planes
+// disabled by clipping, a capture lock, or a switch to software composition.
+static void completeLayerState(wlr_output *output, wlr_output_layer_state_array &layers)
+{
+    if (layers.size() == wl_list_length(&output->layers))
+        return;
+    wlr_output_layer *layer;
+    wl_list_for_each(layer, &output->layers, link) {
+        if (std::none_of(layers.cbegin(), layers.cend(),
+                         [layer](const auto &state) { return state.layer == layer; })) {
+            wlr_output_layer_state disabled = {};
+            disabled.layer = layer;
+            layers.append(disabled);
+        }
+    }
+}
+
 void WOutputHelper::setLayers(const wlr_output_layer_state_array &layers)
 {
     W_D(WOutputHelper);
 
     d->layersCache = layers;
-
-    if (!layers.isEmpty()) {
-        wlr_output_state_set_layers(&d->state, d->layersCache.data(), layers.length());
+    if (!layers.isEmpty() || d->layersActive)
+        completeLayerState(d->qwoutput(), d->layersCache);
+    d->layerBuffers.clear();
+    if (!d->layersCache.isEmpty()) {
+        // wlr_output_state_set_layers borrows both the array and its buffers.
+        for (const auto &layer : std::as_const(d->layersCache)) {
+            if (layer.buffer)
+                d->layerBuffers.emplace_back(wlr_buffer_lock(layer.buffer));
+        }
+        wlr_output_state_set_layers(&d->state, d->layersCache.data(), d->layersCache.size());
     } else {
         d->state.layers = nullptr;
+        d->state.layers_len = 0;
         d->state.committed &= (~WLR_OUTPUT_STATE_LAYERS);
     }
 }
 
-bool WOutputHelper::commit()
+bool WOutputHelper::hasHardwareLayers() const
+{
+    W_DC(WOutputHelper);
+    return !d->layersCache.isEmpty();
+}
+
+bool WOutputHelper::retryingLayersInSoftware() const
+{
+    W_DC(WOutputHelper);
+    return d->retryLayersInSoftware;
+}
+
+bool WOutputHelper::hasExtraState() const
+{
+    W_DC(WOutputHelper);
+    return bool(d->extraState);
+}
+
+void WOutputHelper::setWaitTimeline(wlr_drm_syncobj_timeline *timeline,
+                                    quint64 point)
 {
     W_D(WOutputHelper);
+    if (!timeline) {
+        clearWaitTimeline();
+        return;
+    }
+    wlr_output_state_set_wait_timeline(&d->state, timeline, point);
+}
 
-    // Execute before-commit jobs
+void WOutputHelper::clearWaitTimeline()
+{
+    W_D(WOutputHelper);
+    wlr_drm_syncobj_timeline_unref(d->state.wait_timeline);
+    d->state.wait_timeline = nullptr;
+    d->state.committed &= ~WLR_OUTPUT_STATE_WAIT_TIMELINE;
+}
+
+bool WOutputHelper::commit()
+{
+    return prepareCommit() && commitPrepared(nullptr, nullptr);
+}
+
+void WOutputHelper::snapshotFrameConfig(WOutputViewport *viewport)
+{
+    W_D(WOutputHelper);
+    d->frameConfig = d->currentConfig(viewport);
+}
+
+bool WOutputHelper::prepareCommit()
+{
+    W_D(WOutputHelper);
+    if (!d->output)
+        return false;
+
+    // Jobs may change the scene, unplug a producer, or detach this output.
+    // Let the caller revalidate the image and its dependencies before submit.
     QList<WOutputHelperPrivate::CommitJobEntry> beforeJobs;
     beforeJobs.swap(d->beforeCommitJobs);
     for (const auto &entry : beforeJobs) {
-        entry.jobWithState(true, d->extraState);
+        entry.jobWithState(true, d->extraState, &d->state);
+        if (!d->output)
+            return false;
     }
+    if (d->frameConfig && *d->frameConfig != d->currentConfig(d->frameConfig->viewport)) {
+        // The state and its completion jobs belong to the replacement frame.
+        // The caller drops this image and schedules a new render.
+        qCDebug(lcWlOutputHelper) << "Replanning changed output configuration" << d->output->name();
+        return false;
+    }
+    return true;
+}
+
+bool WOutputHelper::commitPrepared(wlr_buffer *expected, bool *accepted)
+{
+    W_D(WOutputHelper);
+    if (accepted)
+        *accepted = false;
+    if (!d->output || (expected && d->state.buffer != expected))
+        return false;
 
     wlr_output_state state = d->state;
     wlr_output_state_init(&d->state);
 
+    bool mergeOk = true;
     if (Q_UNLIKELY(d->extraState)) {
         // Merge the externally staged state (mode/enabled/scale/transform/...)
         // with the frame that was just rendered instead of replacing it. The
@@ -348,11 +476,17 @@ bool WOutputHelper::commit()
                     wlr_output_state_set_layers(&stagedState, state.layers,
                                                 state.layers_len);
                 }
+                if ((state.committed & WLR_OUTPUT_STATE_WAIT_TIMELINE)
+                    && (stagedState.committed & WLR_OUTPUT_STATE_BUFFER)) {
+                    wlr_output_state_set_wait_timeline(&stagedState,
+                        state.wait_timeline, state.wait_point);
+                }
             }
             wlr_output_state_finish(&state);
             state = stagedState;
         } else {
             wlr_output_state_finish(&stagedState);
+            mergeOk = false;
         }
     }
 
@@ -370,16 +504,45 @@ bool WOutputHelper::commit()
         ? state.enabled
         : d->qwoutput()->enabled;
 
-    bool ok = wlr_output_commit_state(d->qwoutput(), &state);
+    const bool submitting = enabledAfterCommit && (state.committed & WLR_OUTPUT_STATE_BUFFER)
+        && state.buffer == expected && expected;
+    // A before-commit job may have changed the pending mode. Never attach
+    // an image planned for a different framebuffer size.
+    const bool sizeOk = !submitting || pendingSize() == QSize(expected->width, expected->height);
+    if (modesetCommit || (state.committed & (WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)))
+        state.committed &= ~WLR_OUTPUT_STATE_DAMAGE;
+    const bool activePlanes = (state.committed & WLR_OUTPUT_STATE_LAYERS) && !d->layerBuffers.empty();
+    // A native commit can synchronously stage another configuration. Only
+    // answer the jobs for the state that actually went to the backend.
+    ExtraState committedExtraState = std::move(d->extraState);
+    QList<WOutputHelperPrivate::CommitJobEntry> afterJobs;
+    afterJobs.swap(d->afterCommitJobs);
+    const bool ok = mergeOk && sizeOk && wlr_output_commit_state(d->qwoutput(), &state);
+    if (!d->output) {
+        for (const auto &entry : afterJobs)
+            entry.jobWithState(false, committedExtraState, &state);
+        wlr_output_state_finish(&state);
+        return false;
+    }
+    // A successful test is not a guarantee: the backend can fail the real
+    // commit, or accept the primary without every requested overlay. Never
+    // retry the same plane assignment until a complete base has been shown.
+    const bool layersOk = !activePlanes || (ok && std::all_of(
+        state.layers, state.layers + state.layers_len,
+        [](const auto &layer) { return !layer.buffer || layer.accepted; }));
+    if (!layersOk)
+        d->retryLayersInSoftware = true;
+    else if (ok && (submitting || !enabledAfterCommit))
+        d->retryLayersInSoftware = false;
+    if (ok && (!enabledAfterCommit || (state.committed & WLR_OUTPUT_STATE_LAYERS)))
+        d->layersActive = enabledAfterCommit && !d->layerBuffers.empty();
+    if (accepted)
+        *accepted = ok && layersOk && submitting;
     if (!ok) {
         qCCritical(lcWlOutputHelper, "commit failed on output %s", d->qwoutput()->name);
+    } else if (!layersOk) {
+        qCWarning(lcWlOutputHelper) << "Overlay rejected at commit, retrying in software on" << d->output->name();
     }
-    wlr_output_state_finish(&state);
-    ExtraState committedExtraState = d->extraState;
-    const bool keepModeStateForRetry = !ok && committedExtraState
-        && (committedExtraState->committed
-            & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED));
-
     if (ok) {
         d->forceModeset = false;
         if (modesetCommit && enabledAfterCommit) {
@@ -401,29 +564,34 @@ bool WOutputHelper::commit()
                 d->modeResyncPending = false;
             }
         }
-    } else {
-        // dde-seatd keeps the session active across some VT switches, so
-        // wlroots does not tear down and recreate the output. The kernel
-        // CRTC may nevertheless have been left on the fbcon mode while the
-        // cached output mode is still the previous session mode. Keep the
-        // pending mode and retry once as a full modeset so ALLOW_MODESET
-        // resynchronizes both.
+    } else if (!committedExtraState) {
+        // A plain redraw after a VT switch can encounter the fbcon mode.
+        // Resync the committed mode only. Rejected configurations are final.
         d->forceModeset = true;
         if (!d->modeResyncPending) {
             d->modeResyncPending = true;
             wlr_output_schedule_frame(d->qwoutput());
         }
     }
-    if (!keepModeStateForRetry && committedExtraState) {
-        d->extraState.reset();
-    }
 
-    QList<WOutputHelperPrivate::CommitJobEntry> afterJobs;
-    afterJobs.swap(d->afterCommitJobs);
     for (const auto &entry : afterJobs) {
-        entry.jobWithState(ok, committedExtraState);
+        entry.jobWithState(ok, committedExtraState, &state);
     }
-    return ok;
+    wlr_output_state_finish(&state);
+    return ok && layersOk;
+}
+
+void WOutputHelper::rejectPendingCommit()
+{
+    W_D(WOutputHelper);
+    // No image reached commitPrepared(). Drop the staged geometry before
+    // callbacks read back the mode, and leave any replacement jobs alone.
+    ExtraState rejected = std::move(d->extraState);
+    d->beforeCommitJobs.clear();
+    QList<WOutputHelperPrivate::CommitJobEntry> jobs;
+    jobs.swap(d->afterCommitJobs);
+    for (const auto &entry : jobs)
+        entry.jobWithState(false, rejected, nullptr);
 }
 
 void WOutputHelper::scheduleCommitJob(CommitJobWithState job, CommitStage stage)
@@ -447,6 +615,8 @@ bool WOutputHelper::setExtraState(ExtraState state)
         d->extraState.reset();
         return true;
     }
+    if (!d->output)
+        return false;
 
     // Only allow specific state flags for external configuration
     const uint32_t allowedFlags = WLR_OUTPUT_STATE_MODE |
@@ -495,7 +665,8 @@ bool WOutputHelper::testCommit()
     return wlr_output_test_state(d->qwoutput(), &d->state);
 }
 
-bool WOutputHelper::testCommit(wlr_buffer *buffer, const wlr_output_layer_state_array &layers)
+bool WOutputHelper::testCommit(wlr_buffer *buffer, wlr_output_layer_state_array &layers,
+                               wlr_drm_syncobj_timeline *probeTimeline, quint64 probePoint)
 {
     W_D(WOutputHelper);
     // Deep-copy: a shallow assign would share gamma_lut / other heap fields
@@ -510,64 +681,66 @@ bool WOutputHelper::testCommit(wlr_buffer *buffer, const wlr_output_layer_state_
 
     if (buffer)
         wlr_output_state_set_buffer(&state, buffer);
-    if (!layers.isEmpty())
-        wlr_output_state_set_layers(&state, const_cast<wlr_output_layer_state*>(layers.data()), layers.length());
+    const auto count = layers.size();
+    if (!layers.isEmpty()) {
+        completeLayerState(d->qwoutput(), layers);
+        wlr_output_state_set_layers(&state, layers.data(), layers.size());
+    }
+    // wlroots rejects a wait timeline on a state without a primary buffer.
+    // Layer acceptance also runs before a state-only cursor frame has a
+    // buffer; skip the probe then, because that frame cannot take the async
+    // path anyway. When a buffer is present the probe still validates that
+    // every accepted layer plane can take IN_FENCE_FD.
+    if (probeTimeline && (state.committed & WLR_OUTPUT_STATE_BUFFER))
+        wlr_output_state_set_wait_timeline(&state, probeTimeline, probePoint);
 
     bool ok = wlr_output_test_state(d->qwoutput(), &state);
     // finish() unlocks any buffer we attached above.
     wlr_output_state_finish(&state);
+    layers.resize(count);
     return ok;
-}
-
-bool WOutputHelper::contentIsDirty() const
-{
-    W_DC(WOutputHelper);
-    return d->contentIsDirty;
 }
 
 bool WOutputHelper::needsFrame() const
 {
     W_DC(WOutputHelper);
-    return d->output->handle()->needs_frame;
+    return d->output ? d->output->handle()->needs_frame : false;
 }
 
 bool WOutputHelper::framePending() const
 {
     W_DC(WOutputHelper);
-    return d->output->handle()->frame_pending;
+    return d->output ? d->output->handle()->frame_pending : false;
+}
+
+void WOutputHelper::invalidate()
+{
+    W_D(WOutputHelper);
+    d->frameConfig.reset();
+    if (d->output) {
+        d->output->disconnect(this);
+        d->output = nullptr;
+        rejectPendingCommit();
+    }
 }
 
 void WOutputHelper::resetState()
 {
     W_D(WOutputHelper);
-    d->setContentIsDirty(false);
+    d->frameConfig.reset();
 
-    // reset output state
-    if (d->state.committed & WLR_OUTPUT_STATE_BUFFER) {
-        wlr_buffer_unlock(d->state.buffer);
-        d->state.buffer = nullptr;
-    }
-
-    d->state.layers = nullptr;
+    // The layer array and its buffer locks are borrowed until state finish.
+    wlr_output_state_finish(&d->state);
+    wlr_output_state_init(&d->state);
     d->layersCache.clear();
-
-    wlr_color_transform_unref(d->state.color_transform);
-    d->state.color_transform = nullptr;
-    free(d->state.image_description);
-    d->state.image_description = nullptr;
-    pixman_region32_clear(&d->state.damage);
-    d->state.committed = 0;
-}
-
-void WOutputHelper::update()
-{
-    W_D(WOutputHelper);
-    d->update();
+    d->layerBuffers.clear();
 }
 
 void WOutputHelper::scheduleFrame()
 {
     W_D(WOutputHelper);
+    if (!d->output)
+        return;
     wlr_output_schedule_frame(d->qwoutput());
 }
 
@@ -584,7 +757,7 @@ bool WOutputHelper::willBeEnabled() const
     if (d->state.committed & WLR_OUTPUT_STATE_ENABLED) {
         return d->state.enabled;
     }
-    return d->output->isEnabled();
+    return d->output ? d->output->isEnabled() : false;
 }
 
 WAYLIB_SERVER_END_NAMESPACE

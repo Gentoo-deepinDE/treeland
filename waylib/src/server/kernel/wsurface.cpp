@@ -8,6 +8,7 @@
 #include "utils/private/wvulkantrace_p.h"
 #include "woutput.h"
 #include "wsubsurface.h"
+#include "wrenderhelper.h"
 #include "wayliblogging.h"
 
 #include <wlr_all.h>
@@ -18,20 +19,20 @@ WAYLIB_SERVER_BEGIN_NAMESPACE
 
 WSurfacePrivate::WSurfacePrivate(WSurface *qq, wlr_surface *handle)
     : WWaylandResourcePrivate(qq)
+    , handle(handle)
 {
     Q_ASSERT(handle);
     handle->data = qq;
-    m_handle = handle;
 }
 
 WSurfacePrivate::~WSurfacePrivate()
 {
-
+    setBuffer(nullptr);
 }
 
 wl_client *WSurfacePrivate::waylandClient() const
 {
-    if (auto handle = m_handle)
+    if (handle)
         return handle->resource->client;
     return nullptr;
 }
@@ -40,17 +41,17 @@ void WSurfacePrivate::on_commit()
 {
     W_Q(WSurface);
 
-    needsFrame = !wl_list_empty(&m_handle->current.frame_callback_list);
+    needsFrame = !wl_list_empty(&handle->current.frame_callback_list);
 
-    if (m_handle->current.committed & WLR_SURFACE_STATE_BUFFER)
+    if (handle->current.committed & WLR_SURFACE_STATE_BUFFER)
         updateBuffer();
 
-    if (m_handle->current.committed & WLR_SURFACE_STATE_OFFSET)
+    if (handle->current.committed & WLR_SURFACE_STATE_OFFSET)
         updateBufferOffset();
 
     updateStandardSubsurfaces();
 
-    Q_EMIT q->commit(m_handle->current.committed);
+    Q_EMIT q->commit(handle->current.committed);
 }
 
 void WSurfacePrivate::init()
@@ -64,17 +65,17 @@ void WSurfacePrivate::init()
 void WSurfacePrivate::connect()
 {
     W_Q(WSurface);
-    q->listeners()->add(&m_handle->events.commit, this, &WSurfacePrivate::on_commit);
+    q->listeners()->add(&handle->events.commit, this, &WSurfacePrivate::on_commit);
     if (WVulkanTrace::enabled()) {
-        q->listeners()->add(&m_handle->events.commit, q, [q, this] (void *) {
-            WVulkanTrace::surfaceCommit(q, q->pid(), m_handle->current.seq,
-                                        m_handle->current.committed,
+        q->listeners()->add(&handle->events.commit, q, [q, this] (void *) {
+            WVulkanTrace::surfaceCommit(q, q->pid(), handle->current.seq,
+                                        handle->current.committed,
                                         q->buffer());
         });
     }
-    q->listeners()->add(&m_handle->events.map, q, &WSurface::mappedChanged);
-    q->listeners()->add(&m_handle->events.unmap, q, &WSurface::mappedChanged);
-    q->listeners()->add(&m_handle->events.new_subsurface, q,
+    q->listeners()->add(&handle->events.map, q, &WSurface::mappedChanged);
+    q->listeners()->add(&handle->events.unmap, q, &WSurface::mappedChanged);
+    q->listeners()->add(&handle->events.new_subsurface, q,
         [q, this] (wlr_subsurface *sub) {
         auto *subsurface = ensureSubsurface(sub);
         updateStandardSubsurfaces();
@@ -89,7 +90,7 @@ void WSurfacePrivate::updateOutputs()
     outputs.clear();
     framePacingOutput = nullptr;
     wlr_surface_output *output;
-    wl_list_for_each(output, &m_handle->current_outputs, link) {
+    wl_list_for_each(output, &handle->current_outputs, link) {
         auto o = WOutput::fromHandle(output->output);
         if (!o)
             continue;
@@ -128,17 +129,37 @@ void WSurfacePrivate::setBuffer(wlr_buffer *newBuffer)
 
 void WSurfacePrivate::updateBuffer()
 {
+    W_Q(WSurface);
     wlr_buffer *buffer = nullptr;
-    if (m_handle->buffer)
-        buffer = &m_handle->buffer->base;
+    if (handle->buffer) {
+        // wlroots keeps the previous surface buffer when importing a new
+        // client buffer fails, while current.width/height and buffer_width/
+        // height already describe the rejected buffer. Exposing the stale
+        // buffer as the current one would sample an old texture with the new
+        // size/source box and leave corrupted pixels on screen.
+        const bool matchesCurrentState =
+            handle->buffer->base.width == handle->current.buffer_width
+            && handle->buffer->base.height == handle->current.buffer_height;
+        if (matchesCurrentState) {
+            buffer = &handle->buffer->base;
+        } else {
+            qCWarning(lcWlSurface)
+                << "Ignoring stale surface buffer" << &handle->buffer->base
+                << "size" << handle->buffer->base.width << handle->buffer->base.height
+                << "current buffer size" << handle->current.buffer_width
+                << handle->current.buffer_height;
+        }
+    }
 
+    if (buffer && handle->compositor)
+        WRenderHelper::markBufferContentDirty(handle->compositor->renderer, buffer);
     setBuffer(buffer);
 }
 
 void WSurfacePrivate::updateBufferOffset()
 {
     W_Q(WSurface);
-    auto dBufferOffset = QPoint(m_handle->current.dx, m_handle->current.dy);
+    auto dBufferOffset = QPoint(handle->current.dx, handle->current.dy);
     if (!dBufferOffset.isNull()) {
         bufferOffset += dBufferOffset;
         Q_EMIT q->bufferOffsetChanged();
@@ -158,8 +179,8 @@ void WSurfacePrivate::updatePreferredBufferScale()
     float maxScale = 1.0;
     for (auto o : std::as_const(outputs))
         maxScale = std::max(o->scale(), maxScale);
-    if (handle())
-        wlr_fractional_scale_v1_notify_scale(m_handle, maxScale);
+    if (handle)
+        wlr_fractional_scale_v1_notify_scale(handle, maxScale);
 
     preferredBufferScale = qCeil(maxScale);
     preferredBufferScaleChange();
@@ -168,8 +189,8 @@ void WSurfacePrivate::updatePreferredBufferScale()
 void WSurfacePrivate::preferredBufferScaleChange()
 {
     W_Q(WSurface);
-    if (handle())
-        wlr_surface_set_preferred_buffer_scale(m_handle, q->preferredBufferScale());
+    if (handle)
+        wlr_surface_set_preferred_buffer_scale(handle, q->preferredBufferScale());
     Q_EMIT q->preferredBufferScaleChanged();
 }
 
@@ -187,7 +208,7 @@ WSubsurface *WSurfacePrivate::ensureSubsurface(wlr_subsurface *subsurfaceHandle)
     auto *subsurface = new WSubsurface(WSubsurface::Type::Standard, q, childSurface);
     WSubsurface::Place place = WSubsurface::Place::Above;
     wlr_subsurface *current;
-    wl_list_for_each(current, &m_handle->current.subsurfaces_below, current.link) {
+    wl_list_for_each(current, &handle->current.subsurfaces_below, current.link) {
         if (current == subsurfaceHandle) {
             place = WSubsurface::Place::Below;
             break;
@@ -279,8 +300,8 @@ void WSurfacePrivate::releaseSubsurface(WSubsurface *subsurface)
 void WSurfacePrivate::updateStandardSubsurfaces()
 {
     if (subsurfaces.isEmpty()
-        && wl_list_empty(&m_handle->current.subsurfaces_below)
-        && wl_list_empty(&m_handle->current.subsurfaces_above)) {
+        && wl_list_empty(&handle->current.subsurfaces_below)
+        && wl_list_empty(&handle->current.subsurfaces_above)) {
         return;
     }
 
@@ -324,8 +345,8 @@ void WSurfacePrivate::setSubsurfaceOrder(const QList<WSubsurface *> &newRemoteBe
         }
     };
 
-    processStandard(&m_handle->current.subsurfaces_below, WSubsurface::Place::Below, this->standardBelow);
-    processStandard(&m_handle->current.subsurfaces_above, WSubsurface::Place::Above, this->standardAbove);
+    processStandard(&handle->current.subsurfaces_below, WSubsurface::Place::Below, this->standardBelow);
+    processStandard(&handle->current.subsurfaces_above, WSubsurface::Place::Above, this->standardAbove);
 
     rebuildTotalSubsurfaces();
 
@@ -377,8 +398,8 @@ WSurface::~WSurface()
     // Clear the reverse fromHandle() mapping. The creator destroys this
     // wrapper from the native destroy callback (or releases it while the
     // native handle is still alive), so the handle is valid here.
-    if (d->m_handle && d->m_handle->data == this)
-        d->m_handle->data = nullptr;
+    if (d->handle && d->handle->data == this)
+        d->handle->data = nullptr;
     // Leave every output we entered — QObject connections to
     // WOutput::beforeDestroy are auto-disconnected by ~QObject, but we
     // must send the wl_surface leave notification and update the output
@@ -397,7 +418,7 @@ WSurface::~WSurface()
 wlr_surface *WSurface::handle() const
 {
     W_DC(WSurface);
-    return d->handle();
+    return d->handle;
 }
 
 WSurface *WSurface::fromHandle(wlr_surface *handle)
@@ -409,47 +430,40 @@ WSurface *WSurface::fromHandle(wlr_surface *handle)
 
 bool WSurface::inputRegionContains(const QPointF &localPos) const
 {
-    W_DC(WSurface);
-
 #ifndef DISABLE_XWAYLAND
-    if (auto *xsurface = wlr_xwayland_surface_try_from_wlr_surface(d->handle())) {
+    if (auto *xsurface = wlr_xwayland_surface_try_from_wlr_surface(handle())) {
         return wlr_xwayland_surface_point_accepts_input(
             xsurface, localPos.x(), localPos.y());
     }
 #endif
 
-    return wlr_surface_point_accepts_input(d->handle(), localPos.x(), localPos.y());
+    return wlr_surface_point_accepts_input(handle(), localPos.x(), localPos.y());
 }
 
 bool WSurface::mapped() const
 {
-    W_DC(WSurface);
-    return d->handle()->mapped;
+    return handle()->mapped;
 }
 
 QSize WSurface::size() const
 {
-    W_DC(WSurface);
-    return QSize(d->handle()->current.width, d->handle()->current.height);
+    return QSize(handle()->current.width, handle()->current.height);
 }
 
 QSize WSurface::bufferSize() const
 {
-    W_DC(WSurface);
-    return QSize(d->handle()->current.buffer_width,
-                 d->handle()->current.buffer_height);
+    return QSize(handle()->current.buffer_width,
+                 handle()->current.buffer_height);
 }
 
 WOutput::Transform WSurface::orientation() const
 {
-    W_DC(WSurface);
-    return static_cast<WOutput::Transform>(d->handle()->current.transform);
+    return static_cast<WOutput::Transform>(handle()->current.transform);
 }
 
 int WSurface::bufferScale() const
 {
-    W_DC(WSurface);
-    return d->handle()->current.scale;
+    return handle()->current.scale;
 }
 
 QPoint WSurface::bufferOffset() const
@@ -466,12 +480,11 @@ wlr_buffer *WSurface::buffer() const
 
 void WSurface::notifyFrameDone()
 {
-    W_D(WSurface);
     /* This lets the client know that we've displayed that frame and it can
     * prepare another one now if it likes. */
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    wlr_surface_send_frame_done(d->handle(), &now);
+    wlr_surface_send_frame_done(handle(), &now);
 }
 
 void WSurface::enterOutput(WOutput *output)
@@ -479,7 +492,7 @@ void WSurface::enterOutput(WOutput *output)
     W_D(WSurface);
     if (d->outputs.contains(output))
         return;
-    wlr_surface_send_enter(d->handle(), output->handle());
+    wlr_surface_send_enter(handle(), output->handle());
 
     QObject::connect(output, &WOutput::beforeDestroy, this, [this, output] {
         leaveOutput(output);
@@ -491,13 +504,12 @@ void WSurface::enterOutput(WOutput *output)
     d->updateOutputs();
 
     // for subsurface
-    auto surface = d->handle();
     wlr_subsurface *subsurface;
-    wl_list_for_each(subsurface, &surface->current.subsurfaces_below, current.link) {
+    wl_list_for_each(subsurface, &handle()->current.subsurfaces_below, current.link) {
         d->ensureSubsurface(subsurface)->surface()->enterOutput(output);
     }
 
-    wl_list_for_each(subsurface, &surface->current.subsurfaces_above, current.link) {
+    wl_list_for_each(subsurface, &handle()->current.subsurfaces_above, current.link) {
         d->ensureSubsurface(subsurface)->surface()->enterOutput(output);
     }
 
@@ -519,19 +531,18 @@ void WSurface::leaveOutput(WOutput *output)
     W_D(WSurface);
     if (!d->outputs.contains(output))
         return;
-    wlr_surface_send_leave(d->handle(), output->handle());
+    wlr_surface_send_leave(handle(), output->handle());
 
     output->disconnect(this);
     d->updateOutputs();
 
     // for subsurface
-    auto surface = d->handle();
     wlr_subsurface *subsurface;
-    wl_list_for_each(subsurface, &surface->current.subsurfaces_below, current.link) {
+    wl_list_for_each(subsurface, &handle()->current.subsurfaces_below, current.link) {
         d->ensureSubsurface(subsurface)->surface()->leaveOutput(output);
     }
 
-    wl_list_for_each(subsurface, &surface->current.subsurfaces_above, current.link) {
+    wl_list_for_each(subsurface, &handle()->current.subsurfaces_above, current.link) {
         d->ensureSubsurface(subsurface)->surface()->leaveOutput(output);
     }
 
@@ -640,14 +651,12 @@ void WSurface::resetPreferredBufferScale()
 
 void WSurface::map()
 {
-    W_D(WSurface);
-    wlr_surface_map(d->handle());
+    wlr_surface_map(handle());
 }
 
 void WSurface::unmap()
 {
-    W_D(WSurface);
-    wlr_surface_unmap(d->handle());
+    wlr_surface_unmap(handle());
 }
 
 WSubsurface *WSurface::addRemoteSubsurface(wlr_surface *childHandle)

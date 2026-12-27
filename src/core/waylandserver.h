@@ -31,6 +31,7 @@
 #include <QList>
 #include <QMap>
 #include <QEvent>
+#include <QFont>
 
 #include <memory>
 #include <optional>
@@ -90,6 +91,7 @@ class LockScreenManager;
 class IdleManager;
 class CaptureManager;
 class DragController;
+class PortalManager;
 class GestureManager;
 class InputContext;
 class CompositorInputFilter;
@@ -274,6 +276,8 @@ public:
     void setCursorPosition(const QPointF &position);
 
     bool toggleDebugMenuBar();
+    Q_INVOKABLE QString damageVisual() const;
+    Q_INVOKABLE bool setDamageVisual(const QString &mode);
 
     ShowDesktop::State showDesktopState() const;
     void setShowDesktopState(ShowDesktop::State state);
@@ -334,6 +338,7 @@ public:
     // Idle state and inhibit sources, as reported by the treeland-debug
     // ``idle`` command. Never null after initialization.
     IdleManager *idleManager() const { return m_idleManager; }
+    PortalManager *portalManager() const { return m_portalManager; }
     void restoreFromShowDesktop(SurfaceWrapper *activeSurface = nullptr);
     void restoreShowDesktopFocus();
 
@@ -417,6 +422,9 @@ private:
     void applyCurrentUserConfig(const QString &userName,
                                 TreelandUserConfig *config,
                                 SeatUserDConfig *seatConfig);
+    void updateApplicationFontConfig();
+    void setApplicationFontConfig(TreelandUserConfig *config);
+    void syncApplicationFont();
     SurfaceWrapper *keyboardFocusSurface() const;
     void setActivatedSurface(SurfaceWrapper *newActivateSurface,
                              WSeat *seat = nullptr,
@@ -449,6 +457,8 @@ private:
     void onEffectConfigDestroyed(QObject *obj);
     QHash<const TreelandUserConfig *, EffectMask> m_effectMasks;
     TreelandUserConfig *m_config = nullptr;
+    const QFont m_defaultApplicationFont;
+    TreelandUserConfig *m_applicationFontConfig = nullptr;
     TreelandConfig *m_globalConfig = nullptr;
     Treeland::Treeland *m_treeland = nullptr;
     FpsDisplayManager *m_fpsManager = nullptr;
@@ -521,4 +531,5 @@ private:
     IdleManager *m_idleManager = nullptr;
     CaptureManager *m_captureManager = nullptr;
     DragController *m_dragController = nullptr;
+    PortalManager *m_portalManager = nullptr;
 };

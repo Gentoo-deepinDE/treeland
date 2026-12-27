@@ -3,6 +3,8 @@
 
 #include "debughelpers.h"
 
+#include "imagecapturegrab.h"
+#include "terminationsignals.h"
 #include "treelanddebugsocket.h"
 
 #include <QDir>
@@ -18,6 +20,11 @@
 #include <QTest>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QLoggingCategory>
+#include <QStringList>
+#include <QProcess>
+#include <QPromise>
+#include <QTimer>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -27,7 +34,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstring>
+#include <stdexcept>
 
 // Unit tests for the pure-logic helpers shared by the treeland-debug tool
 // (stateName, buttonCode, keyCode, saveCapture, pointToJson, rectToJson)
@@ -66,6 +75,7 @@ private Q_SLOTS:
     void testFormatRegionAtLimit();
     void testFormatRegionOverLimit();
     void testParseLogLevel();
+    void testPolkitPromptMode();
 
     // --- REPL completion ---
     void testCompletionCommandWords();
@@ -74,6 +84,10 @@ private Q_SLOTS:
     void testCompletionFirstArgumentPrefix();
     void testCompletionFreeFormArguments();
     void testCompletionOnlyFirstArgument();
+    void testCompletionLogCategories();
+    void testCompletionLogLevels();
+    void testCompletionLogRules();
+    void testLogCategoryList();
     void testCommandNamesAcceptedByParseCommand();
     void testCompleteLineUnique();
     void testCompleteLineCommonPrefix();
@@ -116,6 +130,12 @@ private Q_SLOTS:
     void testParseShell();
     void testParseNoAuth();
 
+    // --- parseCommand: authentication ---
+    void testParseLogin();
+    void testParseUnlock();
+    void testParseLoginRequiresPasswordStdin();
+    void testParseUnlockRejectsPasswordArgument();
+
     // --- parseCommand: window control ---
     void testParseActivateMissingTarget();
     void testParseActivate();
@@ -149,6 +169,7 @@ private Q_SLOTS:
     void testParseEventUnknownSub();
     void testParseEventMotionTooFewArgs();
     void testParseEventMotion();
+    void testParseEventScroll();
     void testParseEventButtonTooFewArgs();
     void testParseEventButtonUnknown();
     void testParseEventButtonNamed();
@@ -169,9 +190,27 @@ private Q_SLOTS:
     void testParseScreenshotOutputWithName();
     void testParseScreenshotOutputWithNameAndFile();
     void testParseScreenshotOutputEmptyName();
+    void testParseScreenshotOutputCompose();
+    void testParseScreenshotOutputLayer();
+    void testParseScreenshotOutputLayerNeedsIndex();
+    void testParseScreenshotOutputLayerAndCompose();
+    void testParseScreenshotOutputUnknownOption();
+    void testParseScreenshotOutputTooManyArgs();
     void testParseScreenshotWindowTooFewArgs();
     void testParseScreenshotWindow();
     void testParseScreenshotWindowWithFile();
+    // --- parseCommand: damage diagnostics ---
+    void testParseDamageMissingSubcommand();
+    void testParseDamageHighlight();
+    void testParseDamageHighlightInvalid();
+    void testParseDamageHighlightColor();
+    void testParseDamageHighlightOutlineColor();
+    void testParseDamageHighlightFade();
+    void testParseDamageTracking();
+    void testParseDamageTrackingInvalid();
+    void testParseDamageRecord();
+    void testParseDamageRecordRequiresOutputAndDirectory();
+    void testParseDamageStop();
 
     // --- parseCommand: live commands (top/events/watch) ---
     void testParseTopDefault();
@@ -189,6 +228,26 @@ private Q_SLOTS:
     void testParseSceneItem();
     void testParseSceneTooManyArgs();
 
+    // --- parseCommand: log (runtime logging rules) ---
+    void testParseLogShow();
+    void testParseLogShowCategory();
+    void testParseLogSet();
+    void testParseLogSetSeveralArgs();
+    void testParseLogSetNoRules();
+    void testParseLogSetEmptyRule();
+    void testParseLogEmptyCategory();
+    void testParseLogReset();
+    void testParseLogResetExtraArg();
+    void testParseLogLevelShorthand();
+    void testParseLogLevelCaseInsensitive();
+    void testParseLogUnknownArgument();
+    void testLogRulesForLevel();
+    void testLogRulesForLevelUnknown();
+    void testLogRulesAcceptedByQt();
+    void testParseLogRuleWildcard();
+    void testParseLogRuleList();
+    void testMergeLogRules();
+
     // --- parseCommand: unknown command ---
     void testParseUnknownCommand();
 
@@ -201,6 +260,8 @@ private Q_SLOTS:
     void testParseListenInvalidPortHigh();
     void testParseListenUnknownArg();
     void testParseListenPortNoValue();
+    void captureFailureReportsNoImage();
+    void terminationSignalQuitsEventLoop();
 
 private:
     // Only used when the machine's XDG_RUNTIME_DIR is not writable: the socket
@@ -483,6 +544,39 @@ void TreelandDebugTest::testParseLogLevel()
 }
 
 // ---------------------------------------------------------------------------
+// polkit prompt location
+// ---------------------------------------------------------------------------
+
+void TreelandDebugTest::testPolkitPromptMode()
+{
+    const QString wayland = QStringLiteral("wayland");
+    const QString x11 = QStringLiteral("x11");
+    const QString tty = QStringLiteral("tty");
+
+    // A forced choice wins over what the session looks like.
+    QVERIFY(polkitPromptMode(true, false, true, wayland, false) == PolkitPrompt::Terminal);
+    QVERIFY(polkitPromptMode(false, true, true, tty, true) == PolkitPrompt::Graphical);
+    // ...but --tui cannot prompt without a controlling terminal.
+    QVERIFY(polkitPromptMode(true, false, false, tty, true) == PolkitPrompt::NoTerminal);
+    QVERIFY(polkitPromptMode(false, true, false, tty, true) == PolkitPrompt::Graphical);
+
+    // A graphical session has its own agent, even when the command came from a
+    // terminal window inside it.
+    QVERIFY(polkitPromptMode(false, false, true, wayland, false) == PolkitPrompt::Graphical);
+    QVERIFY(polkitPromptMode(false, false, true, x11, false) == PolkitPrompt::Graphical);
+    // A tty session (VT login, serial console) or an ssh session prompts on its
+    // own terminal; the session type is what tells them apart from a desktop.
+    QVERIFY(polkitPromptMode(false, false, true, tty, false) == PolkitPrompt::Terminal);
+    QVERIFY(polkitPromptMode(false, false, true, tty, true) == PolkitPrompt::Terminal);
+    QVERIFY(polkitPromptMode(false, false, true, QString(), false) == PolkitPrompt::Terminal);
+    // No terminal at all: a remote caller gets told to use `ssh -t`, a local one
+    // keeps the desktop agent.
+    QVERIFY(polkitPromptMode(false, false, false, tty, true) == PolkitPrompt::NoTerminal);
+    QVERIFY(polkitPromptMode(false, false, false, tty, false) == PolkitPrompt::Graphical);
+    QVERIFY(polkitPromptMode(false, false, false, wayland, true) == PolkitPrompt::Graphical);
+}
+
+// ---------------------------------------------------------------------------
 // REPL completion
 // ---------------------------------------------------------------------------
 
@@ -511,7 +605,7 @@ void TreelandDebugTest::testCompletionFirstArgument()
     // the whole set for the command that has one.
     QCOMPARE(completionCandidates({ QStringLiteral("event"), QString() }),
              (QStringList{ QStringLiteral("motion"), QStringLiteral("button"),
-                           QStringLiteral("key") }));
+                           QStringLiteral("scroll"), QStringLiteral("key") }));
     QCOMPARE(completionCandidates({ QStringLiteral("screenshot"), QString() }),
              (QStringList{ QStringLiteral("output"), QStringLiteral("window") }));
     QCOMPARE(completionCandidates({ QStringLiteral("debug"), QString() }),
@@ -519,6 +613,11 @@ void TreelandDebugTest::testCompletionFirstArgument()
                            QStringLiteral("status") }));
     QCOMPARE(completionCandidates({ QStringLiteral("listen"), QString() }),
              (QStringList{ QStringLiteral("--port"), QStringLiteral("--host") }));
+    // `log` adds the compositor's category list to its own word.
+    QVERIFY(!logCategoryCandidates().isEmpty());
+    QCOMPARE(completionCandidates({ QStringLiteral("log"), QString() }),
+             (QStringList{ QStringLiteral("reset"), QStringLiteral("show") }
+              + logCategoryCandidates()));
 }
 
 void TreelandDebugTest::testCompletionFirstArgumentPrefix()
@@ -539,12 +638,104 @@ void TreelandDebugTest::testCompletionFreeFormArguments()
 
 void TreelandDebugTest::testCompletionOnlyFirstArgument()
 {
-    // Only the first argument of a command is a fixed set; a third word is a
-    // value (event button's action, listen's port), so nothing is offered.
+    // Only the first argument of a command is a fixed set (`log` is the one
+    // exception: its second word is the level); a third word is a value (event
+    // button's action, listen's port), so nothing is offered.
     QVERIFY(completionCandidates({ QStringLiteral("event"), QStringLiteral("button"),
                                    QString() }).isEmpty());
     QVERIFY(completionCandidates({ QStringLiteral("listen"), QStringLiteral("--port"),
                                    QStringLiteral("8080"), QString() }).isEmpty());
+}
+
+void TreelandDebugTest::testCompletionLogCategories()
+{
+    // The categories are suggestions only: parseCommand() still takes an unknown
+    // one, so this list can be a snapshot of the two source trees.
+    const QStringList categories = logCategoryCandidates();
+    QVERIFY(categories.size() > 50);
+    for (const QString &category : categories) {
+        QVERIFY2(category.startsWith(QStringLiteral("treeland."))
+                     || category.startsWith(QStringLiteral("waylib.")),
+                 qPrintable(category));
+    }
+
+    QCOMPARE(completionCandidates({ QStringLiteral("log"), QStringLiteral("treeland.input") }),
+             (QStringList{ QStringLiteral("treeland.input"),
+                           QStringLiteral("treeland.input.gestures"),
+                           QStringLiteral("treeland.input.keyboard.state.notify"),
+                           QStringLiteral("treeland.input.manager") }));
+    // Nothing but `reset` is spelled out: everything else is a category or a rule.
+    QCOMPARE(completionCandidates({ QStringLiteral("log"), QStringLiteral("res") }),
+             QStringList{ QStringLiteral("reset") });
+    QVERIFY(completionCandidates({ QStringLiteral("log"), QStringLiteral("zz") }).isEmpty());
+}
+
+void TreelandDebugTest::testCompletionLogRules()
+{
+    // A single rule is one word, so the type and then the value are completed
+    // inside it: `log treeland.input.` offers `debug=true` and friends.
+    QCOMPARE(logRuleCandidates(QStringLiteral("treeland.input.")),
+             (QStringList{ QStringLiteral("treeland.input.debug=true"),
+                           QStringLiteral("treeland.input.debug=false"),
+                           QStringLiteral("treeland.input.info=true"),
+                           QStringLiteral("treeland.input.info=false"),
+                           QStringLiteral("treeland.input.warning=true"),
+                           QStringLiteral("treeland.input.warning=false"),
+                           QStringLiteral("treeland.input.critical=true"),
+                           QStringLiteral("treeland.input.critical=false") }));
+    QCOMPARE(logRuleCandidates(QStringLiteral("treeland.input.w")),
+             (QStringList{ QStringLiteral("treeland.input.warning=true"),
+                           QStringLiteral("treeland.input.warning=false") }));
+    // Past the `=`, the value is all that is left to type.
+    QCOMPARE(logRuleCandidates(QStringLiteral("treeland.input.debug=t")),
+             QStringList{ QStringLiteral("treeland.input.debug=true") });
+    QCOMPARE(logRuleCandidates(QStringLiteral("treeland.input.debug=")),
+             (QStringList{ QStringLiteral("treeland.input.debug=true"),
+                           QStringLiteral("treeland.input.debug=false") }));
+    // A wildcard category is not on the category list, but its rule still completes.
+    QCOMPARE(logRuleCandidates(QStringLiteral("treeland.*.")).size(), 8);
+    // completionCandidates() appends those rule words to the category list, so the
+    // word being typed can finish either way.
+    QVERIFY(completionCandidates({ QStringLiteral("log"),
+                                   QStringLiteral("treeland.input.debug=t") })
+                .contains(QStringLiteral("treeland.input.debug=true")));
+    // A word that cannot hold a rule offers nothing extra.
+    QVERIFY(logRuleCandidates(QStringLiteral("treeland")).isEmpty());
+    QVERIFY(logRuleCandidates(QStringLiteral("q")).isEmpty());
+}
+
+void TreelandDebugTest::testCompletionLogLevels()
+{
+    // After a category comes the level, from the same table parseLogLevel() reads.
+    QCOMPARE(completionCandidates({ QStringLiteral("log"), QStringLiteral("treeland.surface"),
+                                    QString() }),
+             logLevelCandidates());
+    QCOMPARE(completionCandidates({ QStringLiteral("log"), QStringLiteral("treeland.surface"),
+                                    QStringLiteral("de") }),
+             QStringList{ QStringLiteral("debug") });
+    // After reset comes no argument at all.
+    QVERIFY(completionCandidates({ QStringLiteral("log"), QStringLiteral("reset"), QString() })
+                .isEmpty());
+}
+
+void TreelandDebugTest::testLogCategoryList()
+{
+    // The embedded list is the file the shell scripts read, not a copy of it.
+    QFile file(
+        QStringLiteral(TREELAND_DEBUG_SOURCE_DIR "/completions/treeland-debug-categories.txt"));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    QStringList fromFile;
+    const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        const QString name = line.trimmed();
+        if (!name.isEmpty() && !name.startsWith(QLatin1Char('#')))
+            fromFile.append(name);
+    }
+    QVERIFY(!fromFile.isEmpty());
+    QCOMPARE(logCategoryCandidates(), fromFile);
+    // Listed once each: a duplicate would only make the list longer.
+    const QSet<QString> unique(fromFile.cbegin(), fromFile.cend());
+    QCOMPARE(unique.size(), fromFile.size());
 }
 
 void TreelandDebugTest::testCommandNamesAcceptedByParseCommand()
@@ -633,9 +824,10 @@ namespace {
 
 // completions/ spells the command table out once per shell, in that shell's own
 // syntax, so each file needs its own reader. The test below compares what they
-// list with debugCommandNames()/completionCandidates(), so adding a command or a
-// first argument without updating the scripts fails here instead of drifting
-// silently.
+// list with debugCommandNames()/firstArgumentCandidates(), so adding a command or
+// a first argument without updating the scripts fails here instead of drifting
+// silently. The `log` category list is a data file instead (see
+// completions/treeland-debug-categories.txt), so the scripts only point at it.
 struct ScriptCompletions
 {
     QStringList commands;
@@ -654,6 +846,19 @@ QStringList matches(const QRegularExpression &regex, const QString &text, int gr
 QStringList words(const QString &text)
 {
     return text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+}
+
+// The scripts load the `log` categories at completion time (a command
+// substitution in zsh/fish), so a captured `$(...)`/`(...)`/`${...}` token is a
+// path or a function call, not a word the script offers.
+QStringList dropSubstitutions(const QStringList &captured)
+{
+    QStringList kept;
+    for (const QString &word : captured) {
+        if (!word.contains(QLatin1Char('$')) && !word.contains(QLatin1Char('(')))
+            kept.append(word);
+    }
+    return kept;
 }
 
 ScriptCompletions bashCompletions(const QString &script)
@@ -685,12 +890,13 @@ ScriptCompletions zshCompletions(const QString &script)
                                                  QRegularExpression::MultilineOption),
                               script, 1);
     // event) _values 'event' motion button key ;;
+    // log) compadd -- reset ... ;;
     auto values = QRegularExpression(
-        QStringLiteral("^\\s*([a-z][a-z-]*)\\) _values '[^']*' ([^;]*);;"),
+        QStringLiteral("^\\s*([a-z][a-z-]*)\\) (?:_values '[^']*'|compadd --) ([^;]*);;"),
         QRegularExpression::MultilineOption).globalMatch(script);
     while (values.hasNext()) {
         const auto match = values.next();
-        result.firstArguments.insert(match.captured(1), words(match.captured(2)));
+        result.firstArguments.insert(match.captured(1), dropSubstitutions(words(match.captured(2))));
     }
     // listen) _arguments '--port[port to bind]:port' '--host[address to bind]:address' ;;
     auto options = QRegularExpression(QStringLiteral("^\\s*([a-z][a-z-]*)\\) _arguments (.*);;"),
@@ -715,7 +921,15 @@ ScriptCompletions fishCompletions(const QString &script)
                       .globalMatch(script);
     while (values.hasNext()) {
         const auto match = values.next();
-        result.firstArguments.insert(match.captured(1), words(match.captured(2)));
+        // One command can carry several lines: `log` adds a category and a level
+        // call after its own words, and a call resolves at completion time, so it
+        // contributes nothing here.
+        QStringList &known = result.firstArguments[match.captured(1)];
+        const QStringList captured = dropSubstitutions(words(match.captured(2)));
+        for (const QString &word : captured) {
+            if (!known.contains(word))
+                known.append(word);
+        }
     }
     // listen's flags are fish options (-l port), i.e. the same word --port.
     auto options = QRegularExpression(
@@ -750,7 +964,7 @@ void TreelandDebugTest::testCompletionScriptsMatchCommandTable()
 
     QHash<QString, QStringList> expectedFirstArguments;
     for (const QString &command : debugCommandNames()) {
-        const QStringList candidates = completionCandidates({ command, QString() });
+        const QStringList candidates = firstArgumentCandidates(command);
         if (!candidates.isEmpty())
             expectedFirstArguments.insert(command, candidates);
     }
@@ -771,10 +985,41 @@ void TreelandDebugTest::testCompletionScriptsMatchCommandTable()
             + QString::fromLatin1(script.file);
         QFile file(path);
         QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), path.toUtf8().constData());
-        const ScriptCompletions parsed = script.read(QString::fromUtf8(file.readAll()));
+        const QString text = QString::fromUtf8(file.readAll());
+        const ScriptCompletions parsed = script.read(text);
         QVERIFY2(!parsed.commands.isEmpty(), script.file);
         QCOMPARE(parsed.commands, expectedCommands);
         QCOMPARE(describe(parsed.firstArguments), describe(expectedFirstArguments));
+
+        // The categories are a data file the REPL embeds, so a script must read
+        // it instead of keeping a private copy; the level words have no such file
+        // and are spelled out, which this keeps honest.
+        QVERIFY2(text.contains(QStringLiteral("treeland-debug-categories.txt")), script.file);
+        QSet<QString> scriptWords;
+        const QStringList rawWords =
+            text.split(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]+")), Qt::SkipEmptyParts);
+        for (const QString &word : rawWords)
+            scriptWords.insert(word);
+        for (const QString &level : logLevelCandidates())
+            QVERIFY2(scriptWords.contains(level),
+                     qPrintable(QString::fromLatin1(script.file) + QLatin1String(": ") + level));
+        // So are the types a single rule completes; the category list is the only
+        // thing that lives in the data file.
+        for (const char *type : { "debug", "info", "warning", "critical" }) {
+            QVERIFY2(scriptWords.contains(QString::fromLatin1(type)),
+                     qPrintable(QString::fromLatin1(script.file) + QLatin1String(": ")
+                                + QLatin1String(type)));
+        }
+
+        // What the checks above cannot see, because they only read text: whether
+        // the shell resolves the path at completion time. These pin the zsh
+        // mistakes that reading alone hides - FUNCTION_ARGZERO makes $0 the
+        // function name, not the file, and `reset` takes no further argument, so
+        // the level words must sit behind a guard.
+        if (QString::fromLatin1(script.file) == QLatin1String("_treeland-debug")) {
+            QVERIFY2(!text.contains(QStringLiteral("${0:A")), script.file);
+            QVERIFY2(text.contains(QStringLiteral("reset) return 0")), script.file);
+        }
     }
 }
 
@@ -1514,6 +1759,38 @@ void TreelandDebugTest::testParseNoAuth()
     QVERIFY(r.error.isEmpty());
 }
 
+void TreelandDebugTest::testParseLogin()
+{
+    const auto r = parseCommand(QStringLiteral("login"),
+                                { QStringLiteral("alice"), QStringLiteral("--password-stdin") });
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Login);
+    QCOMPARE(r.target, QStringLiteral("alice"));
+}
+
+void TreelandDebugTest::testParseUnlock()
+{
+    const auto r = parseCommand(QStringLiteral("unlock"), {});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Unlock);
+    QVERIFY(r.target.isEmpty());
+}
+
+void TreelandDebugTest::testParseLoginRequiresPasswordStdin()
+{
+    const auto r = parseCommand(QStringLiteral("login"), { QStringLiteral("alice") });
+    QVERIFY(!r.ok);
+    QVERIFY(r.error.contains(QStringLiteral("--password-stdin")));
+}
+
+void TreelandDebugTest::testParseUnlockRejectsPasswordArgument()
+{
+    const auto r = parseCommand(QStringLiteral("unlock"),
+                                { QStringLiteral("alice"), QStringLiteral("secret") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, QStringLiteral("unlock: takes no arguments"));
+}
+
 // ---------------------------------------------------------------------------
 // parseCommand: window control (activate/close/minimize/maximize/fullscreen)
 // ---------------------------------------------------------------------------
@@ -1703,14 +1980,14 @@ void TreelandDebugTest::testParseMoveCursorNegative()
 }
 
 // ---------------------------------------------------------------------------
-// parseCommand: event motion|button|key
+// parseCommand: event
 // ---------------------------------------------------------------------------
 
 void TreelandDebugTest::testParseEventNoSub()
 {
     const auto r = parseCommand(QStringLiteral("event"), {});
     QVERIFY(!r.ok);
-    QCOMPARE(r.error, QStringLiteral("event: usage: event motion|button|key ..."));
+    QCOMPARE(r.error, QStringLiteral("event: usage: event motion|button|scroll|key ..."));
 }
 
 void TreelandDebugTest::testParseEventUnknownSub()
@@ -1735,6 +2012,19 @@ void TreelandDebugTest::testParseEventMotion()
     QCOMPARE(r.command, DebugCommand::EventMotion);
     QCOMPARE(r.dx, 3.5);
     QCOMPARE(r.dy, 9.0);
+}
+
+void TreelandDebugTest::testParseEventScroll()
+{
+    const auto parse = [](const QString &steps) {
+        return parseCommand(QStringLiteral("event"), { QStringLiteral("scroll"), steps });
+    };
+    const auto r = parse(QStringLiteral("-3"));
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::EventScroll);
+    QCOMPARE(r.steps, -3);
+    QVERIFY(!parse(QStringLiteral("1.5")).ok);
+    QVERIFY(!parse(QStringLiteral("2147483648")).ok);
 }
 
 void TreelandDebugTest::testParseEventButtonTooFewArgs()
@@ -1901,6 +2191,86 @@ void TreelandDebugTest::testParseScreenshotOutputEmptyName()
     QVERIFY(r.outputName.isEmpty());
 }
 
+void TreelandDebugTest::testParseScreenshotOutputCompose()
+{
+    const auto r = parseCommand(QStringLiteral("screenshot"),
+                                { QStringLiteral("output"), QStringLiteral("eDP-1"),
+                                  QStringLiteral("/tmp/cap.png"), QStringLiteral("--compose") });
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::ScreenshotOutput);
+    QCOMPARE(r.outputName, QStringLiteral("eDP-1"));
+    QCOMPARE(r.filePath, QStringLiteral("/tmp/cap.png"));
+    QVERIFY(r.compose);
+    QCOMPARE(r.layerItemId, qint64(0));
+}
+
+void TreelandDebugTest::testParseScreenshotOutputLayer()
+{
+    // Options may come before the positional output name and file. A layer is
+    // named by the scene id of the item it hangs on.
+    const auto r = parseCommand(QStringLiteral("screenshot"),
+                                { QStringLiteral("output"), QStringLiteral("--layer"),
+                                  QStringLiteral("#2"), QStringLiteral("eDP-1") });
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::ScreenshotOutput);
+    QCOMPARE(r.layerItemId, qint64(2));
+    QCOMPARE(r.outputName, QStringLiteral("eDP-1"));
+    QVERIFY(!r.compose);
+}
+
+void TreelandDebugTest::testParseScreenshotOutputLayerNeedsIndex()
+{
+    const QString expected =
+        QStringLiteral("screenshot output: --layer needs a scene id like --layer #12");
+    auto r = parseCommand(QStringLiteral("screenshot"),
+                          { QStringLiteral("output"), QStringLiteral("--layer") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, expected);
+
+    // A bare number, a non-numeric id and a zero id are all rejected: only an
+    // id the scene dump printed names a layer.
+    r = parseCommand(QStringLiteral("screenshot"),
+                     { QStringLiteral("output"), QStringLiteral("--layer"), QStringLiteral("12") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, expected);
+
+    r = parseCommand(QStringLiteral("screenshot"),
+                     { QStringLiteral("output"), QStringLiteral("--layer"), QStringLiteral("#x") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, expected);
+
+    r = parseCommand(QStringLiteral("screenshot"),
+                     { QStringLiteral("output"), QStringLiteral("--layer"), QStringLiteral("#0") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, expected);
+}
+
+void TreelandDebugTest::testParseScreenshotOutputLayerAndCompose()
+{
+    const auto r = parseCommand(QStringLiteral("screenshot"),
+                                { QStringLiteral("output"), QStringLiteral("--layer"),
+                                  QStringLiteral("#12"), QStringLiteral("--compose") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, QStringLiteral("screenshot output: --layer and --compose are mutually exclusive"));
+}
+
+void TreelandDebugTest::testParseScreenshotOutputUnknownOption()
+{
+    const auto r = parseCommand(QStringLiteral("screenshot"),
+                                { QStringLiteral("output"), QStringLiteral("--layers") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, QStringLiteral("screenshot output: unknown option '--layers'"));
+}
+
+void TreelandDebugTest::testParseScreenshotOutputTooManyArgs()
+{
+    const auto r = parseCommand(QStringLiteral("screenshot"),
+                                { QStringLiteral("output"), QStringLiteral("eDP-1"),
+                                  QStringLiteral("a.png"), QStringLiteral("b.png") });
+    QVERIFY(!r.ok);
+    QCOMPARE(r.error, QStringLiteral("screenshot output: too many arguments 'b.png'"));
+}
+
 void TreelandDebugTest::testParseScreenshotWindowTooFewArgs()
 {
     const auto r = parseCommand(QStringLiteral("screenshot"), { QStringLiteral("window") });
@@ -1927,6 +2297,128 @@ void TreelandDebugTest::testParseScreenshotWindowWithFile()
     QCOMPARE(r.command, DebugCommand::ScreenshotWindow);
     QCOMPARE(r.target, QStringLiteral("42"));
     QCOMPARE(r.filePath, QStringLiteral("/tmp/win.png"));
+}
+
+// ---------------------------------------------------------------------------
+// parseCommand: damage diagnostics
+// ---------------------------------------------------------------------------
+
+void TreelandDebugTest::testParseDamageMissingSubcommand()
+{
+    const auto r = parseCommand(QStringLiteral("damage"), {});
+    QVERIFY(!r.ok);
+}
+
+void TreelandDebugTest::testParseDamageHighlight()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("highlight"), QStringLiteral("on")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageHighlight);
+    QCOMPARE(r.action, QStringLiteral("on"));
+}
+
+void TreelandDebugTest::testParseDamageHighlightInvalid()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("highlight"), QStringLiteral("sometimes")});
+    QVERIFY(!r.ok);
+}
+
+void TreelandDebugTest::testParseDamageHighlightColor()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("highlight"), QStringLiteral("color"),
+                                 QStringLiteral("#8000ff00")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageHighlightColor);
+    QCOMPARE(r.color, QColor(0, 255, 0, 128));
+
+    const auto named = parseCommand(QStringLiteral("damage"),
+                                    {QStringLiteral("highlight"), QStringLiteral("color"),
+                                     QStringLiteral("red")});
+    QVERIFY(named.ok);
+    QCOMPARE(named.color, QColor(Qt::red));
+
+    const auto bad = parseCommand(QStringLiteral("damage"),
+                                  {QStringLiteral("highlight"), QStringLiteral("color"),
+                                   QStringLiteral("notacolor")});
+    QVERIFY(!bad.ok);
+    QVERIFY(bad.error.contains(QStringLiteral("invalid color")));
+}
+
+void TreelandDebugTest::testParseDamageHighlightOutlineColor()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("highlight"),
+                                 QStringLiteral("outline-color"), QStringLiteral("#ff00ffff")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageHighlightOutlineColor);
+    QCOMPARE(r.color, QColor(0, 255, 255, 255));
+
+    const auto bad = parseCommand(QStringLiteral("damage"),
+                                  {QStringLiteral("highlight"),
+                                   QStringLiteral("outline-color"), QStringLiteral("#gg")});
+    QVERIFY(!bad.ok);
+}
+
+void TreelandDebugTest::testParseDamageHighlightFade()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("highlight"), QStringLiteral("fade"),
+                                 QStringLiteral("250")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageHighlightFadeMs);
+    QCOMPARE(r.fadeMs, 250);
+
+    for (const QString &value : {QStringLiteral("0"), QStringLiteral("-10"),
+                                 QStringLiteral("abc")}) {
+        const auto bad = parseCommand(QStringLiteral("damage"),
+                                      {QStringLiteral("highlight"), QStringLiteral("fade"),
+                                       value});
+        QVERIFY(!bad.ok);
+    }
+}
+
+void TreelandDebugTest::testParseDamageTracking()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("tracking"), QStringLiteral("off")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageTracking);
+    QCOMPARE(r.action, QStringLiteral("off"));
+}
+
+void TreelandDebugTest::testParseDamageTrackingInvalid()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("tracking"), QStringLiteral("maybe")});
+    QVERIFY(!r.ok);
+    QVERIFY(r.error.contains(QStringLiteral("usage")));
+}
+
+void TreelandDebugTest::testParseDamageRecord()
+{
+    const auto r = parseCommand(QStringLiteral("damage"),
+                                {QStringLiteral("record"), QStringLiteral("DP-1"),
+                                 QStringLiteral("/tmp/damage")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageRecord);
+    QCOMPARE(r.outputName, QStringLiteral("DP-1"));
+    QCOMPARE(r.filePath, QStringLiteral("/tmp/damage"));
+}
+
+void TreelandDebugTest::testParseDamageRecordRequiresOutputAndDirectory()
+{
+    QVERIFY(!parseCommand(QStringLiteral("damage"),
+                          {QStringLiteral("record"), QStringLiteral("DP-1")}).ok);
+}
+
+void TreelandDebugTest::testParseDamageStop()
+{
+    const auto r = parseCommand(QStringLiteral("damage"), {QStringLiteral("stop")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::DamageStop);
 }
 
 // ---------------------------------------------------------------------------
@@ -2148,5 +2640,280 @@ void TreelandDebugTest::testParseListenPortNoValue()
     QVERIFY(r.error.contains(QStringLiteral("usage")));
 }
 
-QTEST_MAIN(TreelandDebugTest)
+// ---------------------------------------------------------------------------
+// parseCommand: log (runtime logging rules)
+// ---------------------------------------------------------------------------
+
+void TreelandDebugTest::testParseLogShow()
+{
+    const auto r = parseCommand(QStringLiteral("log"), {});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Log);
+    QCOMPARE(r.action, QStringLiteral("show"));
+}
+
+void TreelandDebugTest::testParseLogShowCategory()
+{
+    // `log show <category>` — live streaming.
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("show"),
+                                 QStringLiteral("treeland.input")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Log);
+    QCOMPARE(r.action, QStringLiteral("stream"));
+    QCOMPARE(r.target, QStringLiteral("treeland.input"));
+}
+
+void TreelandDebugTest::testParseLogSet()
+{
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("treeland.surface.debug=true")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Log);
+    QCOMPARE(r.action, QStringLiteral("set"));
+    QCOMPARE(r.rules, QStringLiteral("treeland.surface.debug=true"));
+    // One plain rule only touches its own category.
+    QVERIFY(r.mergeRules);
+}
+
+void TreelandDebugTest::testParseLogSetSeveralArgs()
+{
+    // One rule per argument is one rule set, so a shell-quoted list and separate
+    // arguments mean the same thing.
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("treeland.surface.debug=true"),
+                                 QStringLiteral("waylib.input.debug=true")});
+    QVERIFY(r.ok);
+    // Qt parses a rule set one rule per line, so the rules are newline-joined.
+    QCOMPARE(r.rules,
+             QStringLiteral("treeland.surface.debug=true\nwaylib.input.debug=true"));
+    // A list the user spelled out is the whole set they want.
+    QVERIFY(!r.mergeRules);
+}
+
+void TreelandDebugTest::testParseLogSetNoRules()
+{
+    // A lone `set` is a category missing its level, not a rule set.
+    const auto r = parseCommand(QStringLiteral("log"), {QStringLiteral("set"), QStringLiteral("x")});
+    QCOMPARE(r.action, QStringLiteral("set"));
+    QVERIFY(r.ok);
+    QCOMPARE(r.rules, QStringLiteral("set\nx"));
+    QVERIFY(!r.mergeRules);
+}
+
+void TreelandDebugTest::testParseLogSetEmptyRule()
+{
+    // An empty rule set means "reset", so an empty argument must not build one.
+    const auto r = parseCommand(QStringLiteral("log"), {QString()});
+    QVERIFY(!r.ok);
+    QVERIFY(r.error.contains(QStringLiteral("must not be empty")));
+}
+
+void TreelandDebugTest::testParseLogEmptyCategory()
+{
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QString(), QStringLiteral("debug")});
+    QVERIFY(!r.ok);
+    QVERIFY(r.error.contains(QStringLiteral("category")));
+}
+
+void TreelandDebugTest::testParseLogReset()
+{
+    const auto r = parseCommand(QStringLiteral("log"), {QStringLiteral("reset")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Log);
+    QCOMPARE(r.action, QStringLiteral("reset"));
+    QVERIFY(r.rules.isEmpty());
+}
+
+void TreelandDebugTest::testParseLogResetExtraArg()
+{
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("reset"), QStringLiteral("now")});
+    QVERIFY(!r.ok);
+}
+
+void TreelandDebugTest::testParseLogLevelShorthand()
+{
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("treeland.surface"), QStringLiteral("warning")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.command, DebugCommand::Log);
+    QCOMPARE(r.action, QStringLiteral("set"));
+    QCOMPARE(r.rules,
+             QStringLiteral("treeland.surface.debug=false\ntreeland.surface.info=false\n"
+                            "treeland.surface.warning=true\ntreeland.surface.critical=true"));
+    QVERIFY(r.mergeRules);
+}
+
+void TreelandDebugTest::testParseLogLevelCaseInsensitive()
+{
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("treeland.surface"), QStringLiteral("DEBUG")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.rules,
+             QStringLiteral("treeland.surface.debug=true\ntreeland.surface.info=true\n"
+                            "treeland.surface.warning=true\ntreeland.surface.critical=true"));
+}
+
+void TreelandDebugTest::testParseLogUnknownArgument()
+{
+    // A category without a level is a rule set Qt will complain about, not a
+    // parse error: the compositor decides whether it can apply it.
+    const auto r = parseCommand(QStringLiteral("log"), {QStringLiteral("treeland.surface")});
+    QVERIFY(r.ok);
+    QCOMPARE(r.action, QStringLiteral("set"));
+    QCOMPARE(r.rules, QStringLiteral("treeland.surface"));
+    // No '=', so it is a rule Qt will reject, not an increment.
+    QVERIFY(!r.mergeRules);
+}
+
+void TreelandDebugTest::testParseLogRuleWildcard()
+{
+    // A wildcard rule can cover categories the current set says nothing about, so
+    // it is applied as written instead of being folded into the set.
+    const auto r = parseCommand(QStringLiteral("log"),
+                                {QStringLiteral("treeland.*.debug=true")});
+    QVERIFY(r.ok);
+    QVERIFY(!r.mergeRules);
+}
+
+void TreelandDebugTest::testParseLogRuleList()
+{
+    const auto r = parseCommand(
+            QStringLiteral("log"),
+            {QStringLiteral("treeland.surface.debug=true;waylib.input.debug=true")});
+    QVERIFY(r.ok);
+    QVERIFY(!r.mergeRules);
+}
+
+void TreelandDebugTest::testMergeLogRules()
+{
+    // Nothing in effect yet: the rule is all there is.
+    QCOMPARE(mergeLogRules(QString(), QStringLiteral("treeland.a.debug=true")),
+             QStringLiteral("treeland.a.debug=true"));
+
+    // Another category keeps its rule; the one named by the new rule is replaced.
+    QCOMPARE(mergeLogRules(QStringLiteral("treeland.b.debug=true\ntreeland.a.debug=false"),
+                           QStringLiteral("treeland.a.debug=true")),
+             QStringLiteral("treeland.b.debug=true\ntreeland.a.debug=true"));
+
+    // A rule without a type names the whole category, so it replaces its types too.
+    QCOMPARE(mergeLogRules(QStringLiteral("treeland.a.debug=true\ntreeland.b=false"),
+                           QStringLiteral("treeland.a=false")),
+             QStringLiteral("treeland.b=false\ntreeland.a=false"));
+
+    // A level is four rules and replaces every rule of that category, including a
+    // bare one, while a subcategory is a category of its own.
+    QCOMPARE(mergeLogRules(QStringLiteral("treeland.a.debug=false\ntreeland.a=false\n"
+                                          "treeland.a.material.debug=true"),
+                           loggingRulesForLevel(QStringLiteral("treeland.a"),
+                                                QStringLiteral("debug"))),
+             QStringLiteral("treeland.a.material.debug=true\ntreeland.a.debug=true\n"
+                            "treeland.a.info=true\ntreeland.a.warning=true\n"
+                            "treeland.a.critical=true"));
+}
+
+void TreelandDebugTest::testLogRulesForLevel()
+{
+    QCOMPARE(loggingRulesForLevel(QStringLiteral("x"), QStringLiteral("error")),
+             QStringLiteral("x.debug=false\nx.info=false\nx.warning=false\nx.critical=true"));
+    QCOMPARE(loggingRulesForLevel(QStringLiteral("x"), QStringLiteral("info")),
+             QStringLiteral("x.debug=false\nx.info=true\nx.warning=true\nx.critical=true"));
+}
+
+void TreelandDebugTest::testLogRulesForLevelUnknown()
+{
+    QVERIFY(loggingRulesForLevel(QStringLiteral("x"), QStringLiteral("loud")).isEmpty());
+    QVERIFY(loggingRulesForLevel(QString(), QStringLiteral("debug")).isEmpty());
+}
+
+static QStringList g_qtLogWarnings;
+
+static void captureQtWarnings(QtMsgType, const QMessageLogContext &, const QString &message)
+{
+    g_qtLogWarnings.append(message);
+}
+
+// Qt drops a rule line it cannot parse, warning as it goes. That is invisible to
+// the CLI unless the rules are checked, so assert the generated rules are read by
+// Qt rather than discarded, and that they actually move the category.
+void TreelandDebugTest::testLogRulesAcceptedByQt()
+{
+    const QString rules = loggingRulesForLevel(QStringLiteral("qw.logtest"),
+                                               QStringLiteral("info"));
+    QVERIFY(!rules.isEmpty());
+
+    g_qtLogWarnings.clear();
+    const QtMessageHandler previous = qInstallMessageHandler(captureQtWarnings);
+    QLoggingCategory::setFilterRules(rules);
+    qInstallMessageHandler(previous);
+
+    const QStringList warnings = g_qtLogWarnings;
+    for (const QString &warning : warnings)
+        QVERIFY2(!warning.contains(QStringLiteral("malformed")), qPrintable(warning));
+
+    QLoggingCategory category("qw.logtest");
+    QVERIFY(category.isInfoEnabled());
+    QVERIFY(category.isWarningEnabled());
+    QVERIFY(!category.isDebugEnabled());
+
+    QLoggingCategory::setFilterRules(QString());
+}
+
+void TreelandDebugTest::captureFailureReportsNoImage()
+{
+    // A grab can end without a result (the output's texture is not ready yet,
+    // the surface went away mid-capture). QFutureWatcher::result() throws on
+    // that, and letting it escape the finished slot terminated the compositor.
+    QPromise<QImage> promise;
+    promise.start();
+    promise.finish();
+
+    QFutureWatcher<QImage> watcher;
+    watcher.setFuture(promise.future());
+    watcher.waitForFinished();
+    QVERIFY(watcher.future().resultCount() < 1);
+    QVERIFY(takeGrabImage(&watcher).isNull());
+}
+
+void TreelandDebugTest::terminationSignalQuitsEventLoop()
+{
+    // Self-exec: the child installs the guard, raises SIGTERM and must leave
+    // its event loop. The regression was a blocking self-pipe whose drain loop
+    // blocked in read() after the first byte, so quit() never ran.
+    QProcess child;
+    child.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("--termination-signal-check")});
+    QVERIFY(child.waitForStarted(5000));
+    if (!child.waitForFinished(4000)) {
+        child.kill();
+        child.waitForFinished(1000);
+        QFAIL("termination signal blocked the event loop (self-pipe drain)");
+    }
+    QCOMPARE(child.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(child.exitCode(), 0);
+}
+
+static int runTerminationSignalCheck()
+{
+    SigIntInterrupt guard;
+    if (!guard.install())
+        return 2;
+    QTimer::singleShot(0, [] { ::raise(SIGTERM); });
+    // Watchdog: never reached if the drain loop blocks, which is how the
+    // parent notices. Keep it well below the parent's wait.
+    QTimer::singleShot(1500, [] { QCoreApplication::exit(3); });
+    return QCoreApplication::exec() == 0 ? 0 : 4;
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    if (argc > 1 && QByteArray(argv[1]) == "--termination-signal-check")
+        return runTerminationSignalCheck();
+    TreelandDebugTest test;
+    return QTest::qExec(&test, argc, argv);
+}
+
 #include "main.moc"

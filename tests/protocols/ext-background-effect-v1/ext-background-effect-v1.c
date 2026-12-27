@@ -76,6 +76,17 @@ static void set_blur_region_empty(struct ext_background_effect_surface_v1 *effec
 	wl_region_destroy(region);
 }
 
+static void set_blur_region_grid(struct ext_background_effect_surface_v1 *effect,
+		struct wl_compositor *compositor, int columns, int rows) {
+	struct wl_region *region = wl_compositor_create_region(compositor);
+	for (int y = 0; y < rows; ++y) {
+		for (int x = 0; x < columns; ++x)
+			wl_region_add(region, x * 8, y * 8, 4, 4);
+	}
+	ext_background_effect_surface_v1_set_blur_region(effect, region);
+	wl_region_destroy(region);
+}
+
 static int has_rect(const struct background_effect_server_state *state,
 		int x, int y, int width, int height) {
 	for (int i = 0; i < state->rect_count; ++i) {
@@ -384,6 +395,27 @@ int protocol_test_run(const char *socket_name) {
 	if (!failed) {
 		if (!render_once(&srv)) {
 			TEST_ERROR("background-effect: compositor render after rapid updates failed\n");
+			failed = 1;
+		}
+	}
+
+	/* Pathological regions are bounded before they reach QML.  The test's
+	 * snapshot copies at most BACKGROUND_EFFECT_MAX_RECTS entries, so inspect
+	 * the full count reported by the production accessor. */
+	if (!failed) {
+		set_blur_region_grid(effect, tc.compositor, 10, 10);
+		wl_surface_commit(tc.surface);
+		wl_display_roundtrip(conn.display);
+		if (read_server(&srv) || !expect_blur(&srv)
+				|| srv.total_rect_count < 1 || srv.total_rect_count > 64) {
+			TEST_ERROR("background-effect: pathological region was not bounded (enabled=%d total=%d count=%d)\n",
+				srv.blur_enabled, srv.total_rect_count, srv.rect_count);
+			failed = 1;
+		}
+	}
+	if (!failed) {
+		if (!render_once(&srv)) {
+			TEST_ERROR("background-effect: compositor render with bounded region failed\n");
 			failed = 1;
 		}
 	}

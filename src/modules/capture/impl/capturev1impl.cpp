@@ -3,6 +3,9 @@
 
 #include "capturev1impl.h"
 
+#include "common/treelandlogging.h"
+
+#include <wpointer.h>
 #include <wsocket.h>
 #include <wsurface.h>
 
@@ -230,6 +233,18 @@ void handle_treeland_capture_context_v1_select_source([[maybe_unused]] wl_client
 {
     struct treeland_capture_context_v1 *context = capture_context_from_resource(resource);
     Q_ASSERT(context);
+
+    WSurface *maskSurface = nullptr;
+    if (mask) {
+        maskSurface = WSurface::fromHandle(wlr_surface_from_resource(mask));
+        if (!maskSurface) {
+            qCWarning(lcTlCapture) << "select_source: mask surface has no WSurface wrapper";
+            treeland_capture_context_v1_send_source_failed(
+                resource, TREELAND_CAPTURE_CONTEXT_V1_SOURCE_FAILURE_OTHER);
+            return;
+        }
+    }
+
     if (source_hint) {
         context->sourceHint = source_hint;
     } else {
@@ -237,10 +252,7 @@ void handle_treeland_capture_context_v1_select_source([[maybe_unused]] wl_client
     }
     context->freeze = freeze;
     context->withCursor = with_cursor;
-    if (mask) {
-        context->mask = WSurface::fromHandle(wlr_surface_from_resource(mask));
-        Q_ASSERT(context->mask);
-    }
+    context->mask = maskSurface;
     Q_EMIT context->selectSource();
 }
 
@@ -301,12 +313,12 @@ void handle_treeland_capture_frame_v1_copy(wl_client *client,
 {
     treeland_capture_frame_v1 *frame = capture_frame_from_resource(resource);
     Q_ASSERT(frame);
-    wlr_buffer *wlrBuffer = wlr_buffer_try_from_resource(buffer);
+    WBufferUnlockPtr wlrBuffer(wlr_buffer_try_from_resource(buffer));
     if (!wlrBuffer) {
         wl_client_post_implementation_error(client, "Buffer not created!");
         return;
     }
-    Q_EMIT frame->copy(wlrBuffer);
+    Q_EMIT frame->copy(wlrBuffer.get());
 }
 
 void treeland_capture_session_v1::sendProduceMoreCancel()

@@ -22,11 +22,12 @@
 #include <algorithm>
 
 DebugServer::DebugServer(const QStringList &urls, const QString &name, int timeoutMs,
-                         QObject *parent)
+                         int connectTimeoutMs, QObject *parent)
     : QObject(parent)
     , m_urls(urls)
     , m_name(name)
     , m_timeoutMs(timeoutMs)
+    , m_connectTimeoutMs(connectTimeoutMs)
 {
 }
 
@@ -34,7 +35,7 @@ bool DebugServer::createSession(Session &session)
 {
     // Same rule as the one-shot client: an absent local socket cannot connect, so
     // probing it would only stall this request for a probe timeout.
-    return connectSession(session, treelandDebugExistingSocketUrls(m_urls), m_name, m_timeoutMs);
+    return connectSession(session, treelandDebugExistingSocketUrls(m_urls), m_name, m_connectTimeoutMs);
 }
 
 QJsonObject DebugServer::sessionRequest(const std::function<QJsonObject(Session &)> &work)
@@ -57,6 +58,39 @@ static QString targetToString(const QJsonValue &val)
     if (val.isDouble())
         return QString::number(val.toInteger());
     return {};
+}
+
+// Parses the optional "layer"/"compose" fields shared by the JSON (WebSocket and
+// MCP) screenshot commands. Returns false and sets *error when a field has the
+// wrong type or the two are combined.
+static bool parseScreenshotOptions(const QJsonObject &args, qint64 *layerItemId, bool *compose, QString *error)
+{
+    *layerItemId = 0;
+    *compose = false;
+    const auto layerValue = args.value("layer");
+    if (!layerValue.isUndefined() && !layerValue.isNull()) {
+        // Scene ids are whole numbers within qint64: "3" and 1.5 are mistakes,
+        // not ids, and out-of-range doubles must not be cast before checking.
+        const qint64 id = layerValue.isDouble() ? layerValue.toInteger(-1) : -1;
+        if (id < 1) {
+            *error = QStringLiteral("layer must be a positive scene item id");
+            return false;
+        }
+        *layerItemId = id;
+    }
+    const auto composeValue = args.value("compose");
+    if (!composeValue.isUndefined() && !composeValue.isNull()) {
+        if (!composeValue.isBool()) {
+            *error = QStringLiteral("compose must be a boolean");
+            return false;
+        }
+        *compose = composeValue.toBool();
+    }
+    if (*compose && *layerItemId > 0) {
+        *error = QStringLiteral("layer and compose are mutually exclusive");
+        return false;
+    }
+    return true;
 }
 
 // Adds CORS headers to a response so a browser-based frontend can call the
@@ -679,9 +713,10 @@ QJsonObject DebugServer::handleEventKey(const QJsonObject &body)
                 return QJsonObject{{"ok", false}, {"error", "sendKey() failed"}};
         } else {
             bool r1 = false, r2 = false;
-            if (!waitSlot(session.replica->sendKey(code, true), m_timeoutMs, &r1))
-                return QJsonObject{{"ok", false}, {"error", "sendKey() failed"}};
-            if (!waitSlot(session.replica->sendKey(code, false), m_timeoutMs, &r2))
+            auto press = session.replica->sendKey(code, true);
+            auto release = session.replica->sendKey(code, false);
+            const bool pressReplied = waitSlot(press, m_timeoutMs, &r1);
+            if (!pressReplied || !waitSlot(release, m_timeoutMs, &r2))
                 return QJsonObject{{"ok", false}, {"error", "sendKey() failed"}};
             result = r1 && r2;
         }
@@ -712,18 +747,25 @@ QJsonObject DebugServer::handleEvents(const QHttpServerRequest &request)
 
 // --- Screenshot byte helpers ---
 
-DebugServer::ScreenshotBytes DebugServer::captureOutputBytes(const QString &outputName)
+DebugServer::ScreenshotBytes DebugServer::captureOutputBytes(const QString &outputName, qint64 layerItemId, bool compose)
 {
     ScreenshotBytes result;
+    // Every caller (CLI, HTTP, WebSocket, MCP) ends up here, so reject the
+    // ambiguous combination once instead of in each entry point.
+    if (compose && layerItemId > 0) {
+        result.badRequest = true;
+        result.error = QStringLiteral("layer and compose are mutually exclusive");
+        return result;
+    }
     Session session;
     if (!createSession(session)) {
         result.error = QStringLiteral("failed to connect to compositor: %1").arg(m_urls.join(QStringLiteral(", ")));
         return result;
     }
     QByteArray data;
-    session.replica->captureOutput(outputName);
+    session.replica->captureOutput(outputName, layerItemId, compose);
     if (!waitCaptureResult(session.replica, m_timeoutMs, &data) || data.isEmpty()) {
-        result.error = QStringLiteral("captureOutput: no image produced (output not found or grab failed)");
+        result.error = QStringLiteral("captureOutput: no image produced (output, layer or grab failed)");
         return result;
     }
     result.ok = true;
@@ -765,11 +807,37 @@ DebugServer::ScreenshotBytes DebugServer::captureWindowBytes(const QString &targ
 QHttpServerResponse DebugServer::handleScreenshotOutput(const QHttpServerRequest &request)
 {
     const auto query = request.query();
-    const auto result = captureOutputBytes(query.queryItemValue("name"));
+    const QString layerText = query.queryItemValue("layer");
+    qint64 layerItemId = 0;
+    if (!layerText.isEmpty()) {
+        bool ok = false;
+        layerItemId = layerText.toLongLong(&ok);
+        if (!ok || layerItemId < 1) {
+            return QHttpServerResponse(
+                QJsonObject{{"ok", false}, {"error", "layer must be a positive scene item id"}},
+                QHttpServerResponse::StatusCode::BadRequest);
+        }
+    }
+    bool compose = false;
+    if (query.hasQueryItem("compose")) {
+        const QString composeText = query.queryItemValue("compose");
+        if (composeText == QLatin1String("1") || composeText == QLatin1String("true")) {
+            compose = true;
+        } else if (composeText == QLatin1String("0") || composeText == QLatin1String("false")) {
+            compose = false;
+        } else {
+            return QHttpServerResponse(
+                QJsonObject{{"ok", false}, {"error", "compose must be a boolean"}},
+                QHttpServerResponse::StatusCode::BadRequest);
+        }
+    }
+    const auto result = captureOutputBytes(query.queryItemValue("name"), layerItemId, compose);
     if (!result.ok) {
-        const auto status = result.error.startsWith("failed to connect")
-            ? QHttpServerResponse::StatusCode::ServiceUnavailable
-            : QHttpServerResponse::StatusCode::NotFound;
+        auto status = QHttpServerResponse::StatusCode::NotFound;
+        if (result.badRequest)
+            status = QHttpServerResponse::StatusCode::BadRequest;
+        else if (result.error.startsWith("failed to connect"))
+            status = QHttpServerResponse::StatusCode::ServiceUnavailable;
         return QHttpServerResponse(
             QJsonObject{{"ok", false}, {"error", result.error}}, status);
     }
@@ -1157,11 +1225,13 @@ QJsonObject DebugServer::mcpToolsList() const
             // --- Screenshots ---
             QJsonObject{
                 {"name", "screenshot_output"},
-                {"description", "Capture a screenshot of an output (screen). Returns a PNG image."},
+                {"description", "Capture a screenshot of an output (screen). By default the last committed primary buffer is captured. Returns a PNG image."},
                 {"inputSchema", QJsonObject{
                     {"type", "object"},
                     {"properties", QJsonObject{
-                        {"name", QJsonObject{{"type", "string"}, {"description", "Output name. Omit for the primary output."}}}
+                        {"name", QJsonObject{{"type", "string"}, {"description", "Output name. Omit for the primary output."}}},
+                        {"layer", QJsonObject{{"type", "integer"}, {"minimum", 1}, {"description", "Capture the layer attached to this scene item instead: the #<id> the scene tool prints for the item that carries the layer."}}},
+                        {"compose", QJsonObject{{"type", "boolean"}, {"default", false}, {"description", "Composite every layer onto the primary buffer before capturing it."}}}
                     }},
                     {"additionalProperties", false}
                 }}
@@ -1276,7 +1346,14 @@ QJsonArray DebugServer::mcpDispatchTool(const QString &name, const QJsonObject &
 
     // --- Screenshots (return image content blocks) ---
     if (name == "screenshot_output") {
-        const auto result = captureOutputBytes(args.value("name").toString());
+        qint64 layerItemId = 0;
+        bool compose = false;
+        QString optionError;
+        ScreenshotBytes result;
+        if (parseScreenshotOptions(args, &layerItemId, &compose, &optionError))
+            result = captureOutputBytes(args.value("name").toString(), layerItemId, compose);
+        else
+            result.error = optionError;
         if (!result.ok) {
             *isError = true;
             return QJsonArray{QJsonObject{{"type", "text"}, {"text", result.error}}};
@@ -1531,9 +1608,11 @@ void DebugServer::handleWebSocketMessage(QWebSocket *socket, const QString &mess
                         waitSlot(session.replica->sendKey(code, false), m_timeoutMs, &res);
                     } else {
                         bool r1 = false, r2 = false;
-                        waitSlot(session.replica->sendKey(code, true), m_timeoutMs, &r1);
-                        waitSlot(session.replica->sendKey(code, false), m_timeoutMs, &r2);
-                        res = r1 && r2;
+                        auto press = session.replica->sendKey(code, true);
+                        auto release = session.replica->sendKey(code, false);
+                        const bool pressReplied = waitSlot(press, m_timeoutMs, &r1);
+                        const bool releaseReplied = pressReplied && waitSlot(release, m_timeoutMs, &r2);
+                        res = pressReplied && releaseReplied && r1 && r2;
                     }
                     return QJsonObject{{"ok", true}, {"data", res}};
                 });
@@ -1548,20 +1627,27 @@ void DebugServer::handleWebSocketMessage(QWebSocket *socket, const QString &mess
             return QJsonObject{{"ok", true}, {"data", debugEventsToJson(events)}};
         });
     } else if (command == "screenshot-output") {
-        const QString outputName = obj.value("name").toString();
-        Session session;
-        if (!createSession(session)) {
-            result = {{"ok", false}, {"error", "failed to connect"}};
+        qint64 layerItemId = 0;
+        bool compose = false;
+        QString optionError;
+        if (!parseScreenshotOptions(obj, &layerItemId, &compose, &optionError)) {
+            result = QJsonObject{{"ok", false}, {"error", optionError}};
         } else {
-            QByteArray data;
-            session.replica->captureOutput(outputName);
-            if (!waitCaptureResult(session.replica, m_timeoutMs, &data) || data.isEmpty()) {
-                result = {{"ok", false}, {"error", "captureOutput: no image produced"}};
+            const QString outputName = obj.value("name").toString();
+            Session session;
+            if (!createSession(session)) {
+                result = {{"ok", false}, {"error", "failed to connect"}};
             } else {
-                // Send as binary message, then a small JSON ack so the client
-                // can correlate via id.
-                socket->sendBinaryMessage(data);
-                result = {{"ok", true}, {"id", id}, {"data", "image sent as binary"}};
+                QByteArray data;
+                session.replica->captureOutput(outputName, layerItemId, compose);
+                if (!waitCaptureResult(session.replica, m_timeoutMs, &data) || data.isEmpty()) {
+                    result = {{"ok", false}, {"error", "captureOutput: no image produced"}};
+                } else {
+                    // Send as binary message, then a small JSON ack so the client
+                    // can correlate via id.
+                    socket->sendBinaryMessage(data);
+                    result = {{"ok", true}, {"id", id}, {"data", "image sent as binary"}};
+                }
             }
         }
     } else if (command == "screenshot-window") {

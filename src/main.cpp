@@ -13,6 +13,7 @@
 
 #include <DLog>
 #include <QGuiApplication>
+#include <QList>
 #include <QQuickWindow>
 
 #include <systemd/sd-journal.h>
@@ -82,20 +83,23 @@ void reportRendererBackend()
         qCCritical(lcTlCore).noquote() << message;
     }
 
-    const QByteArray utf8 = message.toUtf8();
-    const QByteArray mode = info.userSpecified ? QByteArrayLiteral("user") : QByteArrayLiteral("auto");
-    const QByteArray device = info.deviceName.toUtf8();
-    const QByteArray apiVersion = versionString(info.apiVersion).toUtf8();
-    const QByteArray reason = info.reason.toUtf8();
-
-    if (sd_journal_send("MESSAGE=%s", utf8.constData(),
-                        "PRIORITY=6",
-                        "TREELAND_RENDERER=%s", backend.constData(),
-                        "TREELAND_RENDERER_MODE=%s", mode.constData(),
-                        "TREELAND_VULKAN_DEVICE=%s", device.constData(),
-                        "TREELAND_VULKAN_API=%s", apiVersion.constData(),
-                        "TREELAND_RENDERER_REASON=%s", reason.constData(),
-                        nullptr) < 0) {
+    QList<QByteArray> fields {
+        "MESSAGE=" + message.toUtf8(),
+        QByteArrayLiteral("PRIORITY=6"),
+        "TREELAND_RENDERER=" + backend,
+        info.userSpecified ? QByteArrayLiteral("TREELAND_RENDERER_MODE=user")
+                           : QByteArrayLiteral("TREELAND_RENDERER_MODE=auto"),
+        "TREELAND_RENDERER_REASON=" + info.reason.toUtf8(),
+    };
+    if (info.api == QSGRendererInterface::Vulkan && !info.deviceName.isEmpty()) {
+        fields.append("TREELAND_VULKAN_DEVICE=" + info.deviceName.toUtf8());
+        fields.append("TREELAND_VULKAN_API=" + versionString(info.apiVersion).toUtf8());
+    }
+    QList<iovec> entries;
+    entries.reserve(fields.size());
+    for (auto &field : fields)
+        entries.append(iovec { field.data(), size_t(field.size()) });
+    if (sd_journal_sendv(entries.constData(), entries.size()) < 0) {
         qCInfo(lcTlCore).noquote() << message;
     }
 

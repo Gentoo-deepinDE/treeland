@@ -58,17 +58,20 @@ public:
     Q_DECLARE_FLAGS(ConfigureFlags, ConfigureFlag)
 
     enum WindowType {
-        NET_WM_WINDOW_TYPE_NORMAL = 1,
-        NET_WM_WINDOW_TYPE_UTILITY = 2,
-        NET_WM_WINDOW_TYPE_TOOLTIP = 4,
-        NET_WM_WINDOW_TYPE_DND = 8,
-        NET_WM_WINDOW_TYPE_DROPDOWN_MENU = 16,
-        NET_WM_WINDOW_TYPE_POPUP_MENU = 32,
-        NET_WM_WINDOW_TYPE_COMBO = 64,
-        NET_WM_WINDOW_TYPE_MENU = 128,
-        NET_WM_WINDOW_TYPE_NOTIFICATION = 256,
-        NET_WM_WINDOW_TYPE_SPLASH = 512,
-        NET_WM_WINDOW_TYPE_DIALOG = 1024,
+        NET_WM_WINDOW_TYPE_NORMAL = 1 << 0,
+        NET_WM_WINDOW_TYPE_UTILITY = 1 << 1,
+        NET_WM_WINDOW_TYPE_TOOLTIP = 1 << 2,
+        NET_WM_WINDOW_TYPE_DND = 1 << 3,
+        NET_WM_WINDOW_TYPE_DROPDOWN_MENU = 1 << 4,
+        NET_WM_WINDOW_TYPE_POPUP_MENU = 1 << 5,
+        NET_WM_WINDOW_TYPE_COMBO = 1 << 6,
+        NET_WM_WINDOW_TYPE_MENU = 1 << 7,
+        NET_WM_WINDOW_TYPE_NOTIFICATION = 1 << 8,
+        NET_WM_WINDOW_TYPE_SPLASH = 1 << 9,
+        NET_WM_WINDOW_TYPE_DIALOG = 1 << 10,
+        NET_WM_WINDOW_TYPE_DESKTOP = 1 << 11,
+        NET_WM_WINDOW_TYPE_DOCK = 1 << 12,
+        NET_WM_WINDOW_TYPE_TOOLBAR = 1 << 13,
     };
     Q_ENUM(WindowType)
     Q_DECLARE_FLAGS(WindowTypes, WindowType)
@@ -128,9 +131,10 @@ public:
     bool hasPositionHint() const;
 
     bool isBypassManager() const;
+    bool isInStack() const;
     bool isAbove() const;
     bool isBelow() const;
-    bool isX11Mapped() const;
+    bool demandsAttention() const;
     bool isModal() const;
     WindowTypes windowTypes() const;
     bool isPopupLike() const;
@@ -165,10 +169,12 @@ Q_SIGNALS:
     void inputShapeChanged();
     void clipShapeChanged();
     void windowTypesChanged();
+    void allowedActionsChanged();
     void decorationsFlagsChanged();
 
     void requestConfigure(QRect geometry, ConfigureFlags flags);
     void requestActivate();
+    void demandsAttentionChanged(bool demandsAttention);
 };
 
 WAYLIB_SERVER_END_NAMESPACE

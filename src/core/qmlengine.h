@@ -27,6 +27,7 @@ class Workspace;
 class DesktopEnvironment;
 class WorkspaceModel;
 class CaptureManagerV1;
+class PortalManager;
 class QmlEngine : public QQmlApplicationEngine
 {
     Q_OBJECT
@@ -38,6 +39,7 @@ public:
                                 const QVariantMap &properties = QVariantMap());
     QQuickItem *createTitleBar(SurfaceWrapper *surface, QQuickItem *parent);
     QQuickItem *createDecoration(SurfaceWrapper *surface, QQuickItem *parent);
+    QQuickItem *createSurfaceResizeArea(SurfaceWrapper *surface, QQuickItem *parent);
     QObject *createWindowMenu(QObject *parent);
     QQuickItem *createBorder(SurfaceWrapper *surface, QQuickItem *parent);
     QQuickItem *createTaskBar(Output *output, QQuickItem *parent);
@@ -78,16 +80,23 @@ public:
     QQuickItem *createPrelaunchSplash(SurfaceWrapper *parent,
                                       wlr_buffer *iconBuffer,
                                       const QColor &backgroundColor);
+    QQuickItem *createPortalOverview(QQuickItem *parent, PortalManager *portal);
 
     QQmlComponent *surfaceContentComponent()
     {
         return &surfaceContent;
     }
 
+    QQmlComponent *wobbleEffectComponent()
+    {
+        return &wobbleEffect;
+    }
+
 private:
     QObject *const dtkInWindowBlurFileSelector;
     QQmlComponent titleBarComponent;
     QQmlComponent decorationComponent;
+    QQmlComponent surfaceResizeAreaComponent;
     QQmlComponent windowMenuComponent;
     QQmlComponent borderComponent;
     QQmlComponent taskBarComponent;
@@ -113,4 +122,6 @@ private:
     QQmlComponent lockScreenFallbackComponent;
     QQmlComponent fpsDisplayComponent;
     QQmlComponent prelaunchSplashComponent;
+    QQmlComponent wobbleEffect;
+    QQmlComponent portalOverviewComponent;
 };

@@ -5,6 +5,7 @@
 #include <QVarLengthArray>
 
 #include "wrenderhelper.h"
+#include "wbufferdumper.h"
 #include "wrenderbufferblitter.h"
 #include "wayliblogging.h"
 #include "wrenderbuffernode_p.h"
@@ -17,12 +18,23 @@
 #include "wsgbatchrenderer_p.h"
 #include "utils/private/wvulkantrace_p.h"
 
-#include <wlr_all.h>
-
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QQuickItem>
+#include <QQuickWindow>
 #include <QRunnable>
 #include <QScopeGuard>
 #include <QSGImageNode>
+#include <QQmlContext>
+#include <QRegularExpression>
+#include <QSGTransformNode>
+#include <QtQml/qqml.h>
+
 #include <private/qquickitem_p.h>
 #include <private/qsgplaintexture_p.h>
 #include <private/qrhi_p.h>
@@ -33,6 +45,11 @@
 #include <qobjectdefs.h>
 
 #include <algorithm>
+#include <memory>
+
+#if QT_VERSION < QT_VERSION_CHECK(6, 12, 0)
+#error "Waylib requires Qt 6.12 or newer"
+#endif
 
 // QSGRenderer: access protected render stages and private bit-field members
 // m_changed_emitted/m_is_rendering.
@@ -72,12 +89,6 @@ static_assert(sizeof(QSGRenderer) == 432,
     "QSGRenderer size changed — review qsgrenderer_p.h and update the bit-field accessor");
 #endif
 
-static inline WSGBatchRenderer::ShaderManager *rendererShaderManager(WSGBatchRenderer::Renderer *r) {
-    return r ? r->shaderManager() : nullptr;
-}
-static inline bool rendererUseDepthBuffer(const WSGBatchRenderer::Renderer *r) {
-    return r && r->usesDepthBuffer();
-}
 static inline void rendererPreprocess(QSGRenderer *r) {
     W_PRIVATE_CALL(*r, QSGRenderer_preprocess_tag{});
 }
@@ -184,8 +195,10 @@ private:
     void deref() {
         if (!pointer)
             return;
-        pointer->ref.deref();
-        if (pointer->ref == 0) {
+        if (!pointer->ref.deref()) {
+            // Do not let another blitter acquire a manager that is already
+            // queued for deletion. The sceneGraphInvalidated hook stays live.
+            pointer->setParent(nullptr);
             pointer->DataManagerBase::deleteLater();
             pointer.clear();
         }
@@ -252,8 +265,10 @@ public:
             }
         }
 
-        for (auto data : std::as_const(dataList)) {
-            if (get()->check(data->data, std::forward<DataKeys>(keys)...)) {
+        // Another blitter of the same size may still be sampling its image.
+        // Only the existing lease above or a released entry can be reused.
+        for (const auto &data : std::as_const(dataList)) {
+            if (data->released && get()->check(data->data, std::forward<DataKeys>(keys)...)) {
                 data->released = 0;
                 return data;
             }
@@ -352,123 +367,56 @@ protected:
     QRunnable *cleanJob = nullptr;
 };
 
-struct WlrAndRhiTexture {
-    // Raw pointers: the resources must be released in a specific order
-    // (rhi texture, then wlr texture, then buffer), see RhiTextureManager::destroy.
-    struct wlr_buffer *buffer = nullptr;
-    wlr_texture *wlrTexture = nullptr;
-    QRhiTexture *rhiTexture = nullptr;
-    uint32_t drmFormat = 0;
-    uint64_t drmModifier = 0;
-    QRhiTexture::Flags flags;
-    bool vulkanOwned = false;
-};
-
-class Q_DECL_HIDDEN RhiTextureManager : public DataManager<RhiTextureManager, WlrAndRhiTexture, bool, QRhiTexture::Format, uint32_t, uint64_t, const QSize&, QRhiTexture::Flags>
+// Private QRhi images, not DMA-BUF imports. Their lifetime and compatibility
+// depend only on the Vulkan renderer and the texture description.
+class Q_DECL_HIDDEN VulkanTextureManager
+    : public DataManager<VulkanTextureManager, QRhiTexture, QRhiTexture::Format,
+                         const QSize &, QRhiTexture::Flags>
 {
     Q_OBJECT
-
     friend class DataManager;
 
-    RhiTextureManager(QQuickWindow *owner)
-        : DataManager<RhiTextureManager, WlrAndRhiTexture, bool, QRhiTexture::Format,
-                      uint32_t, uint64_t, const QSize&, QRhiTexture::Flags>(owner) {
-        Q_ASSERT(owner->findChildren<RhiTextureManager*>(Qt::FindDirectChildrenOnly).size() == 1);
+    explicit VulkanTextureManager(QQuickWindow *owner)
+        : DataManager(owner) {
+        Q_ASSERT(owner->rhi()->backend() == QRhi::Vulkan);
     }
 
-    static bool check(WlrAndRhiTexture *texture, bool isVulkan,
-                      QRhiTexture::Format,
-                      uint32_t drmFormat, uint64_t drmModifier,
-        const QSize &size, QRhiTexture::Flags flags) {
-        if (texture->vulkanOwned != isVulkan)
-            return false;
-
-        if (!isVulkan) {
-            auto buffer = texture->buffer;
-            wlr_dmabuf_attributes attribs;
-            if (!wlr_buffer_get_dmabuf(buffer, &attribs)) {
-                qCWarning(lcWlRenderBuffer)
-                    << "Failed to get dmabuf attributes for texture" << texture
-                    << "with buffer" << buffer
-                    << ", Can't check texture without dmabuf attributes";
-                return false;
-            }
-            return attribs.format == drmFormat
-                && attribs.modifier == drmModifier
-                && texture->rhiTexture->pixelSize() == size;
-        }
-
-        return texture->drmFormat == drmFormat
-            && texture->drmModifier == drmModifier
-            && texture->rhiTexture
-            && texture->rhiTexture->pixelSize() == size
-            && texture->flags == flags;
+    static bool check(QRhiTexture *texture, QRhiTexture::Format format,
+                      const QSize &size, QRhiTexture::Flags flags) {
+        return texture->format() == format && texture->pixelSize() == size
+            && texture->flags() == (QRhiTexture::RenderTarget | flags);
     }
 
-    WlrAndRhiTexture *create(bool isVulkan, QRhiTexture::Format format,
-                             uint32_t drmFormat, uint64_t drmModifier,
-                             const QSize &size, QRhiTexture::Flags flags) {
-        if (!isVulkan) {
-            auto ow = qobject_cast<WOutputRenderWindow *>(owner());
-            auto texture = WRenderHelper::newTexture(ow->allocator(), ow->renderer(),
-                                                     drmFormat, drmModifier, owner()->rhi(),
-                                                     size, format, QRhiTexture::RenderTarget);
-            if (!texture.rhiTexture)
-                return nullptr;
-
-            return new WlrAndRhiTexture {
-                texture.buffer,
-                texture.texture,
-                texture.rhiTexture,
-                0,
-                0,
-                {},
-                false,
-            };
-        }
-
+    QRhiTexture *create(QRhiTexture::Format format, const QSize &size, QRhiTexture::Flags flags) {
         auto texture = owner()->rhi()->newTexture(format, size, 1,
                                                   QRhiTexture::RenderTarget | flags);
         texture->setName(QByteArrayLiteral("WaylibRenderBufferNodeTexture"));
         if (!texture->create()) {
             qCWarning(lcWlRenderBuffer) << "Failed to create QRhi texture for WRenderBufferNode"
                                         << "format" << format
-                                        << "drmFormat" << drmFormat
-                                        << "modifier" << drmModifier
                                         << "size" << size;
             delete texture;
             return nullptr;
         }
 
-        return new WlrAndRhiTexture {
-            nullptr,
-            nullptr,
-            texture,
-            drmFormat,
-            drmModifier,
-            flags,
-            true,
-        };
+        return texture;
     }
 
-    static void destroy(WlrAndRhiTexture *texture) {
-        delete texture->rhiTexture;
-        if (!texture->vulkanOwned) {
-            if (texture->wlrTexture)
-                wlr_texture_destroy(texture->wlrTexture);
-            if (texture->buffer)
-                wlr_buffer_drop(texture->buffer);
-        }
-        delete texture;
-    }
+    static void destroy(QRhiTexture *texture) { delete texture; }
 };
 
-class Q_DECL_HIDDEN RhiManager : public DataManager<RhiManager, void>
+// GLES blits run on a separate offscreen QRhi. Never begin an offscreen
+// frame on the compositor's QRhi while it is recording its own frame.
+class Q_DECL_HIDDEN GlesRenderer
+    : public DataManager<GlesRenderer, QRhiTexture, QRhiTexture::Format,
+                         const QSize &, QRhiTexture::Flags>
 {
     Q_OBJECT
 public:
+    bool isValid() const { return renderer && rhi(); }
+
     QRhi *rhi() const {
-        return m_rhi->rhi;
+        return m_rhi ? m_rhi->rhi : nullptr;
     }
 
     QQuickGraphicsConfiguration graphicsConfiguration() const {
@@ -485,9 +433,6 @@ public:
             renderer->setDeviceRect(base->deviceRect());
             renderer->setViewportRect(base->viewportRect());
 
-            // The m22 and m23 is control the z-order for depth test.
-            // If have a base QSGRenderer, we should inherit the depth test from
-            // baseProjectionMatrix.
             renderer->setProjectionMatrix(baseProjectionMatrix);
             renderer->setProjectionMatrixWithNativeNDC(base->projectionMatrixWithNativeNDC(0));
         } else {
@@ -510,10 +455,16 @@ public:
         renderer->setRootNode(rootNode);
     }
 
-    bool preprocess(QRhiRenderTarget *rt, qreal &oldDPR, QRhiCommandBuffer* &oldCB) {
+    bool preprocess(QRhiRenderTarget *rt, qreal &oldDPR, QRhiCommandBuffer* &oldCB,
+                    const QVector<QRect> &nestedScissors = {}) {
+        if (m_batchRenderer)
+            m_batchRenderer->setNestedScissors(nestedScissors);
         QRhiCommandBuffer *cb = nullptr;
-        if (rhi()->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+        if (rhi()->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {
+            if (m_batchRenderer)
+                m_batchRenderer->setNestedScissors({});
             return false;
+        }
         Q_ASSERT(cb);
 
         renderer->setRenderTarget({ rt, rt->renderPassDescriptor(), cb });
@@ -528,112 +479,86 @@ public:
         return true;
     }
 
-    bool render(qreal oldDPR, QRhiCommandBuffer* &oldCB, bool forceDepthTest = false) {
+    bool render(qreal oldDPR, QRhiCommandBuffer* &oldCB) {
         Q_ASSERT(W_PRIVATE_BF_GET(*renderer, QSGRenderer_m_nodes_dont_preprocess_tag, k_m_is_rendering_bit));
         rendererRender(renderer);
         W_PRIVATE_BF_SET(*renderer, QSGRenderer_m_nodes_dont_preprocess_tag, k_m_is_rendering_bit, false);
         W_PRIVATE_BF_SET(*renderer, QSGRenderer_m_nodes_dont_preprocess_tag, k_m_changed_emitted_bit, false);
 
         context->prepareSync(oldDPR, oldCB, graphicsConfiguration());
-        bool ok = false;
-
-        do {
-            if (forceDepthTest && Q_LIKELY(isBatchRenderer)) {
-                auto batchRenderer = static_cast<WSGBatchRenderer::Renderer*>(renderer);
-                if (auto sm = rendererShaderManager(batchRenderer)) {
-                    if (Q_LIKELY(!sm->pipelineCache.isEmpty())) {
-                        QVector<std::pair<QRhiGraphicsPipeline*, bool>> tmp;
-                        tmp.reserve(sm->pipelineCache.size());
-
-                        for (auto pipeline : std::as_const(sm->pipelineCache)) {
-                            tmp.append(std::make_pair(pipeline, pipeline->hasDepthTest()));
-                            pipeline->setDepthTest(true);
-                        }
-                        ok = rhi()->endOffscreenFrame() == QRhi::FrameOpSuccess;
-                        Q_ASSERT(tmp.size() == sm->pipelineCache.size());
-                        for (auto i : std::as_const(tmp))
-                            i.first->setDepthTest(i.second);
-
-                        break;
-                    }
-                }
-            }
-
-            ok = rhi()->endOffscreenFrame() == QRhi::FrameOpSuccess;
-        } while (false);
-
-        renderer->setRootNode(nullptr);
-
-        return ok;
+        return rhi()->endOffscreenFrame() == QRhi::FrameOpSuccess;
     }
 
-    inline bool render(QRhiRenderTarget *rt, bool forceDepthTest = false) {
+    bool render(QRhiRenderTarget *rt, WSGBatchRenderer::PassStatus *frame,
+                const QSGClipNode *clip = nullptr, const QVector<QRect> &nestedScissors = {}) {
+        auto *batch = dynamic_cast<WSGBatchRenderer::Renderer *>(renderer);
+        if (batch)
+            batch->setInlineState(clip, frame);
+        const auto guard = qScopeGuard([&] {
+            if (batch) {
+                batch->setInlineState(nullptr, nullptr);
+                batch->setNestedScissors({});
+            }
+            renderer->setRootNode(nullptr);
+        });
         qreal oldDPR;
         QRhiCommandBuffer *oldCB;
 
-        if (!preprocess(rt, oldDPR, oldCB))
+        if (!preprocess(rt, oldDPR, oldCB, nestedScissors))
             return false;
 
-        return render(oldDPR, oldCB, forceDepthTest);
+        return render(oldDPR, oldCB) && (!frame || frame->valid);
     }
 
 private:
     friend class DataManager;
 
-    RhiManager(QQuickWindow *owner)
-        : DataManager<RhiManager, void>(owner) {
-        Q_ASSERT(owner->findChildren<RhiManager*>(Qt::FindDirectChildrenOnly).size() == 1);
-        if (owner->rhi()->backend() == QRhi::Vulkan) {
-            m_rhi.reset(new Rhi());
-            m_rhi->rhi = owner->rhi();
-            m_rhi->own = false;
-            m_rhi->gc = owner->graphicsConfiguration();
-            // The Vulkan blitter path renders through VulkanInlineRenderer
-            // instances and only uses this manager for the window QRhi. The
-            // extra QSGRenderer would never render, so do not create it.
-            return;
-        } else {
-            std::unique_ptr<QOffscreenSurface> fallbackSurface(new QW::OffscreenSurface(nullptr));
-            fallbackSurface->create();
+    GlesRenderer(QQuickWindow *owner)
+        : DataManager(owner) {
+        Q_ASSERT(owner->findChildren<GlesRenderer*>(Qt::FindDirectChildrenOnly).size() == 1);
+        Q_ASSERT(owner->rhi()->backend() == QRhi::OpenGLES2);
+        std::unique_ptr<QOffscreenSurface> fallbackSurface(new QW::OffscreenSurface(nullptr));
+        fallbackSurface->create();
 
-            auto rhi = QSGRhiSupport::instance()->createRhi(owner, fallbackSurface.get());
-            if (!rhi.rhi)
-                return;
-            Q_ASSERT(rhi.rhi->backend() == owner->rhi()->backend());
-            m_rhi.reset(new Rhi());
-            m_rhi->rhi = rhi.rhi;
-            m_rhi->own = rhi.own;
-            m_rhi->gc = owner->graphicsConfiguration();
-            m_rhi->offscreenSurface = fallbackSurface.release();
-        }
+        auto rhi = QSGRhiSupport::instance()->createRhi(owner, fallbackSurface.get());
+        if (!rhi.rhi)
+            return;
+        Q_ASSERT(rhi.rhi->backend() == owner->rhi()->backend());
+        m_rhi.reset(new Rhi());
+        m_rhi->rhi = rhi.rhi;
+        m_rhi->own = rhi.own;
+        m_rhi->gc = owner->graphicsConfiguration();
+        m_rhi->offscreenSurface = fallbackSurface.release();
 
         context = QQuickWindowPrivate::get(owner)->context;
-        // Don't use RenderMode2D, when use this renderer on an exists renderTarget
-        // we need to ensure the renderer don't overwrite the depth buffer, because
-        // the exists renderTarget is using in the other QSGRenderer, maybe that
-        // renderer is using depth test, and the other QSGRenderer is not finished render.
-        // For an example: RhiNode to render its content nodes on an exists renderTarget.
+        // Both the effect and the canvas use painter order.
         renderer = context->createRenderer(QSGRendererInterface::RenderMode2DNoDepthBuffer);
-        isBatchRenderer = dynamic_cast<WSGBatchRenderer::Renderer*>(renderer);
+        m_batchRenderer = dynamic_cast<WSGBatchRenderer::Renderer *>(renderer);
+        if (renderer)
+            renderer->setClearColor(Qt::transparent);
     }
 
-    ~RhiManager() override {
+    ~GlesRenderer() override {
         delete renderer;
     }
 
-    static bool check() {
-        Q_UNREACHABLE();
-        return true;
+    static bool check(QRhiTexture *texture, QRhiTexture::Format format,
+                      const QSize &size, QRhiTexture::Flags flags) {
+        return texture->pixelSize() == size && texture->format() == format
+            && texture->flags() == (QRhiTexture::RenderTarget | flags);
     }
 
-    static void *create() {
-        Q_UNREACHABLE();
-        return nullptr;
+    QRhiTexture *create(QRhiTexture::Format format, const QSize &size, QRhiTexture::Flags flags) {
+        // Both QRhis use the window's GL context. This image never leaves GL:
+        // let the driver choose storage for its actual extent. A scanout
+        // modifier that works at 2560x1440 can fail for a 3200x63 backdrop.
+        std::unique_ptr<QRhiTexture> texture(
+            owner()->rhi()->newTexture(format, size, 1, QRhiTexture::RenderTarget | flags));
+        texture->setName(QByteArrayLiteral("WaylibGlesBackdrop"));
+        return texture->create() ? texture.release() : nullptr;
     }
 
-    static void destroy(void*) {
-        Q_UNREACHABLE();
-    }
+    static void destroy(QRhiTexture *texture) { delete texture; }
 
     struct Rhi {
         QRhi *rhi = nullptr;
@@ -642,14 +567,12 @@ private:
         QQuickGraphicsConfiguration gc;
 
         ~Rhi() {
-            if (!own)
-                return;
-
-            auto rhiSupport = QSGRhiSupport::instance();
-            if (rhiSupport)
-                rhiSupport->destroyRhi(rhi, gc);
-            else
-                delete rhi;
+            if (own) {
+                if (auto *rhiSupport = QSGRhiSupport::instance())
+                    rhiSupport->destroyRhi(rhi, gc);
+                else
+                    delete rhi;
+            }
 
             delete offscreenSurface;
         }
@@ -657,8 +580,7 @@ private:
 
     QSGRenderContext *context = nullptr;
     QSGRenderer *renderer = nullptr;
-    bool isBatchRenderer = false;
-
+    WSGBatchRenderer::Renderer *m_batchRenderer = nullptr;
     QScopedPointer<Rhi> m_rhi;
 };
 
@@ -687,8 +609,7 @@ public:
         if (!m_context)
             return;
 
-        // RenderMode2DNoDepthBuffer matches the existing RhiManager path: the
-        // surrounding compositor renderer owns the shared depth attachment.
+        // The surrounding compositor owns the shared depth attachment.
         m_renderer = m_context->createRenderer(
             QSGRendererInterface::RenderMode2DNoDepthBuffer);
 
@@ -751,13 +672,8 @@ public:
             m_renderer->setDeviceRect(base->deviceRect());
             m_renderer->setViewportRect(base->viewportRect());
             m_renderer->setProjectionMatrix(baseProjectionMatrix);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
             m_renderer->setProjectionMatrixWithNativeNDC(
                 base->projectionMatrixWithNativeNDC(0));
-#else
-            m_renderer->setProjectionMatrixWithNativeNDC(
-                base->projectionMatrixWithNativeNDC());
-#endif
         } else {
             if (dpr.x() <= 0.0f || dpr.y() <= 0.0f)
                 return false;
@@ -780,17 +696,10 @@ public:
         }
 
         if (Q_UNLIKELY(!matrix.isIdentity())) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
             m_renderer->setProjectionMatrix(
                 m_renderer->projectionMatrix(0) * matrix);
             m_renderer->setProjectionMatrixWithNativeNDC(
                 m_renderer->projectionMatrixWithNativeNDC(0) * matrix);
-#else
-            m_renderer->setProjectionMatrix(
-                m_renderer->projectionMatrix() * matrix);
-            m_renderer->setProjectionMatrixWithNativeNDC(
-                m_renderer->projectionMatrixWithNativeNDC() * matrix);
-#endif
         }
 
         auto *oldRoot = m_renderer->rootNode();
@@ -808,13 +717,26 @@ public:
     }
 
     bool prepareInline(QRhiRenderTarget *renderTarget,
-                       QRhiCommandBuffer *commandBuffer)
+                       QRhiCommandBuffer *commandBuffer,
+                       WSGBatchRenderer::PassStatus *owner,
+                       const QSGClipNode *inheritedClip = nullptr,
+                       const QVector<QRect> &scissors = {})
     {
         if (!isValid() || !rootNode() || !renderTarget || !commandBuffer
             || m_prepared) {
             return false;
         }
 
+        // The inline updater rebuilds every node's clipList. Seed its stack
+        // with the outer chain in scene coordinates, rather than splicing it
+        // onto a temporary clip that updateStates() immediately overwrites.
+        if (inheritedClip || owner) {
+            auto *batch = dynamic_cast<WSGBatchRenderer::Renderer *>(m_renderer);
+            if (!batch)
+                return false;
+            batch->setInlineState(inheritedClip, owner);
+            batch->setNestedScissors(scissors);
+        }
         m_renderer->setRenderTarget(
             {renderTarget, renderTarget->renderPassDescriptor(), commandBuffer});
         auto *defaultContext = static_cast<QSGDefaultRenderContext *>(m_context);
@@ -835,6 +757,10 @@ public:
     {
         Q_ASSERT(m_renderer && m_prepared);
         m_renderer->renderSceneInline();
+        if (auto *batch = dynamic_cast<WSGBatchRenderer::Renderer *>(m_renderer)) {
+            batch->setInlineState(nullptr, nullptr);
+            batch->setNestedScissors({});
+        }
         m_context->prepareSync(m_oldDpr, m_oldCommandBuffer,
                                m_graphicsConfiguration);
         m_oldCommandBuffer = nullptr;
@@ -884,6 +810,53 @@ static QSizeF mapSize(const QRectF &source, const QMatrix4x4 &matrix)
 
     return size;
 }
+
+// Geometry only. A half-turn can be stored as a negative scale by
+// QMatrix4x4::optimize(), so rotation flags alone cannot select a raw copy.
+// The offscreen quad is specified in canvas pixels; its projection maps
+// these back onto the blitter's local plane (including viewport offsets).
+struct BackdropGeometry
+{
+    QRect copy;
+    QSize size;
+    bool resample = false;
+    QMatrix4x4 canvasToLocal;
+    QVector2D density;
+
+    static BackdropGeometry from(const QRectF &rect, const QMatrix4x4 &matrix,
+                                 const QTransform &pixels, QSize canvas, int limit)
+    {
+        if (rect.isEmpty())
+            return {};
+        const auto localToCanvas = matrix.toTransform() * pixels;
+        bool invertible;
+        const auto inverse = localToCanvas.inverted(&invertible);
+        if (!invertible)
+            return {};
+        BackdropGeometry result;
+        QSizeF extent;
+        if (matrix.isAffine() && !matrix(0, 1) && !matrix(1, 0)
+            && matrix(0, 0) > 0 && matrix(1, 1) > 0) {
+            const auto map = WSGBatchRenderer::BackdropMap::from(
+                pixels.mapRect(matrix.mapRect(rect)), canvas);
+            result.copy = map.copy;
+            result.resample = map.resample;
+            extent = map.sample.size();
+        } else {
+            // Projective or reversed axes: keep the complete input accessible.
+            result.copy = QRect(QPoint(), canvas);
+            result.resample = true;
+            extent = mapSize(rect, QMatrix4x4(localToCanvas));
+        }
+        if (result.copy.isEmpty() || !(extent.width() > 0 && extent.width() <= limit
+                                       && extent.height() > 0 && extent.height() <= limit))
+            return {};
+        result.size = QSize(qCeil(extent.width()), qCeil(extent.height()));
+        result.canvasToLocal = QMatrix4x4(inverse);
+        result.density = QVector2D(result.size.width() / rect.width(), result.size.height() / rect.height());
+        return result;
+    }
+};
 
 inline static void restoreChildNodesTo(QSGNode *node, QSGNode *realParent) {
     Q_ASSERT(realParent->firstChild() == node->firstChild());
@@ -1067,40 +1040,53 @@ public:
         destroy();
     }
 
-    StateFlags changedStates() const override {
-        const bool isVulkan = m_item && m_item->window()
-            && m_item->window()->graphicsApi() == QSGRendererInterface::Vulkan;
-        if (!isVulkan) {
-            if (Q_UNLIKELY(renderData && !contentNode))
-                return RenderTargetState | ViewportState;
-            return {};
-        }
+    wlr_buffer *debugBuffer() const override {
+        auto *texture = sgTexture()->rhiTexture();
+        return texture ? WRenderHelper::lookupBuffer(texture) : nullptr;
+    }
 
-        return DepthState
-               | StencilState
-               | ScissorState
-               | ColorState
-               | BlendState
-               | CullState
-               | ViewportState
-               | RenderTargetState;
+    void updateCopyInfo(const QPoint &sourcePos, const QRect &copyRect,
+                        const QSize &targetSize, const QSize &textureSize, bool reused = false)
+    {
+        m_copyInfo.sourcePos = sourcePos;
+        m_copyInfo.copyRect = copyRect;
+        m_copyInfo.targetSize = targetSize;
+        m_copyInfo.textureSize = textureSize;
+        m_copyInfo.scenePos = m_item ? m_item->mapToScene(QPointF(0, 0)) : QPointF();
+        m_copyInfo.itemSize = m_rect.size();
+        m_copyInfo.devicePixelRatio = effectiveDevicePixelRatio();
+        m_copyInfo.expansion = m_damageExpansion;
+        m_copyInfo.reusedSnapshot = reused;
+        m_copyInfo.hasContent = contentNode != nullptr;
+        m_copyInfo.valid = true;
+        // The blur samples the item rect grown by the expansion, in target
+        // pixels: this is the region a backdrop change has to repaint whole.
+        m_copyInfo.sampleRect = sampleRect;
+        m_copyInfo.scissors = { };
+        if (auto *bufferRenderer = maybeBufferRenderer()) {
+            if (auto *batch = bufferRenderer->batchRenderer())
+                m_copyInfo.scissors = batch->damageScissors();
+        }
+    }
+
+    StateFlags changedStates() const override {
+        if (m_item && m_item->window() && m_item->window()->graphicsApi() == QSGRendererInterface::Vulkan)
+            return DepthState | StencilState | ScissorState | ColorState | BlendState
+                | CullState | ViewportState | RenderTargetState;
+        if (contentNode)
+            return RenderTargetState | ViewportState | ScissorState | StencilState;
+        if (renderData)
+            return RenderTargetState | ViewportState | ScissorState;
+        return {};
     }
 
     RenderingFlags flags() const override {
-        const bool isVulkan = m_item && m_item->window()
-            && m_item->window()->graphicsApi()
-                == QSGRendererInterface::Vulkan;
-        if (!isVulkan) {
-            if (Q_UNLIKELY(!contentNode))
-                return BoundedRectRendering | DepthAwareRendering;
-            return DepthAwareRendering;
-        }
-
-        // Vulkan backdrop rendering must remain in painter order. Advertising
-        // depth awareness lets Qt move opaque nodes above this node ahead of
-        // it, so they get copied into the backdrop and are then overpainted by
-        // the separately rendered effect content.
-        RenderingFlags flags = NoExternalRendering;
+        // Both backends must read the background in painter order. Depth
+        // sorting would include opaque foreground in the blur kernel, even
+        // when a depth test hides the overdraw on the foreground itself.
+        RenderingFlags flags;
+        if (m_item && m_item->window() && m_item->window()->graphicsApi() == QSGRendererInterface::Vulkan)
+            flags |= NoExternalRendering;
         if (!contentNode)
             flags |= BoundedRectRendering;
         return flags;
@@ -1123,24 +1109,24 @@ public:
 
     inline WBufferRenderer *maybeBufferRenderer() const {
         const auto currentRenderer = renderWindow()->currentRenderer();
-        if (!currentRenderer || !currentRenderer->currentRenderer())
+        if (!currentRenderer || !currentRenderer->renderer())
             return nullptr;
-        return renderTarget() == currentRenderer->currentRenderer()->renderTarget().rt
+        return renderTarget() == currentRenderer->renderer()->renderTarget().rt
                    ? currentRenderer
                    : nullptr;
+    }
+
+    WSGBatchRenderer::PassStatus *canvasFrame() const
+    {
+        auto *renderer = maybeBufferRenderer();
+        auto *batch = renderer ? renderer->batchRenderer() : nullptr;
+        return batch ? &batch->passStatus() : nullptr;
     }
 
     void prepare() override {
         contentNode = nullptr;
         vulkanReady = false;
-        vulkanResumeTarget = nullptr;
-        vulkanCopySourceRect = {};
-        vulkanCopyDestination = {};
-        vulkanDirect = false;
-        vulkanRotationDirect = false;
-        vulkanDirectSubRect = QRectF(0, 0, 1, 1);
-        vulkanDirectConsumer = nullptr;
-        vulkanDirectSkipReason = nullptr;
+        glesReady = false;
         sgTexture()->setNormalizedSubRect(QRectF(0, 0, 1, 1));
 
         if (Q_UNLIKELY(!m_item || !m_item->window())) {
@@ -1155,27 +1141,68 @@ public:
             return;
         }
 
-        auto buffer = WRenderHelper::lookupBuffer(ct);
-        if (!buffer) {
+        if (!WRenderHelper::lookupBuffer(ct)) {
             reset();
             return;
         }
 
-        wlr_dmabuf_attributes attribs;
-        if (!wlr_buffer_get_dmabuf(buffer, &attribs)) {
-            reset();
-            return;
-        }
+        if (gles && gles->owner() != window)
+            destroy();
+        if (vulkanTextures && vulkanTextures->owner() != window)
+            destroy();
 
+        Q_ASSERT(ct->rhi() == window->rhi());
         const auto currentRenderer = maybeBufferRenderer();
-        const bool isVulkan = window->rhi()
-            && window->rhi()->backend() == QRhi::Vulkan;
+        const QMatrix4x4 matrix = currentRenderer
+            ? currentRenderer->currentWorldTransform() * *this->matrix() : *this->matrix();
+        const qreal dpr = effectiveDevicePixelRatio();
+        const auto pixels = currentRenderer
+            ? currentRenderer->inputMapToOutput(currentRenderer->pixelSize()) * QTransform::fromScale(dpr, dpr)
+            : QTransform::fromScale(dpr, dpr);
+        sampleRect = pixels.mapRect(matrix.mapRect(m_rect.marginsAdded(m_damageExpansion))).toAlignedRect();
+        geometry = BackdropGeometry::from(m_rect, matrix, pixels, ct->pixelSize(),
+                                          ct->rhi()->resourceLimit(QRhi::TextureSizeMax));
+        if (geometry.size.isEmpty()) {
+            reset();
+            return;
+        }
+        if (geometry.resample && !renderData) {
+            renderData.reset(new RenderData);
+            renderData->imageNode = window->createImageNode();
+            renderData->imageNode->setFlag(QSGNode::OwnedByParent);
+            renderData->imageNode->setOwnsTexture(false);
+            renderData->imageNode->setFiltering(QSGTexture::Linear);
+            renderData->texture.setOwnsTexture(false);
+            renderData->imageNode->setTexture(&renderData->texture);
+            renderData->rootNode.appendChildNode(renderData->imageNode);
+        }
+        if (m_content) {
+            auto rootNode = WQmlHelper::getRootNode(m_content);
+            if (rootNode && rootNode->firstChild())
+                contentNode = rootNode;
+        }
+        if (window->rhi()->backend() == QRhi::OpenGLES2)
+            prepareGles(ct);
+        else if (window->rhi()->backend() == QRhi::Vulkan)
+            prepareVulkan(ct, currentRenderer);
+    }
+
+    void prepareVulkan(QRhiTexture *ct, WBufferRenderer *currentRenderer)
+    {
+        auto *window = renderWindow();
+        vulkanResumeTarget = nullptr;
+        vulkanDirect = false;
+        vulkanRotationDirect = false;
+        vulkanDirectSubRect = QRectF(0, 0, 1, 1);
+        vulkanDirectConsumer = nullptr;
+        vulkanDirectSkipReason = nullptr;
+        if (!geometry.resample) {
+            vulkanRotationRenderer.reset();
+            renderData.reset();
+        }
         const bool canCopy = ct->flags().testFlag(QRhiTexture::UsedAsTransferSource);
-        const quint32 canvasUsage = isVulkan
-            ? WRenderHelper::lookupBufferUsage(ct)
-            : 0;
-        const bool canSample = canvasUsage & quint32(VK_IMAGE_USAGE_SAMPLED_BIT);
-        if (isVulkan) {
+        const bool canSample = WRenderHelper::canSampleRenderBuffer(ct);
+        {
             if (!currentRenderer) {
                 setVulkanUnavailable("not rendering through WBufferRenderer", ct);
                 return;
@@ -1189,14 +1216,11 @@ public:
                 return;
             }
 
-            // The backdrop targets are created without a depth attachment (see
-            // WRenderHelperPrivate::ensureVulkanBackdropRenderTargets): resuming
-            // the outer pass without depth is only valid while the surrounding
-            // renderer has the 2D depth buffer disabled, which this node's own
-            // rendering flags force (no DepthAwareRendering). Fail closed if
-            // that ever stops holding.
-            if (currentRenderer->currentBatchRenderer()
-                && rendererUseDepthBuffer(currentRenderer->currentBatchRenderer())) {
+            // The resumed pass preserves color only. A shared depth-stencil
+            // attachment may be present for clips, but depth sorting must be
+            // disabled since depth values would not survive the pass break.
+            if (currentRenderer->batchRenderer()
+                && currentRenderer->batchRenderer()->usesDepthBuffer()) {
                 setVulkanUnavailable("the surrounding renderer uses the depth buffer", ct);
                 return;
             }
@@ -1235,98 +1259,11 @@ public:
             vulkanResumeTarget = resumeTextureTarget;
         }
 
-        // TODO: Apple viewport to matrix, needs get QSGRenderer
-        renderMatrix = currentRenderer
-                           ? currentRenderer->currentWorldTransform() * (*this->matrix())
-                           : *this->matrix();
-        devicePixelRatio = effectiveDevicePixelRatio();
-        if (!isVulkan) {
-            const auto oldManager = manager;
-            manager = RhiTextureManager::resolveByOwner(manager, window);
-            if (oldManager != manager) {
-                sgTexture()->setTexture(nullptr);
-                if (oldManager)
-                    oldManager->release(texture);
-                texture.reset();
-            }
-        } else if (Q_UNLIKELY(!manager || manager->owner() != window)) {
-            const auto oldManager = manager;
-            manager = RhiTextureManager::resolveByOwner(manager, window);
-            sgTexture()->setTexture(nullptr);
-            if (oldManager)
-                oldManager->release(texture);
-            texture.reset();
-        }
-
-        Q_ASSERT(ct->rhi() == window->rhi());
-        if (!isVulkan)
-            rhi = rhi->resolveByOwner(rhi, window);
-        else if (Q_UNLIKELY(!rhi || rhi->owner() != window))
-            rhi = RhiManager::resolveByOwner(rhi, window);
-        Q_ASSERT(rhi);
-
-        hasRotation = renderMatrix.flags().testAnyFlags(
-            QMatrix4x4::Rotation2D | QMatrix4x4::Rotation);
-        QSize pixelSize;
-
-        if (hasRotation) {
-            const QSizeF size = mapSize(m_rect, renderMatrix) * devicePixelRatio;
-            if (size.isEmpty()) {
-                reset();
-                return;
-            }
-
-            pixelSize = size.toSize();
-
-            if (!renderData) {
-                renderData.reset(new RenderData);
-
-                renderData->imageNode = window->createImageNode();
-                renderData->imageNode->setFlag(QSGNode::OwnedByParent);
-                renderData->imageNode->setOwnsTexture(false);
-                renderData->texture.setOwnsTexture(false);
-                renderData->imageNode->setTexture(&renderData->texture);
-                renderData->rootNode.appendChildNode(renderData->imageNode);
-            }
-        } else {
-            vulkanRotationRenderer.reset();
-            renderData.reset();
-
-            QSizeF size = renderMatrix.mapRect(m_rect).size() * devicePixelRatio;
-            if (!size.isValid()) {
-                reset();
-                return;
-            }
-
-            pixelSize = size.toSize();
-        }
-
-        if (isVulkan && pixelSize.isEmpty()) {
-            reset();
-            return;
-        }
-
-        if (isVulkan) {
+        const auto &pixelSize = geometry.size;
+        const auto &vulkanCopySourceRect = geometry.copy;
+        const bool hasRotation = geometry.resample;
+        {
             const QRect renderTargetRect(QPoint(0, 0), ct->pixelSize());
-            if (hasRotation) {
-                // Keep the same source coordinate domain as the GLES2 path.
-                // A projective rotation and a fractional DPR do not commute,
-                // so a DPR-scaled mapped bounding box can omit pixels that the
-                // inverse transform still samples.
-                vulkanCopySourceRect = renderTargetRect;
-                vulkanCopyDestination = QPoint(0, 0);
-            } else {
-                const QPoint sourcePos =
-                    (renderMatrix.map(m_rect.topLeft()) * devicePixelRatio).toPoint();
-                vulkanCopySourceRect = QRect(sourcePos, pixelSize)
-                    .intersected(renderTargetRect);
-                vulkanCopyDestination = vulkanCopySourceRect.topLeft() - sourcePos;
-            }
-
-            if (vulkanCopySourceRect.isEmpty()) {
-                reset();
-                return;
-            }
 
             // Direct sampling hands the canvas QRhiTexture to the effect
             // instead of copying the item region into a backdrop texture. It
@@ -1341,8 +1278,7 @@ public:
                 vulkanDirectSkipReason = "rotated";
             } else if (!WRenderHelper::vulkanDirectBackdropEnabled()) {
                 vulkanDirectSkipReason = "disabled-by-environment";
-            } else if (vulkanCopySourceRect != renderTargetRect
-                       || !vulkanCopyDestination.isNull()) {
+            } else if (vulkanCopySourceRect != renderTargetRect) {
                 vulkanDirectSkipReason = "partial-canvas-subrect";
             } else {
                 if (!canSample) {
@@ -1372,6 +1308,21 @@ public:
                 vulkanRotationDirect = true;
             }
 
+            // QRhi's RGB10A2 format maps to VK_FORMAT_A2B10G10R10, while
+            // ARGB2101010/XRGB2101010 canvases use A2R10G10B10. vkCmdCopyImage
+            // copies raw bits and would swap R/B. Direct sampling keeps the
+            // exact format; disable only the copy/rotation scratch path.
+            constexpr int kVkFormatA2R10G10B10UnormPack32 = 58;
+            const bool exactTenBitCopyMismatch =
+                ct->format() == QRhiTexture::RGB10A2
+                && WRenderHelper::renderBufferVkFormat(ct)
+                    == kVkFormatA2R10G10B10UnormPack32;
+            if (!vulkanDirect && !(hasRotation && vulkanRotationDirect)
+                && exactTenBitCopyMismatch) {
+                setVulkanUnavailable(
+                    "exact A2R10G10B10 backdrop copy is unsupported", ct);
+                return;
+            }
             if (!vulkanDirect && !(hasRotation && vulkanRotationDirect)
                 && !canCopy) {
                 // Neither a sampled full-canvas direct path nor a transfer
@@ -1384,76 +1335,47 @@ public:
         }
 
         if (vulkanDirect) {
-            // No RhiTextureManager entry and no copy: the canvas itself is the
-            // effect source.
-            if (!texture.expired() && manager)
-                manager->release(texture.lock());
-            texture.reset();
+            if (vulkanTextures)
+                vulkanTextures->release(vulkanTexture);
+            vulkanTexture.reset();
             sgTexture()->setTexture(ct);
             sgTexture()->setNormalizedSubRect(vulkanDirectSubRect);
         } else {
-            {
-                auto format = attribs.format;
-                auto modifier = attribs.modifier;
-                QRhiTexture::Flags textureFlags = isVulkan
-                    ? ct->flags() & QRhiTexture::sRGB
-                    : QRhiTexture::Flags {};
-                texture = manager->resolve(texture, bool(isVulkan), ct->format(),
-                                           std::move(format), std::move(modifier),
-                                           pixelSize, std::move(textureFlags));
-            }
-            if (Q_UNLIKELY(texture.expired())) {
-                reset();
+            vulkanTextures = VulkanTextureManager::resolveByOwner(vulkanTextures, window);
+            vulkanTexture = vulkanTextures->resolve(vulkanTexture, ct->format(), pixelSize,
+                                                    ct->flags() & QRhiTexture::sRGB);
+            if (Q_UNLIKELY(vulkanTexture.expired())) {
+                failVulkanPreparation("failed to allocate the backdrop texture", ct);
                 return;
             }
-            auto texture = this->texture.lock();
-            Q_ASSERT(texture->data);
-            sgTexture()->setNormalizedSubRect(QRectF(0, 0, 1, 1));
+        }
 
         if (renderData) {
-            if (!renderData->rt || sgTexture()->rhiTexture() != texture->data->rhiTexture) {
-                QRhiTextureRenderTargetDescription rtDesc(texture->data->rhiTexture);
-                const auto flags = isVulkan
-                    ? QRhiTextureRenderTarget::Flags {}
-                    : QRhiTextureRenderTarget::PreserveColorContents
-                        | QRhiTextureRenderTarget::PreserveDepthStencilContents;
-                auto *newRT = rhi->rhi()->newTextureRenderTarget(rtDesc, flags);
-                if (isVulkan) {
-                    // This target is created here instead of WRenderHelper, so
-                    // it would keep Qt's empty subpass dependency list while
-                    // every other Waylib-owned target carries the canonical
-                    // load dependency, and Qt's pipeline cache key excludes
-                    // subpass dependencies
-                    // (VUID-vkCmdDraw-renderPass-02684). See
-                    // WRenderHelper::newCompatibleRenderPassDescriptor() for
-                    // why the dependency set must be uniform across every
-                    // Waylib target.
-                    auto rpDesc = WRenderHelper::newCompatibleRenderPassDescriptor(
-                        newRT, QByteArrayLiteral("WaylibRotationRenderTarget"));
-                    if (!rpDesc) {
-                        delete newRT;
-                        setVulkanUnavailable(
-                            "failed to build the rotated backdrop render pass", ct);
-                        return;
-                    }
-                    newRT->setRenderPassDescriptor(rpDesc.release());
-                } else {
-                    newRT->setRenderPassDescriptor(
-                        newRT->newCompatibleRenderPassDescriptor());
+            auto *target = vulkanTexture.lock()->data;
+            if (!renderData->rt || renderData->rt->description().colorAttachmentAt(0)->texture() != target) {
+                auto *newRT = ct->rhi()->newTextureRenderTarget(QRhiTextureRenderTargetDescription(target));
+                // Qt's pipeline key omits subpass dependencies. Use the same
+                // dependency set as the canvas (VUID-vkCmdDraw-renderPass-02684).
+                auto rpDesc = WRenderHelper::newCompatibleRenderPassDescriptor(
+                    newRT, QByteArrayLiteral("WaylibRotationRenderTarget"));
+                if (!rpDesc) {
+                    delete newRT;
+                    failVulkanPreparation("failed to build the rotated backdrop render pass", ct);
+                    return;
                 }
+                newRT->setRenderPassDescriptor(rpDesc.release());
                 if (!newRT->create()) {
                     delete newRT->renderPassDescriptor();
                     newRT->setRenderPassDescriptor(nullptr);
                     delete newRT;
-                    if (isVulkan)
-                        setVulkanUnavailable("failed to create rotated backdrop render target", ct);
+                    failVulkanPreparation("failed to create rotated backdrop render target", ct);
                     return;
                 }
 
                 renderData->rt.reset(newRT);
             }
 
-            if (isVulkan && !vulkanRotationDirect
+            if (!vulkanRotationDirect
                 && (!renderData->scratchTexture
                     || renderData->scratchTexture->format() != ct->format()
                     || renderData->scratchTexture->pixelSize() != vulkanCopySourceRect.size()
@@ -1461,27 +1383,18 @@ public:
                         != (ct->flags() & QRhiTexture::sRGB))) {
                 const QRhiTexture::Flags scratchFlags = ct->flags() & QRhiTexture::sRGB;
                 std::unique_ptr<QRhiTexture> scratchTexture(
-                    rhi->rhi()->newTexture(ct->format(), vulkanCopySourceRect.size(),
-                                           1, scratchFlags));
+                    ct->rhi()->newTexture(ct->format(), vulkanCopySourceRect.size(), 1, scratchFlags));
                 scratchTexture->setName(
                     QByteArrayLiteral("WaylibRenderBufferNodeScratchTexture"));
                 if (!scratchTexture->create()) {
-                    setVulkanUnavailable("failed to create rotated backdrop scratch texture", ct);
+                    failVulkanPreparation("failed to create rotated backdrop scratch texture", ct);
                     return;
                 }
                 renderData->scratchTexture = std::move(scratchTexture);
             }
         }
-        } // !vulkanDirect
 
-        if (m_content) {
-            auto rootNode = WQmlHelper::getRootNode(m_content);
-            if (rootNode && rootNode->firstChild()) {
-                contentNode = rootNode;
-            }
-        }
-
-        if (isVulkan) {
+        {
             const auto ensureInlineRenderer = [&] (
                 std::unique_ptr<VulkanInlineRenderer> &inlineRenderer,
                 const char *role) {
@@ -1496,14 +1409,14 @@ public:
 
             if (hasRotation
                 && !ensureInlineRenderer(vulkanRotationRenderer, "rotation")) {
-                setVulkanUnavailable(
+                failVulkanPreparation(
                     "failed to create the Vulkan rotation inline renderer", ct);
                 return;
             }
 
             if (contentNode) {
                 if (!ensureInlineRenderer(vulkanContentRenderer, "content")) {
-                    setVulkanUnavailable(
+                    failVulkanPreparation(
                         "failed to create the Vulkan content inline renderer", ct);
                     return;
                 }
@@ -1512,12 +1425,11 @@ public:
             }
         }
 
-        vulkanReady = isVulkan;
-        if (isVulkan && WVulkanTrace::enabled()) {
+        vulkanReady = true;
+        if (WVulkanTrace::enabled()) {
             const bool outerDepthEnabled = currentRenderer
-                && currentRenderer->currentBatchRenderer()
-                && rendererUseDepthBuffer(
-                    currentRenderer->currentBatchRenderer());
+                && currentRenderer->batchRenderer()
+                && currentRenderer->batchRenderer()->usesDepthBuffer();
             qCDebug(lcWlRenderBuffer).noquote()
                 << QStringLiteral("VKTRACE event=blitter-prepare node=%1 item=%2 current=%3 resume=%4 color=%5 depth=%6 copyX=%7 copyY=%8 copyW=%9 copyH=%10 dstX=%11 dstY=%12 rotated=%13 content=%14 ordering=%15 depthAware=%16 outerDepth=%17 direct=%18 copy=%19 sampled=%20 consumer=%21 skip=%22")
                        .arg(quintptr(this), 0, 16)
@@ -1531,8 +1443,8 @@ public:
                        .arg(vulkanCopySourceRect.y())
                        .arg(vulkanCopySourceRect.width())
                        .arg(vulkanCopySourceRect.height())
-                       .arg(vulkanCopyDestination.x())
-                       .arg(vulkanCopyDestination.y())
+                       .arg(0)
+                       .arg(0)
                        .arg(hasRotation)
                        .arg(bool(contentNode))
                        .arg(QStringLiteral("painter"))
@@ -1540,8 +1452,7 @@ public:
                        .arg(outerDepthEnabled)
                        .arg(vulkanDirect)
                        .arg(!vulkanDirect)
-                       .arg(bool(WRenderHelper::lookupBufferUsage(ct)
-                                 & quint32(VK_IMAGE_USAGE_SAMPLED_BIT)))
+                       .arg(canSample)
                        .arg(quintptr(vulkanDirectConsumer.data()), 0, 16)
                        .arg(vulkanDirectSkipReason
                                 ? QString::fromLatin1(vulkanDirectSkipReason)
@@ -1582,150 +1493,190 @@ public:
                            .arg(ct->pixelSize().height())
                            .arg(pixelSize.width())
                            .arg(pixelSize.height())
-                           .arg(devicePixelRatio, 0, 'f', 3);
+                           .arg(effectiveDevicePixelRatio(), 0, 'f', 3);
             }
         }
     }
 
-    void render([[maybe_unused]] const RenderState *state) override {
-        auto texture = this->texture.lock();
-
-        if (renderWindow()->rhi()
-            && renderWindow()->rhi()->backend() == QRhi::Vulkan) {
+    void render(const RenderState *state) override {
+        const auto scissors = WSGBatchRenderer::renderStateScissorRects(state);
+        if (vulkanReady) {
+            const auto texture = vulkanTexture.lock();
             auto ct = currentRenderTexture();
-            if (Q_UNLIKELY(!ct))
+            if (Q_UNLIKELY(!ct || (!vulkanDirect && !texture))) {
+                disableVulkanForFrame("lost a prepared backdrop attachment", ct);
                 return;
-            QRhiTexture *backdropTexture = ct;
-            if (!vulkanDirect) {
-                if (Q_UNLIKELY(!texture))
-                    return;
-                backdropTexture = texture->data->rhiTexture;
             }
-            renderVulkan(ct, backdropTexture);
+            auto *target = vulkanDirect ? ct : texture->data;
+            const auto sample = backdropSample(vulkanDirect ? nullptr : target, ct);
+            const bool reuse = canReuseSample(sample, target);
+            renderVulkan(ct, target, scissors, reuse);
+            rememberSample(sample, ct, reuse, vulkanReady);
             return;
         }
-
-        if (Q_UNLIKELY(!texture))
-            return;
-        auto rhiTexture = texture->data->rhiTexture;
-
-        auto ct = currentRenderTexture();
-        Q_ASSERT(ct);
-
-        if (renderData) {
-            renderData->texture.setTexture(ct);
-            renderData->texture.setTextureSize(ct->pixelSize());
-
-            const QPointF sourcePos = renderMatrix.map(m_rect.topLeft());
-            renderData->imageNode->setRect(QRectF(-(devicePixelRatio - 1) * sourcePos, ct->pixelSize()));
-
-            rhi->sync(rhiTexture->pixelSize(), &renderData->rootNode, renderMatrix.inverted(), {}, nullptr,
-                      {rhiTexture->pixelSize().width() / float(m_rect.width() * devicePixelRatio),
-                       rhiTexture->pixelSize().height() / float(m_rect.height() * devicePixelRatio)});
-            rhi->render(renderData->rt.get());
-        } else {
-            const QPoint sourcePos = (renderMatrix.map(m_rect.topLeft()) * devicePixelRatio).toPoint();
-            const QRect sourceTextureRect(sourcePos, rhiTexture->pixelSize());
-            const QRect renderTargetRect(QPoint(0, 0), ct->pixelSize());
-            const QRect copySourceRect = sourceTextureRect.intersected(renderTargetRect);
-            if (copySourceRect.isEmpty())
-                return;
-
-            auto rhi = this->rhi->rhi();
-            auto rub = rhi->nextResourceUpdateBatch();
-            QRhiTextureCopyDescription desc;
-            desc.setPixelSize(copySourceRect.size());
-            desc.setSourceTopLeft(copySourceRect.topLeft());
-            desc.setDestinationTopLeft(copySourceRect.topLeft() - sourcePos);
-            rub->copyTexture(rhiTexture, ct, desc);
-
-            QRhiCommandBuffer *cb = nullptr;
-            if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
-                return;
-            Q_ASSERT(cb);
-
-            // TODO: needs vkCmdPipelineBarrier?
-            cb->resourceUpdate(rub);
-            rhi->endOffscreenFrame();
-        }
-
-        if (sgTexture()->rhiTexture() != rhiTexture)
-            sgTexture()->setTexture(rhiTexture);
-        doNotifyTextureChanged();
-
-        if (contentNode) {
-            Q_ASSERT(renderTarget()->resourceType() == QRhiResource::TextureRenderTarget);
-            auto textureRT = static_cast<QRhiTextureRenderTarget*>(renderTarget());
-            auto saveFlags = textureRT->flags();
-            textureRT->setFlags(QRhiTextureRenderTarget::PreserveColorContents
-                                | QRhiTextureRenderTarget::PreserveDepthStencilContents);
-            auto currentRenderer = maybeBufferRenderer();
-            // If the source renderer enable depth test, we should enable depth test also,
-            // to ensure the contentNode's z order on RenderMode2DNoDepthBuffer render mode.
-            const bool forceDepthTest = currentRenderer && currentRenderer->currentBatchRenderer()
-                                   && rendererUseDepthBuffer(currentRenderer->currentBatchRenderer());
-
-            if (clipList() || inheritedOpacity() < 1.0) {
-                if (!node)
-                    node.reset(new Node);
-
-                node->opacityNode.setOpacity(inheritedOpacity());
-                node->transformNode.setMatrix(*this->matrix());
-
-                QSGNode *childContainer = &node->opacityNode;
-                if (clipList()) {
-                    if (!node->clipNode) {
-                        node->clipNode = new QQuickDefaultClipNode(QRectF(0, 0, 65535, 65535));
-                        node->clipNode->setFlag(QSGNode::OwnedByParent, false);
-                        node->clipNode->setClipRect(node->clipNode->rect());
-                        node->clipNode->update();
-
-                        node->rootNode.reparentChildNodesTo(node->clipNode);
-                        node->rootNode.appendChildNode(node->clipNode);
-                    }
-                } else {
-                    if (node->clipNode)
-                        node->clipNode->reparentChildNodesTo(&node->rootNode);
-
-                    delete node->clipNode;
-                    node->clipNode = nullptr;
-                }
-
-                overrideChildNodesTo(contentNode, childContainer);
-
-                rhi->sync(ct->pixelSize(), &node->rootNode, {}, *projectionMatrix(),
-                          currentRenderer ? currentRenderer->currentRenderer() : nullptr);
-                qreal oldDPR;
-                QRhiCommandBuffer *oldCB;
-                if (rhi->preprocess(textureRT, oldDPR, oldCB)) {
-                    if (node->clipNode) {
-                        if (!node->clipNode->clipList()) {
-                            node->clipNode->setRendererClipList(clipList());
-                        } else {
-                            auto lastClipNode = node->clipNode->clipList();
-                            while (auto cliplist = lastClipNode->clipList())
-                                lastClipNode = cliplist;
-                            Q_ASSERT(lastClipNode->clipList());
-                            const_cast<QSGClipNode*>(lastClipNode)->setRendererClipList(clipList());
-                        }
-                    }
-
-                    rhi->render(oldDPR, oldCB, forceDepthTest);
-                }
-
-                restoreChildNodesTo(childContainer, contentNode);
-            } else {
-                node.reset();
-                rhi->sync(ct->pixelSize(), contentNode, *this->matrix(), *projectionMatrix(),
-                          currentRenderer ? currentRenderer->currentRenderer() : nullptr);
-                rhi->render(textureRT, forceDepthTest);
-            }
-
-            textureRT->setFlags(saveFlags);
+        if (glesReady) {
+            const auto texture = glesTexture.lock();
+            auto *ct = currentRenderTexture();
+            auto *target = texture ? texture->data : nullptr;
+            const auto sample = backdropSample(target, ct);
+            const bool reuse = canReuseSample(sample, target);
+            const bool drawn = texture && renderGles(ct, texture->data, scissors, reuse);
+            rememberSample(sample, ct, reuse, drawn);
+            if (!drawn)
+                failGles("failed to draw the backdrop");
         }
     }
 
 private:
+    struct BackdropSample {
+        QPointer<WBufferRenderer> output;
+        WSGBatchRenderer::Renderer::BackdropRevision revision;
+        quint64 texture = 0;
+        QMatrix4x4 sceneToBuffer;
+        QRect copy;
+        bool operator==(const BackdropSample &) const = default;
+    };
+
+    BackdropSample backdropSample(QRhiTexture *texture, QRhiTexture *canvas) const
+    {
+        // The tracker describes the whole untransformed copy only when it
+        // isn't clipped or resampled. Direct Vulkan views have no snapshot.
+        auto *output = maybeBufferRenderer();
+        auto *batch = output ? output->batchRenderer() : nullptr;
+        if (!texture || !canvas || !contentNode || !batch || !batch->passStatus().valid
+            || geometry.resample || clipList())
+            return {};
+        QRect sampleScissor = geometry.copy;
+        // QRhi scissors use a bottom-left origin, like GLES texture copies.
+        if (!canvas->rhi()->isYUpInFramebuffer())
+            sampleScissor.moveTop(canvas->pixelSize().height() - sampleScissor.y() - sampleScissor.height());
+        const auto revision = batch->backdropRevision(this, sampleScissor);
+        if (!revision.node)
+            return {};
+        return { output, revision, texture->globalResourceId(),
+                 output->sceneToBufferTransform(output->pixelSize()), geometry.copy };
+    }
+
+    bool canReuseSample(const BackdropSample &sample, QRhiTexture *texture) const
+    {
+        return sample.output && sample == cachedSample
+            && sgTexture()->rhiTexture() == texture
+            && !sample.output->batchRenderer()->lastFlushRegion().isFull;
+    }
+
+    void rememberSample(const BackdropSample &sample, QRhiTexture *canvas,
+                        bool reused, bool drawn)
+    {
+        const auto *frame = canvasFrame();
+        cachedSample = drawn && (!frame || frame->valid) ? sample : BackdropSample{};
+        if (canvas && drawn) {
+            const QRect copied = reused ? QRect() : geometry.copy;
+            updateCopyInfo(copied.topLeft(), copied, canvas->pixelSize(), geometry.size, reused);
+        }
+    }
+
+    void failGles(const char *reason)
+    {
+        glesReady = false;
+        if (auto *frame = canvasFrame())
+            frame->valid = false;
+        qCWarning(lcWlRenderBuffer) << "GLES backdrop failed:" << reason << m_item << geometry.size;
+    }
+
+    void prepareGles(QRhiTexture *ct)
+    {
+        gles = GlesRenderer::resolveByOwner(gles, renderWindow());
+        if (!gles->isValid()) {
+            gles = nullptr;
+            failGles("offscreen renderer unavailable");
+            return;
+        }
+        if (!geometry.resample)
+            renderData.reset();
+        glesTexture = gles->resolve(glesTexture, ct->format(), geometry.size,
+                                    ct->flags() & QRhiTexture::sRGB);
+        const auto entry = glesTexture.lock();
+        if (!entry) {
+            reset();
+            failGles("texture allocation failed");
+            return;
+        }
+        auto *target = entry->data;
+        if (renderData && (!renderData->rt
+                || renderData->rt->description().colorAttachmentAt(0)->texture() != target)) {
+            // Clear the whole scratch image, including the part that lies
+            // outside this output. Only the final canvas pass may preserve.
+            auto *rt = gles->rhi()->newTextureRenderTarget(QRhiTextureRenderTargetDescription(target));
+            renderData->rt.reset(rt);
+            rt->setRenderPassDescriptor(rt->newCompatibleRenderPassDescriptor());
+            if (!rt->renderPassDescriptor() || !rt->create()) {
+                renderData->rt.reset();
+                failGles("offscreen target creation failed");
+                return;
+            }
+        }
+        glesReady = true;
+    }
+
+    bool renderGles(QRhiTexture *ct, QRhiTexture *target, const QVector<QRect> &scissors, bool reuse)
+    {
+        if (!ct || !gles)
+            return false;
+        auto *frame = canvasFrame();
+        if (renderData) {
+            renderData->texture.setTexture(ct);
+            renderData->texture.setTextureSize(ct->pixelSize());
+            const QRectF canvas(QPoint(), ct->pixelSize());
+            renderData->imageNode->setSourceRect(canvas);
+            renderData->imageNode->setRect(canvas);
+            gles->sync(geometry.size, &renderData->rootNode, geometry.canvasToLocal, {}, nullptr,
+                       geometry.density);
+            if (!gles->render(renderData->rt.get(), frame))
+                return false;
+        } else if (!reuse) {
+            auto *rhi = gles->rhi();
+            QRhiCommandBuffer *cb = nullptr;
+            if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+                return false;
+            auto *rub = rhi->nextResourceUpdateBatch();
+            QRhiTextureCopyDescription desc;
+            desc.setPixelSize(geometry.copy.size());
+            desc.setSourceTopLeft(geometry.copy.topLeft());
+            rub->copyTexture(target, ct, desc);
+            cb->resourceUpdate(rub);
+            if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess)
+                return false;
+        }
+        if (sgTexture()->rhiTexture() != target)
+            sgTexture()->setTexture(target);
+        if (!reuse)
+            doNotifyTextureChanged();
+        if (!contentNode)
+            return true;
+
+        auto *rt = static_cast<QRhiTextureRenderTarget *>(renderTarget());
+        const auto saved = rt->flags();
+        // The offscreen renderer builds its own clip chain starting at
+        // reference one. Never load the canvas renderer's stencil values.
+        rt->setFlags((saved | QRhiTextureRenderTarget::PreserveColorContents)
+                     & ~QRhiTextureRenderTarget::PreserveDepthStencilContents);
+        const auto restore = qScopeGuard([&] { rt->setFlags(saved); });
+        auto *outer = maybeBufferRenderer();
+        auto *base = outer ? outer->renderer() : nullptr;
+        if (!clipList() && inheritedOpacity() == 1.0) {
+            gles->sync(ct->pixelSize(), contentNode, *matrix(), *projectionMatrix(), base);
+            return gles->render(rt, frame, nullptr, scissors);
+        }
+        if (!node)
+            node.reset(new Node);
+        node->opacityNode.setOpacity(inheritedOpacity());
+        node->transformNode.setMatrix(*matrix());
+        overrideChildNodesTo(contentNode, &node->opacityNode);
+        const auto detach = qScopeGuard([&] { restoreChildNodesTo(&node->opacityNode, contentNode); });
+        gles->sync(ct->pixelSize(), &node->rootNode, {}, *projectionMatrix(), base);
+        return gles->render(rt, frame, clipList(), scissors);
+    }
+
     void logVulkanUnavailable(const char *reason, QRhiTexture *renderTexture) {
         if (vulkanUnavailableLogged)
             return;
@@ -1739,8 +1690,7 @@ private:
         vulkanUnavailableLogged = true;
     }
 
-    // Prepare-time failure: no outer pass has been split yet. Release the
-    // blitter's resources immediately and disable it for the next frame.
+    // Unsupported canvas: retain the existing no-backdrop fallback.
     void setVulkanUnavailable(const char *reason, QRhiTexture *renderTexture) {
         vulkanReady = false;
         vulkanResumeTarget = nullptr;
@@ -1751,6 +1701,15 @@ private:
         logVulkanUnavailable(reason, renderTexture);
     }
 
+    // Resource failure on a supported canvas. No pass has started yet, so
+    // discard the candidate and release the failed allocation before retry.
+    void failVulkanPreparation(const char *reason, QRhiTexture *renderTexture)
+    {
+        if (auto *frame = canvasFrame())
+            frame->valid = false;
+        setVulkanUnavailable(reason, renderTexture);
+    }
+
     // Render-time failure after the outer pass may already have been ended.
     // Keep the target and resources alive so passGuard can still resume the
     // outer pass; Qt continues recording into a valid pass, and the blitter is
@@ -1758,12 +1717,18 @@ private:
     // from here.
     void disableVulkanForFrame(const char *reason, QRhiTexture *renderTexture) {
         vulkanReady = false;
+        // A split pass has already changed the canvas. Resume it for QRhi,
+        // but never publish the incomplete image or its content version.
+        if (auto *frame = canvasFrame())
+            frame->valid = false;
         logVulkanUnavailable(reason, renderTexture);
     }
 
-    void renderVulkan(QRhiTexture *currentTexture, QRhiTexture *backdropTexture) {
-        if (!vulkanReady || !vulkanResumeTarget || !rhi)
+    void renderVulkan(QRhiTexture *currentTexture, QRhiTexture *backdropTexture,
+                      const QVector<QRect> &scissors, bool reuse) {
+        if (!vulkanReady || !vulkanResumeTarget)
             return;
+        const bool hasRotation = geometry.resample;
 
         // Nothing consumes the backdrop snapshot when there is no content to
         // draw, so the canvas copy and the pass split can be skipped entirely.
@@ -1776,7 +1741,7 @@ private:
 
         auto cb = commandBuffer();
         if (!cb) {
-            setVulkanUnavailable("missing current QRhi command buffer", currentTexture);
+            disableVulkanForFrame("missing current QRhi command buffer", currentTexture);
             return;
         }
         if (hasRotation
@@ -1796,11 +1761,9 @@ private:
             return;
         }
 
-        if (vulkanDirect || (hasRotation && vulkanRotationDirect)) {
-            // No copy: either the effect chain samples the canvas image itself,
-            // or the rotation renderer samples it from its own offscreen pass.
-            // The outer pass must still be ended before that sampling runs;
-            // sampling an active color attachment is a feedback loop.
+        if (reuse || vulkanDirect || (hasRotation && vulkanRotationDirect)) {
+            // A cached texture can be sampled as-is. Direct sampling reads
+            // the canvas itself, so the outer pass must end first in all cases.
             if (WVulkanTrace::enabled()) {
                 qCDebug(lcWlRenderBuffer).noquote()
                     << QStringLiteral("VKTRACE event=blitter-pass node=%1 sequence=%2 phase=end-main commandBuffer=%3 current=%4 backdrop=%5 resume=%6 copy=0 rotationDirect=%7")
@@ -1814,11 +1777,10 @@ private:
             }
             cb->endPass();
         } else {
-            auto rub = rhi->rhi()->nextResourceUpdateBatch();
+            auto rub = currentTexture->rhi()->nextResourceUpdateBatch();
             QRhiTextureCopyDescription copyDescription;
-            copyDescription.setPixelSize(vulkanCopySourceRect.size());
-            copyDescription.setSourceTopLeft(vulkanCopySourceRect.topLeft());
-            copyDescription.setDestinationTopLeft(vulkanCopyDestination);
+            copyDescription.setPixelSize(geometry.copy.size());
+            copyDescription.setSourceTopLeft(geometry.copy.topLeft());
             rub->copyTexture(hasRotation ? renderData->scratchTexture.get() : backdropTexture,
                              currentTexture,
                              copyDescription);
@@ -1837,7 +1799,7 @@ private:
             // Vulkan cannot copy an image while it is an active color attachment.
             // Split the outer pass, keep every operation on Qt's command buffer,
             // then resume on a render-pass-compatible target that loads the shared
-            // color attachment (the backdrop set has no depth attachment).
+            // color attachment. Any stencil masks are regenerated on demand.
             cb->endPass(rub);
         }
         bool outerPassActive = false;
@@ -1875,6 +1837,7 @@ private:
         };
         const auto passGuard = qScopeGuard(resumeOuterPass);
 
+        auto *frame = canvasFrame();
         if (hasRotation) {
             if (!vulkanRotationRenderer) {
                 disableVulkanForFrame(
@@ -1888,18 +1851,10 @@ private:
             renderData->texture.setTexture(rotationSource);
             renderData->texture.setTextureSize(rotationSource->pixelSize());
 
-            const QPointF sourcePos = renderMatrix.map(m_rect.topLeft());
-            const QRectF imageRect(
-                -(devicePixelRatio - 1) * sourcePos,
-                rotationSource->pixelSize());
-            const QRectF imageSourceRect(
-                QPointF(0, 0), rotationSource->pixelSize());
-
-            // The full-size source texture deliberately reproduces the GLES2
-            // image geometry. This keeps every texel reachable by the inverse
-            // projective transform, including at fractional DPR. When direct
-            // sampling is active the source is the canvas itself, so the
-            // scratch copy and its texture are skipped entirely.
+            // A scratch copy starts at the integer crop origin in canvas
+            // coordinates. Both paths use the same continuous inverse map.
+            const QRectF imageSourceRect(QPoint(), rotationSource->pixelSize());
+            const QRectF imageRect = vulkanRotationDirect ? imageSourceRect : QRectF(geometry.copy);
             renderData->imageNode->setSourceRect(imageSourceRect);
             renderData->imageNode->setRect(imageRect);
 
@@ -1924,19 +1879,16 @@ private:
             if (!vulkanRotationRenderer->sync(
                     backdropTexture->pixelSize(),
                     &renderData->rootNode,
-                    renderMatrix.inverted(),
+                    geometry.canvasToLocal,
                     {},
                     nullptr,
-                    {backdropTexture->pixelSize().width()
-                         / float(m_rect.width() * devicePixelRatio),
-                     backdropTexture->pixelSize().height()
-                         / float(m_rect.height() * devicePixelRatio)})) {
+                    geometry.density)) {
                 disableVulkanForFrame(
                     "failed to synchronize the Vulkan rotation inline renderer",
                     currentTexture);
                 return;
             }
-            if (!vulkanRotationRenderer->prepareInline(renderData->rt.get(), cb)) {
+            if (!vulkanRotationRenderer->prepareInline(renderData->rt.get(), cb, frame)) {
                 disableVulkanForFrame(
                     "failed to prepare the Vulkan rotation inline renderer",
                     currentTexture);
@@ -1949,6 +1901,8 @@ private:
                           passFlags);
             vulkanRotationRenderer->renderInline();
             cb->endPass();
+            if (frame && !frame->valid)
+                return;
             if (WVulkanTrace::enabled()) {
                 qCDebug(lcWlRenderBuffer).noquote()
                     << QStringLiteral("VKTRACE event=blitter-pass node=%1 sequence=%2 phase=rotation-complete renderer=%3 root=%4")
@@ -1964,13 +1918,14 @@ private:
 
         // Report every rendered frame, like the GLES2 path below and DTK's own
         // backdrop node. The snapshot texture is reused across frames (the
-        // manager keys it by format/modifier/size), so its pointer stops
+        // manager keys it by format/flags/size), so its pointer stops
         // changing after the first frame. Consumers that sample it through a
         // layer need the notification to re-grab that layer: with
         // layer.enabled + Shape.fillItem - which is what any window with
         // rounded corners uses - Qt only re-grabs on textureChanged, and the
         // blur would otherwise freeze on the first frame.
-        doNotifyTextureChanged();
+        if (!reuse)
+            doNotifyTextureChanged();
 
         if (!contentNode)
             return;
@@ -1996,25 +1951,6 @@ private:
             node->opacityNode.setOpacity(inheritedOpacity());
             node->transformNode.setMatrix(*this->matrix());
             childContainer = &node->opacityNode;
-            if (clipList()) {
-                if (!node->clipNode) {
-                    node->clipNode = new QQuickDefaultClipNode(
-                        QRectF(0, 0, 65535, 65535));
-                    node->clipNode->setFlag(QSGNode::OwnedByParent, false);
-                    node->clipNode->setClipRect(node->clipNode->rect());
-                    node->clipNode->update();
-
-                    node->rootNode.reparentChildNodesTo(node->clipNode);
-                    node->rootNode.appendChildNode(node->clipNode);
-                }
-            } else {
-                if (node->clipNode)
-                    node->clipNode->reparentChildNodesTo(&node->rootNode);
-
-                delete node->clipNode;
-                node->clipNode = nullptr;
-            }
-
             overrideChildNodesTo(contentNode, childContainer);
         }
 
@@ -2039,30 +1975,18 @@ private:
             contentMatrix = *this->matrix();
         }
 
-        if (node && node->clipNode) {
-            if (!node->clipNode->clipList()) {
-                node->clipNode->setRendererClipList(clipList());
-            } else {
-                auto lastClipNode = node->clipNode->clipList();
-                while (auto cliplist = lastClipNode->clipList())
-                    lastClipNode = cliplist;
-                Q_ASSERT(!lastClipNode->clipList());
-                const_cast<QSGClipNode *>(lastClipNode)->setRendererClipList(clipList());
-            }
-        }
-
         if (!vulkanContentRenderer->sync(
                 currentTexture->pixelSize(),
                 contentRenderRoot,
                 contentMatrix,
                 *projectionMatrix(),
-                currentRenderer->currentRenderer())) {
+                currentRenderer->renderer())) {
             disableVulkanForFrame(
                 "failed to synchronize the Vulkan content inline renderer",
                 currentTexture);
             return;
         }
-        if (!vulkanContentRenderer->prepareInline(vulkanResumeTarget, cb)) {
+        if (!vulkanContentRenderer->prepareInline(vulkanResumeTarget, cb, frame, clipList(), scissors)) {
             disableVulkanForFrame(
                 "failed to prepare the Vulkan content inline renderer",
                 currentTexture);
@@ -2082,16 +2006,21 @@ private:
     }
 
     void reset(bool notifyTexture = true) {
+        cachedSample = {};
         if (renderData)
             renderData->rt.reset();
 
-        if (!sgTexture()->rhiTexture() && notifyTexture)
-            doNotifyTextureChanged();
+        const bool hadTexture = sgTexture()->rhiTexture();
         sgTexture()->setTexture(nullptr);
         sgTexture()->setNormalizedSubRect(QRectF(0, 0, 1, 1));
-        if (!texture.expired() && manager)
-            manager->release(texture.lock());
-        texture.reset();
+        if (hadTexture && notifyTexture)
+            doNotifyTextureChanged();
+        if (gles)
+            gles->release(glesTexture);
+        glesTexture.reset();
+        if (vulkanTextures)
+            vulkanTextures->release(vulkanTexture);
+        vulkanTexture.reset();
         vulkanDirect = false;
         vulkanRotationDirect = false;
         vulkanDirectSubRect = QRectF(0, 0, 1, 1);
@@ -2105,18 +2034,20 @@ private:
         // root containers below are destroyed.
         vulkanContentRenderer.reset();
         vulkanRotationRenderer.reset();
+        vulkanTextures = nullptr;
         renderData.reset();
         node.reset();
-        manager = nullptr;
-        texture.reset();
+        gles = nullptr;
     }
 
-    DataManagerPointer<RhiTextureManager> manager;
-    std::weak_ptr<RhiTextureManager::Data> texture;
-    DataManagerPointer<RhiManager> rhi;
-    QMatrix4x4 renderMatrix;
-    qreal devicePixelRatio;
-    bool hasRotation = false;
+    BackdropGeometry geometry;
+    BackdropSample cachedSample;
+    QRect sampleRect;
+    DataManagerPointer<GlesRenderer> gles;
+    std::weak_ptr<GlesRenderer::Data> glesTexture;
+    bool glesReady = false;
+    DataManagerPointer<VulkanTextureManager> vulkanTextures;
+    std::weak_ptr<VulkanTextureManager::Data> vulkanTexture;
     bool vulkanReady = false;
     bool vulkanUnavailableLogged = false;
     bool vulkanDirect = false;
@@ -2127,8 +2058,6 @@ private:
     const char *vulkanDirectSkipLogged = nullptr;
     quint64 vulkanPassSequence = 0;
     QRhiTextureRenderTarget *vulkanResumeTarget = nullptr;
-    QRect vulkanCopySourceRect;
-    QPoint vulkanCopyDestination;
     std::unique_ptr<VulkanInlineRenderer> vulkanContentRenderer;
     std::unique_ptr<VulkanInlineRenderer> vulkanRotationRenderer;
 
@@ -2141,23 +2070,9 @@ private:
             rootNode.appendChildNode(&transformNode);
         }
 
-        ~Node() {
-            if (clipNode) {
-                // The clip node borrows the content subtree, so hand it back
-                // before deleting it (exactly like the no-clip transition
-                // below); QSGNode::destroy() then detaches it from rootNode.
-                // Without this the clip node is leaked whenever the node is
-                // destroyed while clipping was active.
-                clipNode->reparentChildNodesTo(&rootNode);
-                delete clipNode;
-                clipNode = nullptr;
-            }
-        }
-
         QSGRootNode rootNode;
         QSGTransformNode transformNode;
         QSGOpacityNode opacityNode;
-        QQuickDefaultClipNode *clipNode = nullptr;
     };
 
     std::unique_ptr<Node> node;
@@ -2177,7 +2092,7 @@ private:
         std::unique_ptr<QRhiTextureRenderTarget, QRhiTextureRenderTargetDeleter> rt;
         std::unique_ptr<QRhiTexture> scratchTexture;
         QSGRootNode rootNode;
-        QSGImageNode *imageNode;
+        QSGImageNode *imageNode = nullptr;
         QSGPlainTexture texture;
     };
 
@@ -2246,30 +2161,6 @@ WRenderBufferNode *WRenderBufferNode::createRhiNode(QQuickItem *item)
     return node;
 }
 
-class Q_DECL_HIDDEN QImageManager : public DataManager<QImageManager, QImage, QImage::Format, const QSize&>
-{
-    Q_OBJECT
-
-    friend class DataManager;
-
-    QImageManager(QQuickWindow *owner)
-        : DataManager<QImageManager, QImage, QImage::Format, const QSize&>(owner) {
-        Q_ASSERT(owner->findChildren<QImageManager*>(Qt::FindDirectChildrenOnly).size() == 1);
-    }
-
-    static bool check(QImage *image, QImage::Format format, const QSize &size) {
-        return image->format() == format && image->size() == size;
-    }
-
-    QImage *create(QImage::Format format, const QSize &size) {
-        return new QImage(size, format);
-    }
-
-    static void destroy(QImage *image) {
-        delete image;
-    }
-};
-
 class Q_DECL_HIDDEN SoftwareNode : public WRenderBufferNode {
 public:
     SoftwareNode(QQuickItem *item)
@@ -2290,7 +2181,7 @@ public:
 
     QImage toImage() const override
     {
-        return image.expired() ? QImage() : *image.lock()->data;
+        return image ? *image : QImage();
     }
 
     void render([[maybe_unused]] const RenderState *state) override {
@@ -2302,19 +2193,11 @@ public:
                                                                QSGRendererInterface::PainterResource));
         Q_ASSERT(p);
 
-        // const auto currentRenderer = window->currentRenderer();
-        // const auto sgRenderer = currentRenderer ? currentRenderer->currentRenderer() : nullptr;
-        const auto matrix = /*(sgRenderer && sgRenderer->renderTarget().paintDevice == p->device())
-            ? currentRenderer->currentWorldTransform() * (*this->matrix()) :*/ *this->matrix();
-        const auto oldManager = manager;
-        manager = QImageManager::resolveByOwner(manager, window);
-
-        if (oldManager != manager) {
-            texture()->setTexture(nullptr);
-            if (oldManager)
-                oldManager->release(image);
-            image.reset();
-        }
+        // QSGRenderNode::matrix() is the live item-to-root transform for
+        // this render().
+        if (const QMatrix4x4 *nodeMatrix = matrix())
+            m_sceneMatrix = *nodeMatrix;
+        const auto matrix = m_sceneMatrix;
 
         const bool hasRotation = matrix.flags().testAnyFlags(QMatrix4x4::Rotation2D | QMatrix4x4::Rotation);
         QSizeF size;
@@ -2349,14 +2232,13 @@ public:
             return;
         }
 
-        if (Q_UNLIKELY(sourceImage.isNull())) {
-            image = manager->resolve(image, QImage::Format_RGB30, pixelSize);
-        } else {
-            image = manager->resolve(image, sourceImage.format(), pixelSize);
-        }
+        const QImage::Format format = sourceImage.isNull()
+            ? QImage::Format_RGB30
+            : sourceImage.format();
+        if (!image || image->size() != pixelSize || image->format() != format)
+            image = std::make_unique<QImage>(pixelSize, format);
 
-        auto image = this->image.lock();
-        painter.begin(image->data);
+        painter.begin(image.get());
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
         auto transform = matrix.toTransform().inverted();
@@ -2374,7 +2256,7 @@ public:
 
         painter.end();
 
-        texture()->setImage(*image->data);
+        texture()->setImage(*image);
         // Ensuse always render on software renderer
         texture()->setHasAlphaChannel(true);
         doNotifyTextureChanged();
@@ -2389,19 +2271,15 @@ private:
         if (!texture()->image().isNull() && notifyTexture)
             doNotifyTextureChanged();
         texture()->setTexture(nullptr);
-        if (manager)
-            manager->release(image);
         image.reset();
     }
 
     void destroy() {
         reset(false);
-        manager = nullptr;
     }
 
     friend class WRenderBufferNode;
-    DataManagerPointer<QImageManager> manager;
-    std::weak_ptr<QImageManager::Data> image;
+    std::unique_ptr<QImage> image;
     QPainter painter;
 };
 
@@ -2413,6 +2291,8 @@ WRenderBufferNode *WRenderBufferNode::createSoftwareNode(QQuickItem *item)
 
 QRectF WRenderBufferNode::rect() const
 {
+    if (!m_item)
+        return QRectF();
     return QRectF(0, 0, m_item->width(), m_item->height());
 }
 
@@ -2427,6 +2307,25 @@ void WRenderBufferNode::resize(const QSizeF &size)
         return;
     m_size = size;
     m_rect = QRectF(QPointF(0, 0), m_size);
+    // The damage graph derives this blitter's backdrop bounds from the node
+    // geometry; without a geometry mark it keeps the previous size and the
+    // area added by a resize is never repainted.
+    markDirty(DirtyGeometry);
+}
+
+void WRenderBufferNode::setDamageExpansion(const QMargins &margins)
+{
+    const QMargins clamped(qMax(0, margins.left()), qMax(0, margins.top()),
+                           qMax(0, margins.right()), qMax(0, margins.bottom()));
+    if (m_damageExpansion == clamped)
+        return;
+    m_damageExpansion = clamped;
+    markDirty(DirtyGeometry);
+}
+
+void WRenderBufferNode::setDamageExpansion(int px)
+{
+    setDamageExpansion(QMargins(px, px, px, px));
 }
 
 void WRenderBufferNode::setContentItem(QQuickItem *item)
@@ -2437,10 +2336,37 @@ void WRenderBufferNode::setContentItem(QQuickItem *item)
     markDirty(DirtyMaterial);
 }
 
-void WRenderBufferNode::setTextureChangedCallback(TextureChangedNotifer callback, void *data)
+bool WRenderBufferNode::contentHasClip() const
+{
+    const auto *root = m_content ? WQmlHelper::getRootNode(m_content) : nullptr;
+    if (!root)
+        return false;
+    // Check the actual nodes, including clips supplied by custom items.
+    // Do not descend into a blocked layer which renders to its own target.
+    for (const QSGNode *node = root->firstChild(); node; ) {
+        if (!node->isSubtreeBlocked()) {
+            if (node->type() == QSGNode::ClipNodeType)
+                return true;
+            if (node->firstChild()) {
+                node = node->firstChild();
+                continue;
+            }
+        }
+        while (node != root && !node->nextSibling())
+            node = node->parent();
+        if (node == root)
+            break;
+        node = node->nextSibling();
+    }
+    return false;
+}
+
+void WRenderBufferNode::setTextureChangedCallback(TextureChangedNotifer callback, void *data,
+                                                  QObject *context)
 {
     m_renderCallback = callback;
     m_callbackData = data;
+    m_callbackContext = context;
 }
 
 WOutputRenderWindow *WRenderBufferNode::renderWindow() const
@@ -2457,18 +2383,172 @@ qreal WRenderBufferNode::effectiveDevicePixelRatio() const
     auto renderer = window->currentRenderer();
     if (!renderer)
         return window->effectiveDevicePixelRatio();
-    auto sgRenderer = renderer->currentRenderer();
+    auto sgRenderer = renderer->renderer();
     if (!sgRenderer || sgRenderer->renderTarget().rt != renderTarget())
         return window->effectiveDevicePixelRatio();
 
-    return renderer->currentDevicePixelRatio();
+    return renderer->devicePixelRatio();
+}
+
+QString WRenderBufferNode::debugLabel() const
+{
+    if (!m_item)
+        return QStringLiteral("(no item)");
+
+    static const QSet<QString> kGeneric{
+        QStringLiteral("blitter"),
+        QStringLiteral("root"),
+        QStringLiteral("content"),
+        QStringLiteral("contentLoader"),
+        QStringLiteral("background"),
+        QStringLiteral("parent"),
+    };
+
+    QStringList names;
+    for (QQuickItem *it = m_item; it; it = it->parentItem()) {
+        if (QQmlContext *ctx = qmlContext(it)) {
+            const QString id = ctx->nameForObject(it);
+            if (!id.isEmpty() && !kGeneric.contains(id) && !names.contains(id))
+                names.append(id);
+        }
+        const QString objName = it->objectName();
+        if (!objName.isEmpty() && !kGeneric.contains(objName) && !names.contains(objName))
+            names.append(objName);
+        if (names.size() >= 4)
+            break;
+    }
+
+    QString type = QString::fromUtf8(m_item->metaObject()->className());
+    const int qmlType = type.indexOf(QLatin1String("_QMLTYPE_"));
+    if (qmlType > 0)
+        type.truncate(qmlType);
+    const int qmlId = type.indexOf(QLatin1String("_QML_"));
+    if (qmlId > 0)
+        type.truncate(qmlId);
+
+    const QString size = QStringLiteral("%1x%2")
+                                 .arg(qRound(m_item->width()))
+                                 .arg(qRound(m_item->height()));
+    if (names.isEmpty())
+        return type + QLatin1Char(' ') + size;
+    return names.join(QLatin1Char('/')) + QLatin1Char(' ') + type + QLatin1Char(' ') + size;
+}
+
+void WRenderBufferNode::destroyWindowDataManagers(QQuickWindow *window)
+{
+    if (!window)
+        return;
+
+    // DataManagerBase has no Q_OBJECT. Copy the list: delete mutates children().
+    const QObjectList children = window->children();
+    for (QObject *child : children) {
+        if (dynamic_cast<DataManagerBase*>(child))
+            delete child;
+    }
+}
+
+static QMutex s_liveNodesMutex;
+static QList<WRenderBufferNode *> s_liveNodes;
+
+QList<WRenderBufferNode *> WRenderBufferNode::liveNodes()
+{
+    QMutexLocker locker(&s_liveNodesMutex);
+    return s_liveNodes;
+}
+
+static bool itemIsInside(QQuickItem *item, QQuickItem *root)
+{
+    for (auto *it = item; it; it = it->parentItem()) {
+        if (it == root)
+            return true;
+    }
+    return false;
+}
+
+static QJsonArray scissorsToJson(const QVector<QRect> &scissors)
+{
+    QJsonArray array;
+    for (const QRect &r : scissors)
+        array.append(QJsonArray{r.x(), r.y(), r.width(), r.height()});
+    return array;
+}
+
+int WRenderBufferNode::dumpTextures(QQuickWindow *window, const QString &dir,
+                                    QQuickItem *rootItem)
+{
+    auto *rw = qobject_cast<WOutputRenderWindow *>(window);
+    if (!rw || dir.isEmpty() || !QDir().mkpath(dir))
+        return 0;
+
+    // Render thread only: the nodes live on the scene-graph thread and their
+    // textures are backed by dmabuf buffers that need the renderer's context.
+    const auto nodes = liveNodes();
+    QFile json(QDir(dir).filePath(QStringLiteral("nodes.jsonl")));
+    if (!json.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        return 0;
+
+    int index = 0;
+    int dumped = 0;
+    for (auto *node : nodes) {
+        if (!node)
+            continue;
+        if (rootItem && !itemIsInside(node->debugItem(), rootItem))
+            continue;
+        const auto info = node->copyInfo();
+        const QString label = node->debugLabel();
+        QString file;
+        if (auto *buffer = node->debugBuffer()) {
+            QString name = label;
+            name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]+")),
+                         QStringLiteral("_"));
+            file = QStringLiteral("%1-%2.png").arg(index, 3, 10, QLatin1Char('0')).arg(name);
+            const auto result = WBufferDumper::dumpBufferToFile(buffer, rw->renderer(),
+                                                                QDir(dir).filePath(file));
+            if (result != WBufferDumper::DumpResult::Success)
+                file.clear();
+        }
+        const QJsonObject object {
+            {QStringLiteral("index"), index},
+            {QStringLiteral("label"), label},
+            {QStringLiteral("file"), file},
+            {QStringLiteral("rendered"), info.valid},
+            {QStringLiteral("hasEffectContent"), info.hasContent},
+            {QStringLiteral("scenePos"), QJsonArray{info.scenePos.x(), info.scenePos.y()}},
+            {QStringLiteral("itemSize"), QJsonArray{info.itemSize.width(), info.itemSize.height()}},
+            {QStringLiteral("devicePixelRatio"), info.devicePixelRatio},
+            {QStringLiteral("textureSize"), QJsonArray{info.textureSize.width(), info.textureSize.height()}},
+            {QStringLiteral("targetSize"), QJsonArray{info.targetSize.width(), info.targetSize.height()}},
+            {QStringLiteral("copyRect"), QJsonArray{info.copyRect.x(), info.copyRect.y(),
+                                                    info.copyRect.width(), info.copyRect.height()}},
+            {QStringLiteral("sourcePos"), QJsonArray{info.sourcePos.x(), info.sourcePos.y()}},
+            {QStringLiteral("damageExpansion"), QJsonArray{info.expansion.left(), info.expansion.top(),
+                                                           info.expansion.right(), info.expansion.bottom()}},
+            {QStringLiteral("sampleRect"), QJsonArray{info.sampleRect.x(), info.sampleRect.y(),
+                                                      info.sampleRect.width(), info.sampleRect.height()}},
+            {QStringLiteral("reusedSnapshot"), info.reusedSnapshot},
+            {QStringLiteral("scissors"), scissorsToJson(info.scissors)},
+        };
+        json.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+        json.write("\n");
+        ++index;
+        if (!file.isEmpty())
+            ++dumped;
+    }
+    return dumped;
 }
 
 WRenderBufferNode::WRenderBufferNode(QQuickItem *item, QSGTexture *texture)
     : m_item(item)
     , m_texture(texture)
 {
+    QMutexLocker locker(&s_liveNodesMutex);
+    s_liveNodes.append(this);
+}
 
+WRenderBufferNode::~WRenderBufferNode()
+{
+    QMutexLocker locker(&s_liveNodesMutex);
+    s_liveNodes.removeOne(this);
 }
 
 WAYLIB_SERVER_END_NAMESPACE

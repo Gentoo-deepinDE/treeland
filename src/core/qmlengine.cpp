@@ -8,6 +8,7 @@
 #include "core/rootsurfacecontainer.h"
 #include "modules/capture/capture.h"
 #include "output/output.h"
+#include "portal/portalmanager.h"
 #include "surface/surfacewrapper.h"
 #include "workspace/workspace.h"
 
@@ -23,10 +24,17 @@ namespace {
 QObject *installQmlFileSelector(QQmlEngine *engine)
 {
     auto selector = new QQmlFileSelector(engine);
-    const auto api = QQuickWindow::graphicsApi();
+    QString backend = QStringLiteral("gles");
+    // QQuickWindow::graphicsApi() reports the RHI API and may still say OpenGL
+    // when the separate software scene graph backend is active, so consult the
+    // effective scene graph backend first.
+    if (QQuickWindow::sceneGraphBackend() == QLatin1String("software"))
+        backend = QStringLiteral("software");
+    else if (QQuickWindow::graphicsApi() == QSGRendererInterface::Vulkan)
+        backend = QStringLiteral("vulkan");
     selector->setExtraSelectors({
         QStringLiteral("treeland"),
-        api == QSGRendererInterface::Vulkan ? QStringLiteral("vulkan") : QStringLiteral("gles"),
+        backend,
     });
     return selector;
 }
@@ -38,6 +46,7 @@ QmlEngine::QmlEngine(QObject *parent)
     , dtkInWindowBlurFileSelector(installQmlFileSelector(this))
     , titleBarComponent(this, "Treeland", "TitleBar")
     , decorationComponent(this, "Treeland", "Decoration")
+    , surfaceResizeAreaComponent(this, "Treeland", "SurfaceResizeArea")
     , windowMenuComponent(this, "Treeland", "WindowMenu")
     , taskBarComponent(this, "Treeland", "TaskBar")
     , surfaceContent(this, "Treeland", "SurfaceContent")
@@ -62,7 +71,10 @@ QmlEngine::QmlEngine(QObject *parent)
     , lockScreenFallbackComponent(this, "Treeland", "LockScreenFallback")
     , fpsDisplayComponent(this, "Treeland", "FpsDisplay")
     , prelaunchSplashComponent(this, "Treeland", "PrelaunchSplash")
+    , wobbleEffect(this, "Treeland", "WobbleEffect")
+    , portalOverviewComponent(this, "Treeland", "PortalOverview")
 {
+    QQmlEngine::setContextForObject(&wobbleEffect, rootContext());
 }
 
 QQuickItem *QmlEngine::createComponent(QQmlComponent &component,
@@ -73,14 +85,18 @@ QQuickItem *QmlEngine::createComponent(QQmlComponent &component,
     if (!context)
         context = rootContext();
     auto *obj = component.beginCreate(context);
-    if (!obj)
-        qCFatal(lcTlQml) << "Can't create component:" << component.errorString();
+    if (!obj) {
+        qCFatal(lcTlQml) << "Failed to create QML component" << component.url().toString()
+                         << ":" << component.errorString();
+    }
     if (!properties.isEmpty()) {
         component.setInitialProperties(obj, properties);
     }
     auto item = qobject_cast<QQuickItem *>(obj);
     if (!item) {
-        qCFatal(lcTlQml) << "Can't create component:" << component.errorString();
+        qCFatal(lcTlQml) << "QML component" << component.url().toString()
+                         << "did not produce a QQuickItem"
+                         << "object" << obj << ":" << component.errorString();
     }
     QQmlEngine::setObjectOwnership(item, QQmlEngine::objectOwnership(parent));
     item->setParent(parent);
@@ -104,6 +120,13 @@ QQuickItem *QmlEngine::createDecoration(SurfaceWrapper *surface, QQuickItem *par
                            { { "surface", QVariant::fromValue(surface) } });
 }
 
+QQuickItem *QmlEngine::createSurfaceResizeArea(SurfaceWrapper *surface, QQuickItem *parent)
+{
+    return createComponent(surfaceResizeAreaComponent,
+                           parent,
+                           { { "surface", QVariant::fromValue(surface) } });
+}
+
 QObject *QmlEngine::createWindowMenu(QObject *parent)
 {
     auto *context = qmlContext(parent);
@@ -111,7 +134,9 @@ QObject *QmlEngine::createWindowMenu(QObject *parent)
         context = rootContext();
     auto *obj = windowMenuComponent.beginCreate(context);
     if (!obj) {
-        qCFatal(lcTlQml) << "Can't create WindowMenu:" << windowMenuComponent.errorString();
+        qCFatal(lcTlQml) << "Failed to create QML component"
+                         << windowMenuComponent.url().toString() << ":"
+                         << windowMenuComponent.errorString();
     }
     obj->setParent(parent);
     windowMenuComponent.completeCreate();
@@ -311,4 +336,11 @@ QQuickItem *QmlEngine::createPrelaunchSplash(SurfaceWrapper *parent,
                                { "iconBuffer", QVariant::fromValue(iconBuffer) },
                                { "backgroundColor", QVariant::fromValue(backgroundColor) },
                            });
+}
+
+QQuickItem *QmlEngine::createPortalOverview(QQuickItem *parent, PortalManager *portal)
+{
+    return createComponent(portalOverviewComponent,
+                           parent,
+                           { { "portal", QVariant::fromValue(static_cast<QObject *>(portal)) } });
 }

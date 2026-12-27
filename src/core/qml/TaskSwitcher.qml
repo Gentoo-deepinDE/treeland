@@ -272,7 +272,14 @@ Item {
                     }
                 }
                 highlight: SwitchViewHighlightDelegate {}
-                highlightFollowsCurrentItem: false
+                highlightFollowsCurrentItem: !root.enableAnimation
+                highlightRangeMode: ListView.ApplyRange
+                preferredHighlightBegin: Math.min(delegateMinWidth / 2, width / 2)
+                preferredHighlightEnd: Math.max(width - delegateMinWidth / 2, width / 2)
+                highlightMoveDuration: root.enableAnimation ? 200 : 0
+                highlightMoveVelocity: -1
+                highlightResizeDuration: root.enableAnimation ? 200 : 0
+                highlightResizeVelocity: -1
 
                 Component.onCompleted: {
                     if (root.model.activeIndex >= 0 && root.model.activeIndex < switchView.count)
@@ -524,11 +531,11 @@ Item {
         }
     }
 
-    function prejudgment() {
+    function prejudgment(sameApp) {
         cancelExitAnimation()
 
         if (switchView.count <= 1) {
-            if (switchView.count === 1) {
+            if (switchView.count === 1 && sameApp !== true) {
                 previewContext.sourceSurface = switchView.currentItem.surface
                 if (!previewContext.sourceComponent && root.enableAnimation)
                     previewContext.sourceComponent = previewContext.previewComponent
@@ -550,14 +557,10 @@ Item {
 
     function previous(sameApp) {
         applyAppFilter(sameApp)
-        if (!prejudgment())
+        if (!prejudgment(sameApp))
             return;
 
         var nextIndex = (switchView.currentIndex - 1 + switchView.count) % switchView.count
-
-        switchView.positionViewAtIndex(nextIndex, ListView.Beginning)
-        if (switchView.contentWidth > root.width && nextIndex !== 0)
-            switchView.contentX -= switchView.delegateMinWidth / 2
 
         focusReason = Qt.BacktabFocusReason
         switchIndex(nextIndex)
@@ -565,14 +568,10 @@ Item {
 
     function next(sameApp) {
         applyAppFilter(sameApp)
-        if (!prejudgment())
+        if (!prejudgment(sameApp))
             return;
 
         var nextIndex = (switchView.currentIndex + 1) % switchView.count
-
-        switchView.positionViewAtIndex(nextIndex, ListView.End)
-        if (switchView.contentWidth > root.width && nextIndex !== switchView.count - 1)
-            switchView.contentX += switchView.delegateMinWidth / 2
 
         focusReason = Qt.TabFocusReason
         switchIndex(nextIndex)

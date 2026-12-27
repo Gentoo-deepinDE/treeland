@@ -49,6 +49,7 @@ class Output : public SurfaceListModel
     Q_PROPERTY(SurfaceListModel* minimizedSurfaces READ minimizedSurfaces NOTIFY minimizedSurfacesChanged FINAL)
     Q_PROPERTY(WOutputViewport* screenViewport MEMBER m_outputViewport CONSTANT)
     Q_PROPERTY(OutputConfig* config READ config NOTIFY configChanged FINAL)
+    Q_PROPERTY(bool source READ isSource CONSTANT FINAL)
 
 public:
     enum class Type
@@ -93,6 +94,41 @@ public:
     ~Output() override;
 
     bool isSource() const;
+
+    // The two states this class publishes about the output it wraps. They are
+    // kept apart on purpose: DPMS and single-output display both switch the
+    // native output off, but only the latter takes the output out of the desktop.
+    //
+    //  isActive(): treeland considers this output part of the desktop. It is in
+    //              the layout, publishes a wl_output and takes part in workspace
+    //              geometry and copy-mode groups. Only OutputManager drives it,
+    //              through activate()/deactivate().
+    //  isEnabled(): plain forward of the native wlr_output enabled flag, never
+    //              cached, so it cannot drift from the hardware.
+    //
+    // Invariants:
+    //  - both are false once output() is null (see invalidate());
+    //  - !isActive() implies !isEnabled();
+    //  - isActive() && !isEnabled() is exactly "switched off by DPMS", the one
+    //    state that must not be read as "disabled by the user".
+    bool isActive() const;
+    bool isEnabled() const;
+
+    // Bring the output into the desktop (active, powered on when the backend left
+    // it off) or take it out of the desktop and power it off. Named instead of
+    // setActive(bool) so a call site says which direction it means. The policy of
+    // when to call them lives in OutputManager; outside of it they exist for the
+    // code that has to bring a known-off output up (the startup tests).
+    void activate();
+    void deactivate();
+
+    // Power-only transition: commits the native enable flag and nothing else.
+    // The single entry point for DPMS, because DPMS is a power operation and must
+    // never move the output in or out of the desktop. isActive() is untouched, so
+    // an output switched off this way stays in the layout, keeps its wl_output and
+    // is simply dark: isActive() && !isEnabled() is exactly that state.
+    // No-op when the flag already has the requested value; false on commit failure.
+    bool setPoweredOn(bool on);
 
     void addSurface(SurfaceWrapper *surface) override;
     void removeSurface(SurfaceWrapper *surface) override;
@@ -155,15 +191,10 @@ public:
                               const QRectF &normalGeo,
                               const QRectF &outputRect) const;
 
-    // Re-run placement of an input-method popup when the text-input surface
-    // that owns the input method moves to another window or output.
-    void retargetInputPopupSurface(SurfaceWrapper *popup, SurfaceWrapper *placementParent);
-    // Re-run placement of a popup from its parent-relative anchor.  ShellHandler
-    // calls this after an X11 menu/tooltip has been moved into PopupContainer,
-    // because its first placement may have run while it was still in a workspace.
     void arrangePopupSurface(SurfaceWrapper *surface);
 
 Q_SIGNALS:
+    void activeChanged();
     void rotationOutputHandlerChanged();
     void configChanged();
     void exclusiveZoneChanged();
@@ -173,7 +204,6 @@ Q_SIGNALS:
     void colorTemperatureChanged();
 
 public Q_SLOTS:
-    void enable();
     void updateOutputHardwareLayers();
     void setOutputColor(qreal brightness,
                         uint32_t colorTemperature,
@@ -182,9 +212,17 @@ public Q_SLOTS:
 private:
     friend class SurfaceWrapper;
     friend class SessionOutput;
+    // Only the manager owns the desktop policy of an output, so it is the only
+    // one allowed to take the state-only transition below.
+    friend class OutputManager;
     // validGeometryForSurface(): moving surfaces to this output has to record the
     // same work area the arrange that follows will compare against.
     friend class RootSurfaceContainer;
+
+    // State-only transition, for the paths whose hardware commit lands later (a
+    // wlr-output-management apply answers its client in handleOutputCommit()).
+    // Private on purpose: a second writer of the desktop state would desync it.
+    void setActive(bool active);
 
     QMargins compositorExclusiveZone() const;
     QRectF validGeometryForSurface(SurfaceWrapper *surface) const;
@@ -243,20 +281,11 @@ private:
     // Rotate the QML viewport to match an output transform. The buffer is
     // rotated at scanout, so the viewport carries the opposing rotation.
     void setViewportRotation(WOutput::Transform transform);
+    CommitColorResult finishColorCommit(OutputConfig *target, bool success,
+                                        qreal brightness, uint32_t colorTemperature);
 
-    QPointF calculateBasePosition(SurfaceWrapper *surface,
-                                  SurfaceWrapper *placementParent,
-                                  const QPointF &dPos) const;
-    // Shared placement body; `placementParent` is the surface the popup is
-    // positioned relative to and must already be resolved by the caller.
-    void arrangePopupSurfaceWith(SurfaceWrapper *surface, SurfaceWrapper *placementParent);
-    void handleLayerShellPopup(SurfaceWrapper *surface,
-                               SurfaceWrapper *placementParent,
-                               const QRectF &normalGeo);
-    void handleRegularPopup(SurfaceWrapper *surface,
-                            SurfaceWrapper *placementParent,
-                            const QRectF &normalGeo,
-                            WOutputItem *targetOutput);
+    std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
+    void unconstrainPopupSurface(SurfaceWrapper *surface);
     void clearPopupCache(SurfaceWrapper *surface);
 
     QJSValue m_rotationOutputHandler;
@@ -289,6 +318,10 @@ private:
     std::unique_ptr<Backlight> m_backlight = nullptr;
     OutputConfig *m_config;
     bool m_invalidated = false;
+    // Desktop membership, as opposed to the hardware power state that
+    // isEnabled() forwards. Diverges from the native flag only while an active
+    // output is switched off by DPMS.
+    bool m_active = false;
     // Values last applied to the hardware, as opposed to config() which holds
     // the persisted value that still has to be restored on start and hotplug.
     // The negative / zero defaults mean "never applied".

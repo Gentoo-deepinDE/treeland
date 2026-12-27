@@ -17,15 +17,76 @@
 #include <QtConcurrentMap>
 #include <QQuickWindow>
 
+#include <linux/input-event-codes.h>
+
+#include <iterator>
 #include <ranges>
 
 WAYLIB_SERVER_USE_NAMESPACE
+
+namespace {
+// WSeat reports the evdev key code shifted by 8 as QKeyEvent::nativeScanCode.
+constexpr int XkbKeycodeOffset = 8;
+
+// Workspace shortcuts on the keypad, i.e. workspace 1 to 9. Workspaces that do not exist are
+// rejected by the caller of workspaceIndexForShortcut().
+constexpr int KeypadWorkspaceScanCodes[] = {
+    KEY_KP1 + XkbKeycodeOffset,
+    KEY_KP2 + XkbKeycodeOffset,
+    KEY_KP3 + XkbKeycodeOffset,
+    KEY_KP4 + XkbKeycodeOffset,
+    KEY_KP5 + XkbKeycodeOffset,
+    KEY_KP6 + XkbKeycodeOffset,
+    KEY_KP7 + XkbKeycodeOffset,
+    KEY_KP8 + XkbKeycodeOffset,
+    KEY_KP9 + XkbKeycodeOffset
+};
+
+// The same shortcut on the number row, where the key is the digit or its shifted symbol depending
+// on the layout.
+constexpr int WorkspaceNumKeys[] = { Qt::Key_1, Qt::Key_2, Qt::Key_3, Qt::Key_4, Qt::Key_5,
+                                     Qt::Key_6, Qt::Key_7, Qt::Key_8, Qt::Key_9 };
+constexpr int WorkspaceNumComposedKeys[] = { Qt::Key_Exclam,
+                                            Qt::Key_At,
+                                            Qt::Key_NumberSign,
+                                            Qt::Key_Dollar,
+                                            Qt::Key_Percent,
+                                            Qt::Key_AsciiCircum,
+                                            Qt::Key_Ampersand,
+                                            Qt::Key_Asterisk,
+                                            Qt::Key_ParenLeft };
+} // namespace
 
 Multitaskview::Multitaskview(QQuickItem *parent)
     : QQuickItem(parent)
     , m_status(Uninitialized)
     , m_activeReason(ShortcutKey)
 {
+}
+
+int Multitaskview::workspaceIndexForShortcut(quint32 nativeScanCode,
+                                             int key,
+                                             Qt::KeyboardModifiers modifiers) const
+{
+    const Qt::KeyboardModifiers shortcutModifiers = Qt::MetaModifier | Qt::ShiftModifier;
+    // Ignore modifiers that take no part in the shortcut, such as Qt::KeypadModifier.
+    const auto relevantModifiers = Qt::AltModifier | Qt::ControlModifier | shortcutModifiers;
+    if ((modifiers & relevantModifiers) != shortcutModifiers)
+        return -1;
+
+    // Shift turns a keypad digit into a navigation key (KP1 becomes KP_End), so the physical key is
+    // matched through its scan code instead.
+    for (int i = 0; i < int(std::size(KeypadWorkspaceScanCodes)); ++i) {
+        if (nativeScanCode == quint32(KeypadWorkspaceScanCodes[i]))
+            return i;
+    }
+
+    for (int i = 0; i < int(std::size(WorkspaceNumKeys)); ++i) {
+        if (key == WorkspaceNumKeys[i] || key == WorkspaceNumComposedKeys[i])
+            return i;
+    }
+
+    return -1;
 }
 
 DesktopEnvironment *Multitaskview::desktop() const
@@ -62,6 +123,11 @@ void Multitaskview::toggleMultitaskView(IMultitaskView::ActiveReason reason)
     else
         enter(static_cast<ActiveReason>(reason));
     updatePartialFactor(exiting ? 0.0 : 1.0);
+}
+
+void Multitaskview::switchSameApp(bool prev)
+{
+    Q_EMIT sameAppSwitchRequested(prev);
 }
 
 void Multitaskview::immediatelyExit()
@@ -165,6 +231,17 @@ void Multitaskview::enter(ActiveReason reason)
     }
 }
 
+bool Multitaskview::hasKeyboardFocus() const
+{
+    auto *w = window();
+    auto *item = w ? w->activeFocusItem() : nullptr;
+    if (!item)
+        return false;
+
+    const auto *view = static_cast<const QQuickItem *>(this);
+    return item == view || view->isAncestorOf(item);
+}
+
 void Multitaskview::onActiveFocusItemChanged()
 {
     if (m_status != Active || !isVisible())
@@ -176,9 +253,27 @@ void Multitaskview::onActiveFocusItemChanged()
     if (!item || item == this || isAncestorOf(item))
         return;
 
+    // Unplugging an output destroys the grid that had the focus, and Qt then passes it
+    // to RootSurfaceContainer, an ancestor of this view. Another grid takes the focus
+    // back, so stay open: exiting here would swallow the next key press.
+    if (item->isAncestorOf(this)) {
+        qCDebug(lcTlPlugin) << "Multitask view lost keyboard focus to its container" << item
+                            << "- keeping the multitask view open";
+        QMetaObject::invokeMethod(this,
+                                  &Multitaskview::notifyKeyboardFocusLostToContainer,
+                                  Qt::QueuedConnection);
+        return;
+    }
+
     qCDebug(lcTlPlugin) << "Multitask view lost keyboard focus to" << item
                         << "- exiting the multitask view";
     exit(nullptr, /*immediately=*/false, /*restoreFocus=*/false);
+}
+
+void Multitaskview::notifyKeyboardFocusLostToContainer()
+{
+    if (m_status == Active && isVisible())
+        Q_EMIT keyboardFocusLostToContainer();
 }
 
 void Multitaskview::commitGesture(bool triggered)
@@ -219,6 +314,21 @@ void MultitaskviewSurfaceModel::initializeModel()
                         .translated(-layoutArea().topLeft()),
                     false,
                     surface->isMinimized()));
+                connect(surface,
+                        &SurfaceWrapper::minimizedChanged,
+                        this,
+                        &MultitaskviewSurfaceModel::handleMinimizedChanged,
+                        Qt::UniqueConnection);
+                connect(surface,
+                        &QQuickItem::widthChanged,
+                        this,
+                        &MultitaskviewSurfaceModel::handleWrapperSizeChanged,
+                        Qt::UniqueConnection);
+                connect(surface,
+                        &QQuickItem::heightChanged,
+                        this,
+                        &MultitaskviewSurfaceModel::handleWrapperSizeChanged,
+                        Qt::UniqueConnection);
                 if (auto wsurface = surface->surface()) {
                     connect(wsurface,
                             &WSurface::mappedChanged,
@@ -234,11 +344,6 @@ void MultitaskviewSurfaceModel::initializeModel()
                 &SurfaceWrapper::ownsOutputChanged,
                 this,
                 &MultitaskviewSurfaceModel::handleWrapperOutputChanged,
-                Qt::UniqueConnection);
-        connect(surface,
-                &SurfaceWrapper::minimizedChanged,
-                this,
-                &MultitaskviewSurfaceModel::handleMinimizedChanged,
                 Qt::UniqueConnection);
     }
     std::sort(m_data.begin(),
@@ -340,6 +445,10 @@ uint MultitaskviewSurfaceModel::prevSameAppIndex(uint index)
         qCWarning(lcTlPlugin) << "prevSameAppIndex: invalid index" << index << "count:" << count();
         return index;
     }
+
+    // An unknown app id equals every other unknown one; keep the selection.
+    if (m_data[index]->wrapper->appId().isEmpty())
+        return index;
     auto circularPrev = [this](uint i) {
         return (i + count() - 1) % count();
     };
@@ -359,6 +468,10 @@ uint MultitaskviewSurfaceModel::nextSameAppIndex(uint index)
         qCWarning(lcTlPlugin) << "nextSameAppIndex: invalid index" << index << "count:" << count();
         return index;
     }
+
+    // An unknown app id equals every other unknown one; keep the selection.
+    if (m_data[index]->wrapper->appId().isEmpty())
+        return index;
     auto circularNext = [this](uint i) {
         return (i + 1) % count();
     };
@@ -575,6 +688,20 @@ void MultitaskviewSurfaceModel::handleWrapperGeometryChanged()
     }
 }
 
+void MultitaskviewSurfaceModel::handleWrapperSizeChanged()
+{
+    auto *wrapper = qobject_cast<SurfaceWrapper *>(sender());
+    Q_ASSERT(wrapper);
+    // Nothing to keep in sync while the view is closed: resizing windows then is ordinary work
+    // that must not pay for a layout of the thumbnails.
+    if (!m_active || !m_modelReady || !output() || m_layoutArea.isEmpty())
+        return;
+
+    // A thumbnail draws its image from the live window size while the rect around it is a
+    // snapshot, so a window resized under the open view has to be laid out again.
+    calcLayout();
+}
+
 void MultitaskviewSurfaceModel::handleWrapperOutputChanged()
 {
     auto wrapper = qobject_cast<SurfaceWrapper *>(sender());
@@ -585,6 +712,10 @@ void MultitaskviewSurfaceModel::handleWrapperOutputChanged()
         } else {
             monitorUnreadySurface(wrapper);
         }
+    } else {
+        // Keep tracking output changes so the window can return to this output.
+        disconnectOutputSurfaceSignals(wrapper);
+        removeReadySurface(wrapper);
     }
 }
 
@@ -648,11 +779,6 @@ void MultitaskviewSurfaceModel::handleSurfaceAdded(SurfaceWrapper *surface)
             this,
             &MultitaskviewSurfaceModel::handleWrapperOutputChanged,
             Qt::UniqueConnection);
-    connect(surface,
-            &SurfaceWrapper::minimizedChanged,
-            this,
-            &MultitaskviewSurfaceModel::handleMinimizedChanged,
-            Qt::UniqueConnection);
     if (surface->ownsOutput() == output()) {
         if (surfaceReady(surface)) {
             addReadySurface(surface);
@@ -689,6 +815,21 @@ void MultitaskviewSurfaceModel::addReadySurface(SurfaceWrapper *surface)
                &SurfaceWrapper::geometryChanged,
                this,
                &MultitaskviewSurfaceModel::handleWrapperGeometryChanged);
+    connect(surface,
+            &SurfaceWrapper::minimizedChanged,
+            this,
+            &MultitaskviewSurfaceModel::handleMinimizedChanged,
+            Qt::UniqueConnection);
+    connect(surface,
+            &QQuickItem::widthChanged,
+            this,
+            &MultitaskviewSurfaceModel::handleWrapperSizeChanged,
+            Qt::UniqueConnection);
+    connect(surface,
+            &QQuickItem::heightChanged,
+            this,
+            &MultitaskviewSurfaceModel::handleWrapperSizeChanged,
+            Qt::UniqueConnection);
     if (auto wsurface = surface->surface()) {
         connect(wsurface,
                 &WSurface::mappedChanged,
@@ -790,6 +931,11 @@ void MultitaskviewSurfaceModel::disconnectSurface(SurfaceWrapper *surface)
                &SurfaceWrapper::ownsOutputChanged,
                this,
                &MultitaskviewSurfaceModel::handleWrapperOutputChanged);
+    disconnectOutputSurfaceSignals(surface);
+}
+
+void MultitaskviewSurfaceModel::disconnectOutputSurfaceSignals(SurfaceWrapper *surface)
+{
     disconnect(surface,
                &SurfaceWrapper::minimizedChanged,
                this,
@@ -802,6 +948,14 @@ void MultitaskviewSurfaceModel::disconnectSurface(SurfaceWrapper *surface)
                &SurfaceWrapper::geometryChanged,
                this,
                &MultitaskviewSurfaceModel::handleWrapperGeometryChanged);
+    disconnect(surface,
+               &QQuickItem::widthChanged,
+               this,
+               &MultitaskviewSurfaceModel::handleWrapperSizeChanged);
+    disconnect(surface,
+               &QQuickItem::heightChanged,
+               this,
+               &MultitaskviewSurfaceModel::handleWrapperSizeChanged);
 
     if (auto wsurface = surface->surface()) {
         disconnect(wsurface,
@@ -824,11 +978,7 @@ bool MultitaskviewSurfaceModel::surfaceReady(SurfaceWrapper *surface)
 
 QRectF MultitaskviewSurfaceModel::surfaceGeometry(SurfaceWrapper *surface)
 {
-    if (surface->isMinimized()) {
-        return surface->normalGeometry();
-    } else {
-        return surface->geometry();
-    }
+    return surface->geometry();
 }
 
 bool MultitaskviewSurfaceModel::laterActiveThan(SurfaceWrapper *a, SurfaceWrapper *b)
@@ -908,6 +1058,22 @@ void MultitaskviewSurfaceModel::setOutput(Output *newOutput)
     m_output = newOutput;
     initializeModel();
     Q_EMIT outputChanged();
+}
+
+bool MultitaskviewSurfaceModel::isActive() const
+{
+    return m_active;
+}
+
+void MultitaskviewSurfaceModel::setActive(bool active)
+{
+    if (m_active == active)
+        return;
+    m_active = active;
+    // The rects go stale while the view is closed, so lay out once on the way back in.
+    if (m_active && m_modelReady && output() && !m_layoutArea.isEmpty())
+        calcLayout();
+    Q_EMIT activeChanged();
 }
 
 uint MultitaskviewSurfaceModel::count() const

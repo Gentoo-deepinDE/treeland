@@ -2,17 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 #include "core/rootsurfacecontainer.h"
 #include "core/treeland.h"
-#include "core/treelandinit.h"
 #include "core/waylandserver.h"
 #include "dconfig/dconfigmanager.h"
 #include "output/output.h"
-#include "test-accounts-service.h"
 #include "test-dconfig-service.h"
+#include "test-environment.h"
 
-#include <QEventLoop>
-#include <QTimer>
 #include <QtTest>
 #include <wcursor.h>
+#include <wcursorimage.h>
 
 #include <wlr_all.h>
 
@@ -30,6 +28,21 @@ class CursorCenterTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void missingCursorSettingsUseDesktopDefaults()
+    {
+        // Compare with the installed theme, whose image and hotspot vary by distribution.
+        WCursorImage fallback, standard;
+        for (float scale : {1.0f, 1.25f, 2.0f}) {
+            fallback.setScale(scale);
+            standard.setScale(scale);
+            standard.setCursorTheme("default", 24);
+            fallback.setCursorTheme({}, 0);
+            QVERIFY(!standard.image().isNull());
+            QCOMPARE(fallback.image(), standard.image());
+            QCOMPARE(fallback.hotSpot(), standard.hotSpot());
+        }
+    }
+
     void cursorIsCenteredOnlyAtStartup()
     {
         const QString expectedPrimary = qEnvironmentVariable("TREELAND_TEST_PRIMARY_OUTPUT");
@@ -78,7 +91,8 @@ private Q_SLOTS:
         // the output it sits on. It has to land centered on the remaining
         // output instead of on the edge of the remaining layout.
         QVERIFY(configured->geometry().contains(placed));
-        root->removeOutput(configured);
+        wlr_output_destroy(configured->output()->handle());
+        QTRY_COMPARE_WITH_TIMEOUT(root->primaryOutput(), other, 5s);
         QTRY_VERIFY_WITH_TIMEOUT(!other->geometry().isEmpty(), 5s);
         QTRY_COMPARE_WITH_TIMEOUT(root->cursor()->position(), other->geometry().center(), 5s);
     }
@@ -106,35 +120,24 @@ int main(int argc, char *argv[])
     // disk cache would make the test load plugin QML from an older build.
     qputenv("QML_DISABLE_DISK_CACHE", "1");
     qputenv("TREELAND_DISABLE_WALLPAPER", "1");
+    TestEnvironment::quietLogging();
 
     TestDConfigService dconfigService;
-    if (!dconfigService.start())
+    auto *application = TestEnvironment::startServices(argc, argv, dconfigService);
+    if (!application)
         return 1;
-    auto application = Treeland::preInit(argc, argv);
-    Treeland::postInit();
-    if (!dconfigService.waitForService())
+    if (!TestEnvironment::registerServices()) {
+        dconfigService.stop();
         return 1;
-    TestAccountsService accountsService;
-    if (!accountsService.registerObjects())
-        return 1;
+    }
 
-    DConfigManager dConfigManager(application.get());
+    DConfigManager dConfigManager(application);
     Treeland::Treeland treeland;
 
-    // WaylandServer is created once the initial user DConfig objects are ready.
-    if (!WaylandServer::instance()) {
-        QEventLoop loop;
-        QTimer poller;
-        QObject::connect(&poller, &QTimer::timeout, &loop, [&loop] {
-            if (WaylandServer::instance())
-                loop.quit();
-        });
-        poller.start(50);
-        QTimer::singleShot(15000, &loop, &QEventLoop::quit);
-        loop.exec();
-    }
-    if (!WaylandServer::instance())
+    if (!TestEnvironment::waitForWaylandServer()) {
+        dconfigService.stop();
         return 1;
+    }
 
     CursorCenterTest test;
     const int result = QTest::qExec(&test, argc, argv);

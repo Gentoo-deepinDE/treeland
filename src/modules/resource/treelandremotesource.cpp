@@ -3,12 +3,17 @@
 
 #include "treelandremotesource.h"
 
+#include "imagecapturegrab.h"
+
 #include "core/rootsurfacecontainer.h"
 #include "core/shellhandler.h"
 #include "idle/idlemanager.h"
 #include "modules/shortcut/shortcutcontroller.h"
 #include "output/output.h"
 #include "core/waylandserver.h"
+#include "greeter/sessionmodel.h"
+#include "greeter/greeterproxy.h"
+#include "lockscreen/lockscreenmanager.h"
 #include "surface/surfacecontainer.h"
 #include "surface/surfacewrapper.h"
 #include "workspace/workspace.h"
@@ -17,18 +22,27 @@
 #include <wcursor.h>
 #include <winputdevice.h>
 #include <woutput.h>
+#include <woutputlayer.h>
 #include <wsurface.h>
 #include <wsurfaceitem.h>
+#include <wbufferrenderer.h>
+#include <woutputviewport.h>
+#include <wbufferdumper.h>
+#include <woutputhelper.h>
 #include <woutputrenderwindow.h>
 #include <wseat.h>
 #include <wserver.h>
 #include <wsocket.h>
 #include <wtextureproviderprovider.h>
+#include <wsgtextureprovider.h>
 
 #include <wlr_all.h>
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon.h>
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <utility>
 
 #include <sys/socket.h>
@@ -46,11 +60,15 @@
 #include <QMetaEnum>
 #include <QQuickItem>
 #include <QQuickItemGrabResult>
+#include <QLoggingCategory>
 #include <QRemoteObjectHost>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include "treelanddebugsocket.h"
 #include "common/treelandlogging.h"
@@ -63,6 +81,113 @@ namespace {
 // A requested no-auth window closes when it went this long without a single
 // call, and every call pushes it out again.
 constexpr int NoAuthIdleTimeout = 30 * 60 * 1000;
+
+// The Qt logging rules treeland-debug applied to this process (empty: the
+// compositor's startup rules). The rules are process-wide, so the record of
+// them is too: it has to outlive the source, which remoteDebug recreates.
+QString g_logRules;
+
+// Qt parses a rule set one rule per line and silently drops a line it cannot
+// read (QLoggingSettingsParser only warns), so the input is checked here: the
+// caller has to learn that nothing was applied. The grammar is the documented
+// one: `category[.type]=true|false`, '#' comments and blank lines ignored, the
+// type being one of debug/info/warning/critical or absent.
+bool loggingRulesAreAcceptable(const QString &rules)
+{
+    const QStringList lines = rules.split(QLatin1Char('\n'));
+    for (const QString &raw : lines) {
+        const QString line = raw.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+            continue;
+        const qsizetype equal = line.indexOf(QLatin1Char('='));
+        if (equal <= 0)
+            return false;
+        const QString name = line.left(equal).trimmed();
+        const QString value = line.mid(equal + 1).trimmed();
+        if (name.isEmpty() || name.startsWith(QLatin1Char('.'))
+            || name.endsWith(QLatin1Char('.')))
+            return false;
+        if (value != u"true" && value != u"false")
+            return false;
+    }
+    return true;
+}
+
+bool applyLogRules(QString rules)
+{
+    rules.replace(QLatin1Char(';'), QLatin1Char('\n'));
+    rules = rules.trimmed();
+    if (!loggingRulesAreAcceptable(rules))
+        return false;
+    QLoggingCategory::setFilterRules(rules);
+    g_logRules = rules;
+    return true;
+}
+
+QStringList logRuleLines(const QString &rules)
+{
+    QStringList lines;
+    const auto parts = rules.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const QString line = part.trimmed();
+        if (!line.isEmpty() && !line.startsWith(QLatin1Char('#')))
+            lines.append(line);
+    }
+    return lines;
+}
+
+QString logRuleCategory(const QString &rule)
+{
+    const QString name = rule.section(QLatin1Char('='), 0, 0).trimmed();
+    const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
+    const QString tail = dot > 0 ? name.mid(dot + 1) : QString();
+    if (tail == QLatin1String("debug") || tail == QLatin1String("info")
+        || tail == QLatin1String("warning") || tail == QLatin1String("critical")) {
+        return name.left(dot);
+    }
+    return name;
+}
+
+QString logStreamRulesForCategory(const QString &category)
+{
+    if (category.trimmed().isEmpty())
+        return {};
+    const QString name = category.trimmed();
+    QStringList categories{name};
+    // The stream forwards the category's subtree too, both in the server
+    // filter and in the temporary Qt logging rules. Qt matches rules exactly,
+    // so a descendant needs its own wildcard rule.
+    if (!name.contains(QLatin1Char('*')))
+        categories.append(name + QStringLiteral(".*"));
+
+    QStringList lines;
+    static constexpr const char *types[] = {"debug", "info", "warning", "critical"};
+    for (const QString &cat : std::as_const(categories)) {
+        for (const char *type : types) {
+            lines.append(QStringLiteral("%1.%2=true")
+                             .arg(cat, QLatin1String(type)));
+        }
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
+QString mergeLogRules(const QString &current, const QString &added)
+{
+    const QStringList addedLines = logRuleLines(added);
+    QStringList touched;
+    for (const QString &line : addedLines) {
+        const QString category = logRuleCategory(line);
+        if (!category.isEmpty() && !touched.contains(category))
+            touched.append(category);
+    }
+    QStringList merged;
+    for (const QString &line : logRuleLines(current)) {
+        if (!touched.contains(logRuleCategory(line)))
+            merged.append(line);
+    }
+    merged += addedLines;
+    return merged.join(QLatin1Char('\n'));
+}
 
 QString executableForPid(int pid)
 {
@@ -121,6 +246,36 @@ QByteArray encodeImage(const QImage &image)
         return {};
     return bytes;
 }
+QJsonArray regionRects(const QRegion &region)
+{
+    QJsonArray result;
+    for (const QRect &rect : region)
+        result.append(QJsonArray{rect.x(), rect.y(), rect.width(), rect.height()});
+    return result;
+}
+
+// A disabled or invalidated output may have no completed buffer. The future
+// then carries an exception; never let it escape into the Qt event loop.
+void captureTexture(TreelandRemoteSource *source, WTextureProviderProvider *provider)
+{
+    if (!provider->outputRenderWindow()) {
+        Q_EMIT source->captureResult({});
+        return;
+    }
+    auto *watcher = new QFutureWatcher<QImage>(source);
+    auto *capturer = new WTextureCapturer(provider, watcher);
+    if (auto *owner = dynamic_cast<QObject *>(provider)) {
+        QObject::connect(owner, &QObject::destroyed, capturer, [capturer] {
+            // Detach the pending renderEnd callback before the provider dies.
+            delete capturer;
+        });
+    }
+    QObject::connect(watcher, &QFutureWatcher<QImage>::finished, source, [source, watcher] {
+        watcher->deleteLater();
+        Q_EMIT source->captureResult(watcher->isCanceled() ? QByteArray{} : encodeImage(watcher->result()));
+    });
+    watcher->setFuture(capturer->grabToImage().onFailed([] { return QImage{}; }));
+}
 
 // Recursively searches a QQuickItem subtree for the first surface content
 // item (a WTextureProviderProvider). Used as a fallback in captureWindow when
@@ -141,12 +296,111 @@ WSurfaceItemContent *findContentInSubtree(QQuickItem *item)
 }
 
 
-// One line describing a scene item: type, objectName, geometry, visibility.
-// Shared by the tree dump and the single-item property view so an item looks
-// the same however it is reached.
-QString formatSceneItem(QQuickItem *item)
+// Ids for scene items, so a screenshot names a layer by the item it hangs on
+// instead of by a position that shifts with the tree and with z. An id is
+// allocated the first time its item is dumped, grows monotonically and is never
+// reused: an id from an older dump can only ever name the item it was printed
+// for, or nothing once that item is gone.
+class SceneItemRegistry
 {
-    QString line = QString::fromUtf8(item->metaObject()->className());
+public:
+    qint64 idFor(QQuickItem *item)
+    {
+        const auto known = m_ids.constFind(item);
+        if (known != m_ids.constEnd())
+            return *known;
+
+        const qint64 id = m_nextId++;
+        m_ids.insert(item, id);
+        m_items.insert(id, item);
+        // A recycled address must not inherit the id of the item that used to
+        // live there.
+        QObject::connect(item, &QObject::destroyed, [this, item] {
+            m_ids.remove(item);
+        });
+        return id;
+    }
+
+    QQuickItem *itemFor(qint64 id)
+    {
+        const auto found = m_items.constFind(id);
+        if (found == m_items.constEnd())
+            return nullptr;
+        if (found->isNull()) {
+            // Keep the id burnt: reusing it would make an old dump point at a
+            // different item.
+            m_items.erase(found);
+            return nullptr;
+        }
+        return *found;
+    }
+
+private:
+    QHash<QQuickItem *, qint64> m_ids;
+    QHash<qint64, QPointer<QQuickItem>> m_items;
+    qint64 m_nextId = 1;
+};
+
+SceneItemRegistry &sceneItemRegistry()
+{
+    static SceneItemRegistry registry;
+    return registry;
+}
+
+// Item -> layers, taken from the outputs' own layer lists. Going through the
+// attached objects instead would create one for every item the dump touches,
+// and only the layers an output renders are worth annotating anyway.
+QHash<QQuickItem *, QList<WOutputLayer *>> collectSceneLayers()
+{
+    QHash<QQuickItem *, QList<WOutputLayer *>> layers;
+    auto *server = WaylandServer::instance();
+    auto *root = server ? server->rootSurfaceContainer() : nullptr;
+    if (!root)
+        return layers;
+
+    for (auto *output : root->outputs()) {
+        auto *viewport = output ? output->screenViewport() : nullptr;
+        if (!viewport)
+            continue;
+        const auto viewportLayers = viewport->layers();
+        for (auto *layer : viewportLayers) {
+            auto *item = layer ? layer->parent() : nullptr;
+            if (!item)
+                continue;
+            auto &list = layers[item];
+            if (!list.contains(layer))
+                list.append(layer);
+        }
+    }
+    return layers;
+}
+
+// Layer flags as their QML names, so a dump line reads without the enum.
+QString formatLayerFlags(WOutputLayer::Flags flags)
+{
+    if (!flags)
+        return QStringLiteral("none");
+
+    QStringList names;
+    if (flags.testFlag(WOutputLayer::SizeSensitive))
+        names.append(QStringLiteral("size-sensitive"));
+    if (flags.testFlag(WOutputLayer::DontClip))
+        names.append(QStringLiteral("dont-clip"));
+    if (flags.testFlag(WOutputLayer::NoAlpha))
+        names.append(QStringLiteral("no-alpha"));
+    if (flags.testFlag(WOutputLayer::Cursor))
+        names.append(QStringLiteral("cursor"));
+    return names.join(QLatin1Char('|'));
+}
+
+// One line describing a scene item: id, type, objectName, geometry,
+// visibility, and for an item that carries output layers, what those layers
+// are. Shared by the tree dump and the single-item property view so an item
+// looks the same however it is reached.
+QString formatSceneItem(QQuickItem *item, const QHash<QQuickItem *, QList<WOutputLayer *>> &layers)
+{
+    QString line = QStringLiteral("#%1 ").arg(sceneItemRegistry().idFor(item));
+    line += QString::fromUtf8(item->metaObject()->className());
     const QString name = item->objectName();
     if (!name.isEmpty())
         line += QStringLiteral(" \"%1\"").arg(name);
@@ -162,20 +416,29 @@ QString formatSceneItem(QQuickItem *item)
                 .arg(item->isVisible() ? 1 : 0)
                 .arg(QString::number(item->z(), 'f', 1))
                 .arg(QString::number(item->opacity(), 'f', 2));
+
+    const auto itemLayers = layers.value(item);
+    for (auto *layer : itemLayers) {
+        line += QStringLiteral(" layer[z=%1 enabled=%2 flags=%3]")
+                    .arg(layer->z())
+                    .arg(layer->enabled() ? 1 : 0)
+                    .arg(formatLayerFlags(layer->flags()));
+    }
     return line;
 }
 
 // Appends one line per QQuickItem in the subtree rooted at @p item, indented
-// by depth, describing the item's type/objectName/geometry/visibility. Used
+// by depth, describing the item's id/type/objectName/geometry/visibility. Used
 // by getSceneTree() to expose the live QtQuick scene graph to treeland-debug.
-void dumpSceneTree(QQuickItem *item, int depth, QString &out)
+void dumpSceneTree(QQuickItem *item, int depth,
+                   const QHash<QQuickItem *, QList<WOutputLayer *>> &layers, QString &out)
 {
     if (!item)
         return;
-    out += QString(depth * 2, ' ') + formatSceneItem(item) + '\n';
+    out += QString(depth * 2, ' ') + formatSceneItem(item, layers) + '\n';
     const auto children = item->childItems();
     for (auto *child : children)
-        dumpSceneTree(child, depth + 1, out);
+        dumpSceneTree(child, depth + 1, layers, out);
 }
 
 // Resolves the item selector of getSceneTree(). A selector made only of
@@ -259,20 +522,31 @@ int qtKeyToEvdev(int qtKey, wlr_keyboard *keyboard)
     // QXkbCommon::keysymToQtKey (the same table used by XWayland), so we never
     // need a hand-maintained Qt::Key name -> keysym alias table.
     xkb_keymap *keymap = xkb_state_get_keymap(keyboard->xkb_state);
-    const xkb_keycode_t min_kc = xkb_keymap_min_keycode(keymap);
+    constexpr xkb_keycode_t evdevOffset = 8;
+    const xkb_keycode_t min_kc = std::max(xkb_keymap_min_keycode(keymap), evdevOffset + 1);
     const xkb_keycode_t max_kc = xkb_keymap_max_keycode(keymap);
     for (xkb_keycode_t kc = min_kc; kc <= max_kc; ++kc) {
         const xkb_keysym_t *syms = nullptr;
         const int count = xkb_keymap_key_get_syms_by_level(keymap, kc, 0, 0, &syms);
         for (int i = 0; i < count; ++i) {
             if (QXkbCommon::keysymToQtKey(syms[i], Qt::NoModifier, keyboard->xkb_state, kc) == qtKey)
-                return kc;
+                return kc - evdevOffset;
         }
     }
     return 0;
 }
 
 } // namespace
+
+// Process-global log-stream state: qInstallMessageHandler is process-wide, so
+// the active source, category filter, owner token and previous handler are
+// tracked here under s_logStreamMutex. The message handler can run on any
+// thread; it queues delivery onto the source's thread.
+QMutex TreelandRemoteSource::s_logStreamMutex;
+QtMessageHandler TreelandRemoteSource::s_previousMessageHandler = nullptr;
+QString TreelandRemoteSource::s_logStreamFilter;
+QString TreelandRemoteSource::s_logStreamToken;
+TreelandRemoteSource *TreelandRemoteSource::s_logStreamSource = nullptr;
 
 TreelandRemoteSource::TreelandRemoteSource(QObject *parent)
     : WindowTreeRemoteSource(parent)
@@ -339,11 +613,25 @@ TreelandRemoteSource::TreelandRemoteSource(QObject *parent)
 #endif
 
     m_published = true;
+
+    if (auto *root = WaylandServer::instance()->rootSurfaceContainer()) {
+        if (auto *model = root->outputModel()) {
+            connect(model, &QAbstractItemModel::rowsInserted,
+                    this, &TreelandRemoteSource::syncCommitTracker);
+            connect(model, &QAbstractItemModel::rowsRemoved,
+                    this, &TreelandRemoteSource::syncCommitTracker);
+            connect(model, &QAbstractItemModel::modelReset,
+                    this, &TreelandRemoteSource::syncCommitTracker);
+        }
+    }
+    syncCommitTracker();
 }
 
 TreelandRemoteSource::~TreelandRemoteSource()
 {
+    endLogStream(false);
     stopEventCapture();
+    clearDamageRecording();
     // The window may still be open (remoteDebug turned off, or shutdown): seal it
     // now instead of leaving it to the timer.  No rebinding here -- the host is
     // destroyed below, which drops every peer anyway.
@@ -864,6 +1152,197 @@ QList<ShortcutInfo> TreelandRemoteSource::getShortcuts()
     return result;
 }
 
+QString TreelandRemoteSource::getLogRules()
+{
+    noteActivity();
+    return g_logRules;
+}
+
+QString TreelandRemoteSource::getStartupLogRules()
+{
+    noteActivity();
+    // Treeland adds no rules of its own, so the state it starts in is what Qt
+    // reads from the environment. Only QT_LOGGING_RULES is reported: Qt also
+    // loads the file QT_LOGGING_CONF names and a qtlogging.ini from its data
+    // paths, which are not rule sets and are deliberately not echoed back here.
+    return qEnvironmentVariable("QT_LOGGING_RULES");
+}
+
+bool TreelandRemoteSource::setLogRules(QString rules)
+{
+    noteActivity();
+    // ';' separates rules on the environment-variable path, where Qt rewrites it
+    // to a newline before parsing; accept the same spelling here so a rule list
+    // copied from QT_LOGGING_RULES works, instead of making the caller know that
+    // setFilterRules() itself is line-based.
+    if (!applyLogRules(rules)) {
+        qCWarning(lcTlDebug) << "Rejected logging rules" << rules;
+        return false;
+    }
+    qCInfo(lcTlDebug) << "Compositor logging rules set to"
+                      << (g_logRules.isEmpty() ? QStringLiteral("(startup rules)") : g_logRules);
+    return true;
+}
+
+void TreelandRemoteSource::logStreamMessageHandler(QtMsgType type,
+                                                   const QMessageLogContext &context,
+                                                   const QString &msg)
+{
+    QtMessageHandler previous = nullptr;
+    {
+        QMutexLocker locker(&s_logStreamMutex);
+        previous = s_previousMessageHandler;
+    }
+    // Chain to the previous handler (DTK's journal/console appender) so
+    // existing log output is unaffected.
+    if (previous)
+        previous(type, context, msg);
+
+    const QString category = QString::fromLatin1(context.category ? context.category : "");
+    const quint64 timestampMs = QDateTime::currentMSecsSinceEpoch();
+
+    int typeInt = 0;
+    switch (type) {
+    case QtDebugMsg:     typeInt = 0; break;
+    case QtInfoMsg:      typeInt = 1; break;
+    case QtWarningMsg:   typeInt = 2; break;
+    case QtCriticalMsg:  typeInt = 3; break;
+    case QtFatalMsg:     typeInt = 4; break;
+    }
+
+    // Match and queue while holding the same mutex the source uses to clear
+    // itself. invokeMethod posts only a queued event, so it neither runs the
+    // lambda here nor dereferences the source on this thread. Once the source
+    // starts destroying it clears the pointer under the mutex; queued events
+    // still posted on it are dropped by QObject's destructor.
+    QMutexLocker locker(&s_logStreamMutex);
+    TreelandRemoteSource *source = s_logStreamSource;
+    if (!source)
+        return;
+    const QString filter = s_logStreamFilter;
+    const bool match = filter.isEmpty()
+        || category == filter
+        || category.startsWith(filter + QLatin1Char('.'));
+    if (!match)
+        return;
+    const QString token = s_logStreamToken;
+    QMetaObject::invokeMethod(source, [source, token, category, typeInt, msg, timestampMs] {
+        Q_EMIT source->logMessage(token, category, typeInt, msg, timestampMs);
+    }, Qt::QueuedConnection);
+}
+
+bool TreelandRemoteSource::startLogStream(QString token, QString categoryFilter)
+{
+    noteActivity();
+    if (token.isEmpty())
+        return false;
+    if (m_logStreamActive && m_logStreamToken != token)
+        return false;
+
+    const QString streamRules = logStreamRulesForCategory(categoryFilter);
+    if (streamRules.isEmpty())
+        return false;
+
+    const QString savedRules = m_logStreamActive ? m_logStreamSavedRules : g_logRules;
+    const QString mergedRules = mergeLogRules(savedRules, streamRules);
+    if (!applyLogRules(mergedRules))
+        return false;
+
+    if (!m_logStreamActive) {
+        m_logStreamSavedRules = savedRules;
+        m_logStreamActive = true;
+    }
+    m_logStreamToken = token;
+    if (!m_logStreamIdleTimer) {
+        m_logStreamIdleTimer = new QTimer(this);
+        m_logStreamIdleTimer->setSingleShot(true);
+        connect(m_logStreamIdleTimer, &QTimer::timeout,
+                this, &TreelandRemoteSource::onLogStreamIdleTimeout);
+    }
+    m_logStreamIdleTimer->start(5000);
+
+    {
+        QMutexLocker locker(&s_logStreamMutex);
+        if (!s_logStreamSource) {
+            s_previousMessageHandler = qInstallMessageHandler(logStreamMessageHandler);
+            s_logStreamSource = this;
+        } else if (s_logStreamSource != this) {
+            // Only one published source exists at a time; keep the handler
+            // pointed at the current source if it was replaced.
+            s_logStreamSource = this;
+        }
+        s_logStreamToken = token;
+        s_logStreamFilter = categoryFilter;
+    }
+    qCInfo(lcTlDebug) << "Log stream started for category" << categoryFilter;
+    return true;
+}
+
+void TreelandRemoteSource::keepLogStreamAlive(QString token)
+{
+    noteActivity();
+    if (m_logStreamActive && m_logStreamToken == token && m_logStreamIdleTimer)
+        m_logStreamIdleTimer->start(5000);
+}
+
+bool TreelandRemoteSource::stopLogStream(QString token)
+{
+    noteActivity();
+    if (!m_logStreamActive)
+        return true;
+    if (m_logStreamToken != token)
+        return false;
+    endLogStream(true);
+    return true;
+}
+
+void TreelandRemoteSource::onLogStreamIdleTimeout()
+{
+    if (!m_logStreamActive)
+        return;
+    qCWarning(lcTlDebug) << "Log stream lease expired for token" << m_logStreamToken;
+    endLogStream(true);
+}
+
+void TreelandRemoteSource::endLogStream(bool notifyClient)
+{
+    if (!m_logStreamActive)
+        return;
+    const QString token = m_logStreamToken;
+    const QString savedRules = m_logStreamSavedRules;
+    m_logStreamActive = false;
+    m_logStreamToken.clear();
+    m_logStreamSavedRules.clear();
+    if (m_logStreamIdleTimer)
+        m_logStreamIdleTimer->stop();
+
+    QtMessageHandler restoreHandler = nullptr;
+    bool restoreMessageHandler = false;
+    {
+        QMutexLocker locker(&s_logStreamMutex);
+        if (s_logStreamSource == this) {
+            restoreHandler = s_previousMessageHandler;
+            s_previousMessageHandler = nullptr;
+            s_logStreamSource = nullptr;
+            s_logStreamToken.clear();
+            s_logStreamFilter.clear();
+            restoreMessageHandler = true;
+        }
+    }
+    // qInstallMessageHandler(nullptr) restores Qt's default handler, so call it
+    // even when the compositor had no previous handler installed.
+    if (restoreMessageHandler)
+        qInstallMessageHandler(restoreHandler);
+
+    // The stream owns the temporary logging rules: restore the rules that
+    // were in effect when it started, even if the client vanished.
+    if (!applyLogRules(savedRules))
+        qCWarning(lcTlDebug) << "Failed to restore logging rules" << savedRules;
+    qCInfo(lcTlDebug) << "Log stream stopped";
+    if (notifyClient)
+        Q_EMIT logStreamStopped(token);
+}
+
 QList<ClientInfo> TreelandRemoteSource::getClients()
 {
     noteActivity();
@@ -1097,10 +1576,45 @@ bool TreelandRemoteSource::sendPointerButton(int button, bool pressed)
     auto *seat = WaylandServer::instance()->seat();
     if (!seat || !seat->handle())
         return false;
+
+    // wlr_seat_pointer_notify_button() goes to the seat's current pointer
+    // focus. A synthetic motion only reaches the compositor scene's hover
+    // path (WSurfaceItem::sendEvent), which is what updates that focus, so
+    // re-synthesize the motion at the current cursor position first: a click
+    // then lands on the surface under the injected position instead of
+    // whatever surface the last real input focused. Use the low-level WSeat
+    // overload (not WaylandServer::setCursorPosition) so an in-progress
+    // interactive move/resize is not cancelled.
+    if (auto *cursor = seat->cursor())
+        seat->setCursorPosition(cursor->position());
+
     wlr_seat_pointer_notify_button(seat->handle(), QDateTime::currentMSecsSinceEpoch(),
                                    static_cast<uint32_t>(button),
                                    pressed ? WL_POINTER_BUTTON_STATE_PRESSED
                                            : WL_POINTER_BUTTON_STATE_RELEASED);
+    wlr_seat_pointer_notify_frame(seat->handle());
+    return true;
+}
+
+bool TreelandRemoteSource::sendPointerScroll(int steps)
+{
+    noteActivity();
+    auto *seat = WaylandServer::instance()->seat();
+    constexpr int distancePerStep = 10;
+    const int maxSteps = wl_fixed_to_int(std::numeric_limits<wl_fixed_t>::max()) / distancePerStep;
+    if (!seat || !seat->handle() || steps < -maxSteps || steps > maxSteps)
+        return false;
+    if (steps == 0)
+        return true;
+    if (!seat->pointerFocusSurface())
+        return false;
+
+    const auto timestamp = QDateTime::currentMSecsSinceEpoch();
+    wlr_seat_pointer_notify_axis(seat->handle(), timestamp, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                 -steps * distancePerStep,
+                                 -steps * WLR_POINTER_AXIS_DISCRETE_STEP,
+                                 WL_POINTER_AXIS_SOURCE_WHEEL,
+                                 WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
     wlr_seat_pointer_notify_frame(seat->handle());
     return true;
 }
@@ -1111,30 +1625,305 @@ bool TreelandRemoteSource::sendKey(int qtKey, bool pressed)
     auto *seat = WaylandServer::instance()->seat();
     if (!seat || !seat->handle())
         return false;
-    // Make sure the seat has a keyboard bound so the key event is delivered.
-    wlr_keyboard *keyboard = nullptr;
-    if (auto *kbdDevice = seat->keyboardGroupKeyboard()) {
-        if (kbdDevice->handle()
-            && kbdDevice->handle()->type == WLR_INPUT_DEVICE_KEYBOARD) {
-            keyboard = wlr_keyboard_from_input_device(kbdDevice->handle());
-            if (keyboard)
-                wlr_seat_set_keyboard(seat->handle(), keyboard);
-        }
-    }
-    // Convert the portable Qt::Key value to a Linux evdev keycode using the
-    // keyboard's current xkb keymap. The client sends Qt::Key values (resolved
-    // from names like "Escape" via QMetaEnum); the evdev conversion lives here
-    // on the server side where wlr_seat expects evdev codes.
+    auto *device = seat->keyboardGroupKeyboard();
+    if (!device || !device->handle() || device->handle()->type != WLR_INPUT_DEVICE_KEYBOARD)
+        return false;
+
+    auto *keyboard = wlr_keyboard_from_input_device(device->handle());
     const int evdevCode = qtKeyToEvdev(qtKey, keyboard);
     if (evdevCode == 0)
         return false;
-    wlr_seat_keyboard_notify_key(seat->handle(), QDateTime::currentMSecsSinceEpoch(),
-                                 static_cast<uint32_t>(evdevCode),
-                                 pressed ? 1u : 0u);
+    wlr_keyboard_key_event event{
+        .time_msec = static_cast<uint32_t>(QDateTime::currentMSecsSinceEpoch()),
+        .keycode = static_cast<uint32_t>(evdevCode),
+        .update_state = true,
+        .state = pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED,
+    };
+    wlr_keyboard_notify_key(keyboard, &event);
     return true;
 }
 
-void TreelandRemoteSource::captureOutput(QString outputName)
+// Locked reference to a wlr_buffer. The shared_ptr lets snapshots be copied
+// while keeping the buffer alive for as long as a screenshot needs it.
+using LockedBuffer = std::shared_ptr<wlr_buffer>;
+static LockedBuffer lockBuffer(wlr_buffer *buffer)
+{
+    if (!buffer)
+        return {};
+    wlr_buffer *locked = wlr_buffer_lock(buffer);
+    if (!locked)
+        return {};
+    return LockedBuffer(locked, [](wlr_buffer *b) { wlr_buffer_unlock(b); });
+}
+
+// Provides a WTextureProviderProvider view of one locked buffer, so callers
+// can keep using WTextureCapturer with its normal provider contract.
+class SnapshotTextureProvider : public QObject, public WTextureProviderProvider
+{
+public:
+    SnapshotTextureProvider(WOutputRenderWindow *window, LockedBuffer buffer,
+                            QObject *parent = nullptr)
+        : QObject(parent)
+        , m_buffer(std::move(buffer))
+        , m_provider(std::make_unique<WSGTextureProvider>(window))
+        , m_window(window)
+    {
+        m_provider->setBuffer(m_buffer.get());
+    }
+
+    WOutputRenderWindow *outputRenderWindow() const override { return m_window; }
+    WSGTextureProvider *wTextureProvider() const override { return m_provider.get(); }
+
+private:
+    LockedBuffer m_buffer;
+    std::unique_ptr<WSGTextureProvider> m_provider;
+    WOutputRenderWindow *m_window = nullptr;
+};
+
+// Remembers, per output, what the last successful commit put on screen: the
+// buffer that reached the screen and each layer's own buffer as that frame
+// rendered it. A screenshot then reads exactly what was shown instead of
+// re-rendering the scene, and a layer that sits on a hardware plane is
+// available too. Buffers are retained with their own reference, so a later
+// uncommitted render or a destroyed renderer cannot change or invalidate the
+// snapshot.
+class OutputCommitTracker : public QObject
+{
+public:
+    explicit OutputCommitTracker(QObject *parent)
+        : QObject(parent)
+    {
+    }
+
+    // Register an after-commit callback on the output's helper so the tracker
+    // is updated on every committed frame. scheduleCommitJob is one-shot, so
+    // the callback re-registers itself for the next frame.
+    void registerOutput(WOutputViewport *viewport, WOutputRenderWindow *window)
+    {
+        if (!viewport || !window)
+            return;
+        auto *helper = window->getOutputHelper(viewport);
+        if (!helper)
+            return;
+
+        for (int i = m_entries.size() - 1; i >= 0; --i) {
+            const auto &entry = m_entries.at(i);
+            if (entry.viewport == viewport && entry.window == window) {
+                if (entry.helper == helper)
+                    return;
+                // The output helper was rebuilt: drop the old registration and
+                // register the fresh helper below.
+                m_entries.removeAt(i);
+            }
+        }
+
+        Entry entry;
+        entry.viewport = viewport;
+        entry.window = window;
+        entry.helper = helper;
+        m_entries.append(entry);
+
+        scheduleNext(entry);
+    }
+
+    // Keep only registrations for outputs that still exist on the current
+    // render window.
+    void pruneTo(const QList<WOutputViewport *> &viewports,
+                 WOutputRenderWindow *currentWindow)
+    {
+        for (int i = m_entries.size() - 1; i >= 0; --i) {
+            const auto &entry = m_entries.at(i);
+            if (!entry.viewport || !entry.window || !entry.helper
+                || entry.window != currentWindow
+                || !viewports.contains(entry.viewport.data())) {
+                m_entries.removeAt(i);
+            }
+        }
+        for (int i = m_contents.size() - 1; i >= 0; --i) {
+            if (!m_contents.at(i).first || !viewports.contains(m_contents.at(i).first.data()))
+                m_contents.removeAt(i);
+        }
+    }
+
+    void clear()
+    {
+        m_contents.clear();
+    }
+
+    bool hasOutput(WOutputViewport *output) { return indexOf(output) >= 0; }
+
+    LockedBuffer committedBuffer(WOutputViewport *output) const
+    {
+        const int index = indexOf(output);
+        return index < 0 ? LockedBuffer{} : m_contents.at(index).second.buffer;
+    }
+
+    LockedBuffer layerBuffer(WOutputViewport *output, WOutputLayer *layer) const
+    {
+        const int index = indexOf(output);
+        if (index < 0)
+            return {};
+        const auto &layers = m_contents.at(index).second.layers;
+        for (const auto &entry : layers) {
+            if (entry.layer == layer)
+                return entry.buffer;
+        }
+        return {};
+    }
+
+private:
+    struct LayerBuffer
+    {
+        QPointer<WOutputLayer> layer;
+        LockedBuffer buffer;
+    };
+
+    struct OutputContent
+    {
+        LockedBuffer buffer;
+        QList<LayerBuffer> layers;
+    };
+
+    struct Entry {
+        QPointer<WOutputViewport> viewport;
+        QPointer<WOutputRenderWindow> window;
+        QPointer<WOutputHelper> helper;
+    };
+
+    void scheduleNext(const Entry &entry)
+    {
+        auto *helper = entry.helper.data();
+        if (!helper)
+            return;
+
+        QPointer<OutputCommitTracker> self(this);
+        QPointer<WOutputViewport> viewport = entry.viewport;
+        helper->scheduleCommitJob(
+            [self, viewport, helper](bool success, WOutputHelper::ExtraState,
+                                     const wlr_output_state *totalState) {
+                if (self && viewport)
+                    self->handleCommit(viewport, helper, success, totalState);
+            },
+            WOutputHelper::AfterCommitStage);
+    }
+
+    void handleCommit(WOutputViewport *viewport, WOutputHelper *helper, bool success,
+                      const wlr_output_state *totalState)
+    {
+        if (!isCurrent(viewport, helper))
+            return;
+
+        // Re-register for the next frame: scheduleCommitJob is one-shot. Do
+        // this before any early return so a failed commit or a state-only
+        // commit does not permanently stop the tracker.
+        reschedule(viewport);
+
+        if (!success)
+            return;
+
+        if (!totalState || !(totalState->committed & WLR_OUTPUT_STATE_BUFFER)
+            || !totalState->buffer) {
+            return;
+        }
+
+        auto &content = contentFor(viewport);
+        content.buffer = lockBuffer(totalState->buffer);
+        content.layers.clear();
+        for (size_t i = 0; totalState->layers && i < totalState->layers_len; ++i) {
+            const auto &layerState = totalState->layers[i];
+            if (!layerState.layer || !layerState.buffer)
+                continue;
+            auto *layer = static_cast<WOutputLayer *>(layerState.layer->data);
+            if (!layer)
+                continue;
+            auto layerBuffer = lockBuffer(layerState.buffer);
+            if (!layerBuffer)
+                continue;
+            content.layers.append({ layer, std::move(layerBuffer) });
+        }
+    }
+
+    bool isCurrent(WOutputViewport *viewport, WOutputHelper *helper) const
+    {
+        for (const auto &entry : m_entries) {
+            if (entry.viewport == viewport && entry.helper == helper)
+                return true;
+        }
+        return false;
+    }
+
+    void reschedule(WOutputViewport *viewport)
+    {
+        for (const auto &entry : m_entries) {
+            if (entry.viewport == viewport) {
+                scheduleNext(entry);
+                return;
+            }
+        }
+    }
+
+    int indexOf(WOutputViewport *output) const
+    {
+        for (int i = 0; i < m_contents.size(); ++i) {
+            if (m_contents.at(i).first == output)
+                return i;
+        }
+        return -1;
+    }
+
+    OutputContent &contentFor(WOutputViewport *output)
+    {
+        int index = indexOf(output);
+        if (index < 0) {
+            m_contents.append({output, OutputContent{}});
+            index = m_contents.size() - 1;
+        }
+        return m_contents[index].second;
+    }
+
+    QList<Entry> m_entries;
+    QList<QPair<QPointer<WOutputViewport>, OutputContent>> m_contents;
+};
+
+static void forceOutputFrame(WOutputRenderWindow *window, WOutputViewport *viewport)
+{
+    // Explicit render draws and commits a frame. Mark full damage so the
+    // captured buffer is completely refreshed instead of depending on the
+    // previous frame's contents and buffer-age damage.
+    if (auto *renderer = viewport->bufferRenderer())
+        renderer->markFullDamage();
+    window->render(viewport, true);
+}
+
+void TreelandRemoteSource::syncCommitTracker()
+{
+    auto *server = WaylandServer::instance();
+    auto *root = server ? server->rootSurfaceContainer() : nullptr;
+    auto *renderWindow = server ? server->window() : nullptr;
+    if (!root || !renderWindow)
+        return;
+
+    auto *tracker = static_cast<OutputCommitTracker *>(m_commitTracker);
+    if (!tracker) {
+        tracker = new OutputCommitTracker(this);
+        m_commitTracker = tracker;
+    }
+    if (m_commitWindow != renderWindow) {
+        tracker->clear();
+        m_commitWindow = renderWindow;
+    }
+
+    QList<WOutputViewport *> viewports;
+    for (auto *output : root->outputs()) {
+        if (output && output->screenViewport())
+            viewports.append(output->screenViewport());
+    }
+    tracker->pruneTo(viewports, renderWindow);
+    for (auto *viewport : viewports)
+        tracker->registerOutput(viewport, renderWindow);
+}
+
+void TreelandRemoteSource::captureOutput(QString outputName, qint64 layerItemId, bool compose)
 {
     noteActivity();
     auto *root = WaylandServer::instance()->rootSurfaceContainer();
@@ -1172,13 +1961,82 @@ void TreelandRemoteSource::captureOutput(QString outputName)
         return;
     }
 
+    auto *renderWindow = WaylandServer::instance()->window();
+    if (!renderWindow) {
+        Q_EMIT captureResult({});
+        return;
+    }
+
+    // The tracker follows the window and its outputs for the lifetime of the
+    // source; sync once more for outputs that appeared after the last call.
+    syncCommitTracker();
+    auto *tracker = static_cast<OutputCommitTracker *>(m_commitTracker);
+    if (!tracker) {
+        Q_EMIT captureResult({});
+        return;
+    }
+
+    WOutputLayer *layer = nullptr;
+    if (layerItemId > 0) {
+        // The scene item names the layer: it is the layer attached to that item
+        // and rendered by this output.
+        auto *item = sceneItemRegistry().itemFor(layerItemId);
+        const auto layers = viewport->layers();
+        for (auto *candidate : layers) {
+            if (item && candidate && candidate->parent() == item) {
+                layer = candidate;
+                break;
+            }
+        }
+        if (!layer) {
+            qCWarning(lcTlDebug) << "captureOutput: scene item is not a layer of this output:"
+                                 << layerItemId;
+            Q_EMIT captureResult({});
+            return;
+        }
+    }
+
+    if (compose) {
+        // Force every enabled layer into the primary buffer for one frame.
+        // disableHardwareLayers explicitly preserves forced layers, so clear
+        // their force flag for this render and restore it immediately after.
+        QList<QPointer<WOutputLayer>> forcedLayers;
+        for (auto *layer : viewport->layers()) {
+            if (layer && layer->force()) {
+                forcedLayers.append(layer);
+                layer->setForce(false);
+            }
+        }
+        const bool disabled = viewport->disableHardwareLayers();
+        viewport->setDisableHardwareLayers(true);
+        forceOutputFrame(renderWindow, viewport);
+        viewport->setDisableHardwareLayers(disabled);
+        for (const auto &layer : forcedLayers) {
+            if (layer)
+                layer->setForce(true);
+        }
+    } else if (!tracker->hasOutput(viewport)) {
+        // Nothing has been committed since tracking started; render once so
+        // the capture has a committed buffer to read.
+        forceOutputFrame(renderWindow, viewport);
+    }
+
+    const LockedBuffer buffer = layer ? tracker->layerBuffer(viewport, layer)
+                                     : tracker->committedBuffer(viewport);
+    if (!buffer) {
+        Q_EMIT captureResult({});
+        return;
+    }
+
     // Async texture grab: start the GPU read-back and return immediately.
     // The server main thread is never blocked; the encoded PNG bytes are
     // delivered via the captureResult signal when the future completes.
-    auto *capturer = new WTextureCapturer(viewport);
+    auto *provider = new SnapshotTextureProvider(renderWindow, buffer);
+    auto *capturer = new WTextureCapturer(provider, this);
+    provider->setParent(capturer);
     auto *watcher = new QFutureWatcher<QImage>(this);
     connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, capturer]() {
-        const QByteArray bytes = encodeImage(watcher->result());
+        const QByteArray bytes = encodeImage(takeGrabImage(watcher));
         capturer->deleteLater();
         watcher->deleteLater();
         Q_EMIT captureResult(bytes);
@@ -1186,6 +2044,231 @@ void TreelandRemoteSource::captureOutput(QString outputName)
     watcher->setFuture(capturer->grabToImage());
 }
 
+bool TreelandRemoteSource::startDamageRecording(QString outputName)
+{
+    noteActivity();
+    auto *root = WaylandServer::instance()->rootSurfaceContainer();
+    if (!root || outputName.isEmpty())
+        return false;
+
+    Output *selected = nullptr;
+    for (auto *output : root->outputs()) {
+        if (output && output->screenViewport()
+            && (output->getOutputId() == outputName
+                || (output->output() && output->output()->name() == outputName))) {
+            selected = output;
+            break;
+        }
+    }
+    if (!selected)
+        return false;
+
+    clearDamageRecording();
+    m_damageRecording = true;
+    m_damageRecordingOutput = selected->output()->name();
+    m_damageRecordingCaptureClock.start();
+    m_damageRecordingLastImageCaptureMs = -1;
+    m_damageRecordingSequence = 0;
+    if (!m_damageRecordingIdleTimer) {
+        m_damageRecordingIdleTimer = new QTimer(this);
+        m_damageRecordingIdleTimer->setSingleShot(true);
+        connect(m_damageRecordingIdleTimer, &QTimer::timeout, this, [this] {
+            const bool wasRecording = m_damageRecording;
+            const QString output = m_damageRecordingOutput;
+            clearDamageRecording();
+            // Tell the recording client to leave: without this it keeps
+            // waiting for frames that will never arrive.
+            if (wasRecording)
+                Q_EMIT damageRecordingStopped(output);
+        });
+    }
+    m_damageRecordingIdleTimer->start(5000);
+
+    auto *window = WaylandServer::instance()->window();
+    m_damageRenderConnection = connect(
+        window, &WOutputRenderWindow::renderEnd, this,
+        [this, window](const QList<QPointer<WOutput>> &committedOutputs) {
+            if (!m_damageRecording)
+                return;
+            auto *root = WaylandServer::instance()->rootSurfaceContainer();
+            if (!root)
+                return;
+            for (auto *output : root->outputs()) {
+                if (!output || !output->output()
+                    || output->output()->name() != m_damageRecordingOutput)
+                    continue;
+                bool committed = false;
+                for (const auto &candidate : committedOutputs) {
+                    if (candidate == output->output()) {
+                        committed = true;
+                        break;
+                    }
+                }
+                if (!committed)
+                    return;
+
+                auto *viewport = output->screenViewport();
+                auto *bufferRenderer = viewport ? viewport->bufferRenderer() : nullptr;
+                if (!bufferRenderer)
+                    return;
+
+                const quint64 sequence = ++m_damageRecordingSequence;
+                const qint64 captureNowMs = m_damageRecordingCaptureClock.elapsed();
+                const bool captureImage = m_damageRecordingLastImageCaptureMs < 0
+                    || captureNowMs - m_damageRecordingLastImageCaptureMs >= 100;
+                if (captureImage)
+                    m_damageRecordingLastImageCaptureMs = captureNowMs;
+                QImage image;
+                const auto result = captureImage
+                    ? WBufferDumper::dumpBufferToImage(
+                        bufferRenderer->lastBuffer(), window->renderer(), image)
+                    : WBufferDumper::DumpResult::Success;
+                const QByteArray png = captureImage
+                        && result == WBufferDumper::DumpResult::Success
+                    ? encodeImage(image) : QByteArray();
+                const QSize bufferSize = bufferRenderer->lastBufferSize();
+                const QRect bufferRect(QPoint(), bufferSize);
+                const auto bufferDamageRects = [bufferRenderer, bufferRect](const WDamageRegion &damage) {
+                    WPixmanRegion bufferDamage = damage.isFull
+                        ? WPixmanRegion(bufferRect)
+                        : damage.region.mappedOuter(bufferRenderer->sceneToBufferTransform(bufferRect.size()));
+                    bufferDamage &= bufferRect;
+                    return regionRects(bufferDamage.toQRegion());
+                };
+                const auto &flush = bufferRenderer->lastFlushRegion();
+                const auto &render = bufferRenderer->lastRenderRegion();
+                const QJsonObject metadata {
+                    {QStringLiteral("output"), m_damageRecordingOutput},
+                    {QStringLiteral("sequence"), static_cast<qint64>(sequence)},
+                    {QStringLiteral("timestampMs"), QDateTime::currentMSecsSinceEpoch()},
+                    {QStringLiteral("bufferSize"), QJsonArray{bufferSize.width(), bufferSize.height()}},
+                    {QStringLiteral("damageCoordinateSpace"), QStringLiteral("bufferPixels")},
+                    {QStringLiteral("imageCaptureStatus"),
+                     !captureImage ? QStringLiteral("rateLimited")
+                         : result == WBufferDumper::DumpResult::Success
+                             ? QStringLiteral("captured") : QStringLiteral("failed")},
+                    {QStringLiteral("captureError"),
+                     captureImage && result != WBufferDumper::DumpResult::Success
+                         ? WBufferDumper::dumpResultToString(result) : QString()},
+                    {QStringLiteral("flushDamage"),
+                     QJsonObject{{QStringLiteral("full"), flush.isFull},
+                                 {QStringLiteral("rects"), bufferDamageRects(flush)}}},
+                    {QStringLiteral("renderDamage"),
+                     QJsonObject{{QStringLiteral("full"), render.isFull},
+                                 {QStringLiteral("rects"), bufferDamageRects(render)}}}
+                };
+                Q_EMIT damageFrame(m_damageRecordingOutput, sequence, png,
+                                   QJsonDocument(metadata).toJson(QJsonDocument::Compact));
+                return;
+            }
+        });
+    return true;
+}
+
+bool TreelandRemoteSource::stopDamageRecording()
+{
+    noteActivity();
+    const bool wasRecording = m_damageRecording;
+    const QString output = m_damageRecordingOutput;
+    clearDamageRecording();
+    // Tell the recording client to leave: without this it keeps waiting
+    // for frames that will never arrive.
+    if (wasRecording)
+        Q_EMIT damageRecordingStopped(output);
+    return true;
+}
+
+void TreelandRemoteSource::clearDamageRecording()
+{
+    if (m_damageRecordingIdleTimer)
+        m_damageRecordingIdleTimer->stop();
+    disconnect(m_damageRenderConnection);
+    m_damageRecording = false;
+    m_damageRecordingOutput.clear();
+    m_damageRecordingCaptureClock.invalidate();
+    m_damageRecordingLastImageCaptureMs = -1;
+}
+
+void TreelandRemoteSource::keepDamageRecordingAlive()
+{
+    noteActivity();
+    if (m_damageRecording && m_damageRecordingIdleTimer)
+        m_damageRecordingIdleTimer->start(5000);
+}
+
+bool TreelandRemoteSource::setDamageHighlight(bool enabled)
+{
+    noteActivity();
+    auto *window = WaylandServer::instance()->window();
+    if (!window)
+        return false;
+    window->setDamageVisual(enabled ? WOutputRenderWindow::DamageVisual::Highlight
+                                    : WOutputRenderWindow::DamageVisual::Off);
+    return true;
+}
+
+bool TreelandRemoteSource::setDamageHighlightColor(QColor color)
+{
+    noteActivity();
+    if (!color.isValid())
+        return false;
+    WOutputRenderWindow::setDamageHighlightColor(color);
+    return true;
+}
+
+bool TreelandRemoteSource::setDamageHighlightOutlineColor(QColor color)
+{
+    noteActivity();
+    if (!color.isValid())
+        return false;
+    WOutputRenderWindow::setDamageHighlightOutlineColor(color);
+    return true;
+}
+
+bool TreelandRemoteSource::setDamageHighlightFadeMs(int ms)
+{
+    noteActivity();
+    if (ms <= 0)
+        return false;
+    WOutputRenderWindow::setDamageHighlightFadeMs(ms);
+    return true;
+}
+
+bool TreelandRemoteSource::setDamageTrackingEnabled(bool enabled)
+{
+    noteActivity();
+    // Temporary: only the in-memory switch changes, the stored DConfig value
+    // stays untouched. The window schedules a frame so the next render uses it.
+    WOutputRenderWindow::setDamageTrackingEnabled(enabled);
+    return true;
+}
+
+bool TreelandRemoteSource::dumpBufferNodes(QString directory, qint64 windowId, QString item)
+{
+    noteActivity();
+    auto *window = WaylandServer::instance()->window();
+    if (!window || directory.isEmpty())
+        return false;
+
+    QQuickItem *root = nullptr;
+    if (windowId != 0) {
+        auto *surface = findSurfaceById(windowId);
+        if (!surface)
+            return false;
+        root = surface->surfaceItem();
+        if (!root)
+            return false;
+    }
+    if (root && !item.isEmpty()) {
+        auto *target = findSceneItem(root, item);
+        if (!target)
+            return false;
+        root = target;
+    }
+
+    window->requestBufferNodeDump(directory, root);
+    return true;
+}
 void TreelandRemoteSource::captureWindow(qint64 id)
 {
     noteActivity();
@@ -1203,16 +2286,7 @@ void TreelandRemoteSource::captureWindow(qint64 id)
         content = findContentInSubtree(surfaceItem);
 
     if (content) {
-        // Async texture grab — same pattern as captureOutput.
-        auto *capturer = new WTextureCapturer(content);
-        auto *watcher = new QFutureWatcher<QImage>(this);
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, capturer]() {
-            const QByteArray bytes = encodeImage(watcher->result());
-            capturer->deleteLater();
-            watcher->deleteLater();
-            Q_EMIT captureResult(bytes);
-        });
-        watcher->setFuture(capturer->grabToImage());
+        captureTexture(this, content);
     } else {
         // Fallback: ask QtQuick to rasterise the whole item subtree into an
         // offscreen texture. This is also async — the ready signal fires
@@ -1245,7 +2319,7 @@ QList<DebugEvent> TreelandRemoteSource::getEvents(quint64 afterSeq)
     m_eventIdleTimer->start(EventCaptureIdleMs);
 
     QList<DebugEvent> result;
-    for (const auto &e : m_events) {
+    for (const auto &e : std::as_const(m_events)) {
         if (e.seq() > afterSeq)
             result.append(e);
     }
@@ -1287,13 +2361,16 @@ QString TreelandRemoteSource::getSceneTree(qint64 id, QString item)
         if (!root)
             return QStringLiteral("Render window has no content item.\n");
     }
+    // Gathered once: the ids and the layer annotations of one dump then
+    // describe the same frame of the tree.
+    const auto layers = collectSceneLayers();
     if (!item.isEmpty()) {
         QQuickItem *target = findSceneItem(root, item);
         if (!target) {
             return id != 0 ? QStringLiteral("No item '%1' in window %2.\n").arg(item).arg(id)
                            : QStringLiteral("No item '%1' in the scene.\n").arg(item);
         }
-        QString props = formatSceneItem(target) + '\n';
+        QString props = formatSceneItem(target, layers) + '\n';
         const QMetaObject *meta = target->metaObject();
         for (int i = 0; i < meta->propertyCount(); ++i) {
             const QMetaProperty property = meta->property(i);
@@ -1312,10 +2389,42 @@ QString TreelandRemoteSource::getSceneTree(qint64 id, QString item)
         return props;
     }
     QString out;
-    dumpSceneTree(root, 0, out);
+    dumpSceneTree(root, 0, layers, out);
     if (out.isEmpty())
         return QStringLiteral("(empty scene)\n");
     return out;
+}
+
+bool TreelandRemoteSource::requestLogin(QString user, QString password)
+{
+    noteActivity();
+    auto *server = WaylandServer::instance();
+    auto *lockScreen = server ? server->lockScreenManager() : nullptr;
+    auto *greeter = lockScreen ? lockScreen->greeterProxy() : nullptr;
+    auto *sessions = server ? server->sessionModel() : nullptr;
+    if (user.isEmpty() || !greeter || !sessions || !greeter->isConnected()
+        || greeter->authPending()) {
+        return false;
+    }
+
+    const int sessionIndex = sessions->currentIndex();
+    if (sessionIndex < 0 || sessionIndex >= sessions->rowCount())
+        return false;
+
+    greeter->login(user, password, sessionIndex);
+    return greeter->authPending();
+}
+
+bool TreelandRemoteSource::requestUnlock()
+{
+    noteActivity();
+    auto *server = WaylandServer::instance();
+    auto *lockScreen = server ? server->lockScreenManager() : nullptr;
+    auto *greeter = lockScreen ? lockScreen->greeterProxy() : nullptr;
+    if (!greeter || !greeter->isLocked())
+        return false;
+
+    return greeter->unlockWithoutAuthentication();
 }
 
 void TreelandRemoteSource::startEventCapture()

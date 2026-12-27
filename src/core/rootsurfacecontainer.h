@@ -93,15 +93,15 @@ public:
 
     Output *cursorOutput() const;
     Output *outputAt(const QPointF &pos) const;
+    Output *outputForAnchor(const QPointF &globalAnchor) const;
+    Output *outputForPopup(SurfaceWrapper *surface) const;
     void updateEdgeTilePreview(SurfaceWrapper::TileMode mode, Output *out, WSeat *seat = nullptr);
     Output *primaryOutput() const;
-    void setPrimaryOutput(Output *newPrimaryOutput, bool updateDconfig = false);
-    // Moves the primary output off `output` when it is the current primary.
-    // Must run before the per-output surface containers of `output` are torn down.
-    void movePrimaryOutputAwayFrom(const Output *output);
+    void setPrimaryOutput(Output *output);
     const QList<Output *> &outputs() const;
 
     void addOutput(Output *output) override;
+    void addOutput(Output *output, bool addToLayout);
     void removeOutput(Output *output) override;
 
     // TODO(Lyn): These global move/resize interfaces should eventually be moved into the Seat
@@ -111,8 +111,18 @@ public:
     void endMoveResize();
     SurfaceWrapper *moveResizeSurface() const;
     bool isInMoveResize() const;
+    bool isSurfaceInMoveResize(const SurfaceWrapper *surface) const;
+
+    QList<SurfaceWrapper *> surfacesAbove(SurfaceWrapper *surface) const;
+    bool isSlideEffectRunning() const;
+    void onActiveSurfaceChanged(SurfaceWrapper *surface,
+                                const QList<SurfaceWrapper *> &coveringAbove = {});
+    void refreshWindowAvoidance();
+    QRectF avoidOtherWindows(SeatSurfaceManager *container, const QRectF &proposed);
+    void finishWindowAvoidance(SeatSurfaceManager *container, bool restore);
 
     OutputListModel *outputModel() const;
+    bool isActiveLayoutOutput(const Output *output) const;
     void moveSurfacesToOutput(const QList<SurfaceWrapper *> &surfaces,
                               Output *targetOutput,
                               Output *sourceOutput = nullptr);
@@ -138,9 +148,7 @@ private:
     bool filterSurfaceGeometryChanged(SurfaceWrapper *surface,
                                       QRectF &newGeometry,
                                       const QRectF &oldGeometry) override;
-    bool filterSurfaceStateChange(SurfaceWrapper *surface,
-                                  [[maybe_unused]] SurfaceWrapper::State newState,
-                                  [[maybe_unused]] SurfaceWrapper::State oldState) override;
+    void endInteractiveMoveResize(SurfaceWrapper *surface) override;
 
     void ensureCursorVisible();
     // wlr_cursor starts at (100,100), so the initial cursor is not centered.
@@ -149,11 +157,12 @@ private:
     void updateCursorOutput();
     // `reason` names the trigger and is reported by treeland-debug: GeometryChanged
     // and AddOutput are the shapes that empty the list, EnabledChanged is the one
-    // that refills it.
+    // that refills it (it is triggered by Output::activeChanged; the label keeps
+    // its historical name because it is part of the debug output).
     void updateSurfaceOutputs(SurfaceWrapper *surface, SurfaceWrapper::OutputsUpdateReason reason);
-    // Recomputes the outputs of every window after an output became enabled: a
+    // Recomputes the outputs of every window after an output joined the desktop: a
     // surface that left all outputs would otherwise never be re-entered.
-    void onOutputEnabledChanged();
+    void onOutputActiveChanged();
     QQuickItem *ensureEdgeTilePreview();
     void onSeatAdded(WSeat *seat);
     void onSeatRemoved(WSeat *seat);
@@ -170,6 +179,27 @@ private:
     bool m_cursorPlaced = false;
     WSurfaceItem *m_dragSurfaceItem = nullptr;
     QPointer<QQuickItem> m_edgeTilePreview;
+
+    struct AvoidanceEntry {
+        QPointer<SurfaceWrapper> surface;
+        QRectF originalGeometry;
+        QRectF targetGeometry;
+    };
+    SeatSurfaceManager *avoidanceContainer() const;
+    void clearCollisionEntries(bool restore, SeatSurfaceManager *container);
+    void applyRaisedWindowEffects(SurfaceWrapper *active,
+                                  const QList<SurfaceWrapper *> &coveringAbove);
+    QRectF updateWindowAvoidance(SurfaceWrapper *active, const QRectF &proposed,
+                                 bool clampActive, SeatSurfaceManager *container);
+
+    // Collision push (drag/resize) tracking only. Stacked avoidance and slide
+    // effects are one-shot moves that leave windows at their new positions.
+    QPointer<SurfaceWrapper> m_collisionActive;
+    QList<AvoidanceEntry> m_collisionEntries;
+
+    QPointer<SurfaceWrapper> m_lastRaiseEffectSurface;
+    QList<QPointer<SurfaceWrapper>> m_lastRaiseEffectCovering;
+    qint64 m_lastRaiseEffectTime = 0;
 
     // Per-seat state management
     QMap<WSeat*, SeatSurfaceManager*> m_seatContainers;

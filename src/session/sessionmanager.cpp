@@ -256,13 +256,16 @@ void SessionManager::removeSession(std::shared_ptr<Session> session)
 
     session->beginShutdown();
     if (m_activeSession.lock() == session) {
+        auto *server = WaylandServer::instance();
         const auto fallback = globalSession();
-        if (fallback && fallback != session)
+        if (fallback && fallback != session) {
             updateActiveUserSession(fallback->username(), fallback->id());
-        else
+        } else {
             m_activeSession.reset();
+            server->setApplicationFontConfig(nullptr);
+        }
         session->workspace()->clearActivedSurface();
-        WaylandServer::instance()->activateSurface(nullptr);
+        server->activateSurface(nullptr);
     }
 
     // Keep the Session registered throughout resource destruction so callbacks
@@ -456,7 +459,7 @@ std::shared_ptr<Session> SessionManager::ensureSession(const QString &id, QStrin
     session->m_prelaunch = new SessionPrelaunch(session.get(), session->m_windowConfigStore, runtime);
     auto *outputProtocol = new WOutputManagerV1;
     session->attachInterface(outputProtocol);
-    auto *channel = new SessionOutputChannel(session.get(), runtime->outputHardware(), runtime->rootContainer());
+    auto *channel = new SessionOutputChannel(session.get(), runtime->outputHardware());
     session->m_outputManager = new SessionOutputManager(DConfigManager::instance()->globalConfig(),
         [](const QString &outputId) {
             return DConfigManager::instance()->outputConfig(outputId);
@@ -588,7 +591,12 @@ void SessionManager::syncSessionScaleSettings()
 {
 #ifndef DISABLE_XWAYLAND
     for (const auto &session : std::as_const(m_sessions)) {
-        if (!session || !session->m_settingManager)
+        // Session::shutdown() quits the XSettings thread before removing
+        // XWayland; a queued apply() must not race the closing connection.
+        if (!session || session->isShuttingDown() || !session->m_settingManager)
+            continue;
+
+        if (!session->outputManager()->hasOutputs())
             continue;
 
         const qreal scale = session->outputManager()->effectiveScale();

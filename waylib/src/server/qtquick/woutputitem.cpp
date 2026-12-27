@@ -234,6 +234,14 @@ WOutputCursor::WOutputCursor(WOutputItem *parent)
 
 }
 
+WOutputCursor::~WOutputCursor()
+{
+    // The delegate binds to this object. Destroy it before QObject clears
+    // those bindings: setting its cursor to null would detach the event
+    // window shared with the other outputs of the same seat.
+    delete item.data();
+}
+
 bool WOutputCursor::visible() const
 {
     return m_visible;

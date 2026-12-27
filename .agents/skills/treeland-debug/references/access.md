@@ -42,8 +42,8 @@
 4. runtime 目录：Debug 构建只加自己的；Release 构建扫描 `/run/user/*`（root 可访问任何用户的会话 socket）
 
 Debug 构建的候选名顺序是 `-dev` 再 Release 名，因此构建类型偏好优先于后缀实例。
-`--timeout-ms` 在各候选间共享，每个候选至少留约 3 秒的探测预算；一个死 socket 只会
-拖慢而不会饿死首选实例，所以探测总耗时可达 `--timeout-ms` 加每个候选一次探测。
+`--connect-timeout-ms` 在各候选间共享，每个候选至少留约 3 秒的探测预算；一个死 socket 只会
+拖慢而不会饿死首选实例，所以探测总耗时可达 `--connect-timeout-ms` 加每个候选一次探测。
 显式给了 `--url` 或 `$TREELAND_DEBUG_SOCKET` 就只用它，不再探测其它候选。
 
 `$TREELAND_DEBUG_SOCKET` 取 socket 路径或裸名（等价 `local:<值>`），带 scheme 的值原样
@@ -58,6 +58,27 @@ polkit 策略保证开箱即用：源文件 `misc/polkit/org.deepin.dde.treeland
 
 `--no-escalate` 跳过 polkit，直接报告需要提权 —— 脚本和 CI 用这个，避免挂起等认证。
 `pkexec` 不可用时，非 root 调用者会得到一条说明如何继续的错误。
+
+### 认证弹在哪里：`--tui` / `--gui`
+
+判定只用两个信号，跟“命令从哪来”无关（不看 `$SSH_*`：tmux、`su -`、VT 登录它都盖不到）：
+
+1. 能不能打开 `/dev/tty` —— pkttyagent 实际要用的就是它。stdin 被重定向（`< /dev/null`、管道）
+   不代表没有终端，所以不用 `isatty(stdin)`。
+2. `$XDG_SESSION_TYPE`（logind 会话类型，pam_systemd 导出）：`wayland`/`x11` → 桌面 agent；
+   `tty`（VT 登录、串口）或未设置 → 终端。ssh 会话的 logind 类型本来就是 `tty`，所以
+   ssh 和 VT 登录自动归为一类。
+
+`--tui` 强制走终端，`--gui` 强制走桌面 agent，两者互斥。走终端时客户端在跑 `pkexec` 之前先
+为自身 pid 注册 `pkttyagent`（读 `--notify-fd` 的 EOF 确认注册成功）；polkit 优先选注册在
+“精确 subject”上的 agent，所以桌面会话级 agent 不会抢走这次认证。
+
+不可见就不会静默降级：`--tui` 但没有控制终端时报错提示 `--gui`；ssh 没带 `-t`（没有终端，
+弹窗只会落在没人看的桌面上）时直接报错提示 `ssh -t` 或 `--gui`。这些错误只在真正要提权时
+才抛，所以 `--no-escalate`、`help`、`listen` 在没有终端的脚本/CI 里照常工作。只有在桌面会话里开的终端
+窗口仍走桌面 agent（否则和“在 gui 上时默认走 gui”矛盾），要改就加 `--tui`。
+
+`debug on|off|status` 和 `no-auth` 触发提权时弹窗位置同样遵循这套规则。
 
 ## `no-auth`：临时放开 Release socket
 

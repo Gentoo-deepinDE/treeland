@@ -33,13 +33,14 @@ IMCandidatePanelManager::IMCandidatePanelManager(
     : QObject(parent)
     , m_shellHandler(shellHandler)
 {
+    setInputMethodHelper(inputMethodHelper);
     connect(m_shellHandler,
             &ShellHandler::surfaceWrapperAboutToRemove,
             this,
             [this](SurfaceWrapper *wrapper) {
-                m_imCandidatePanels.removeAll(wrapper);
+                if (m_imCandidatePanels.removeAll(wrapper) && m_imCandidatePanels.isEmpty())
+                    updateTextInputFocus();
             });
-    setInputMethodHelper(inputMethodHelper);
 }
 
 #ifndef DISABLE_XWAYLAND
@@ -161,99 +162,93 @@ void IMCandidatePanelManager::applyIMCandidatePanel(SurfaceWrapper *wrapper)
     connect(wrapper,
             &SurfaceWrapper::normalGeometryChanged,
             this,
-            &IMCandidatePanelManager::onIMCandidatePanelGeometryChanged);
+            &IMCandidatePanelManager::repositionCandidatePanels);
 
-    applyInitialPositionAtCursor();
+    updateTextInputFocus();
 }
 
 void IMCandidatePanelManager::setInputMethodHelper(WAYLIB_SERVER_NAMESPACE::WInputMethodHelper *helper)
 {
     if (m_inputMethodHelper == helper)
         return;
-    if (m_inputMethodFocusConnection)
-        disconnect(m_inputMethodFocusConnection);
-    m_inputMethodHelper = helper;
-    if (helper) {
-        m_inputMethodFocusConnection = connect(
-            helper,
-            &WAYLIB_SERVER_NAMESPACE::WInputMethodHelper::textInputFocusSurfaceChanged,
-            this,
-            &IMCandidatePanelManager::onTextInputFocusSurfaceChanged);
+
+    if (m_inputMethodHelper) {
+        disconnect(m_inputMethodHelper,
+                   &WAYLIB_SERVER_NAMESPACE::WInputMethodHelper::textInputCursorRectChanged,
+                   this,
+                   &IMCandidatePanelManager::updateTextInputFocus);
     }
+    m_inputMethodHelper = helper;
+    if (m_inputMethodHelper) {
+        connect(m_inputMethodHelper,
+                &WAYLIB_SERVER_NAMESPACE::WInputMethodHelper::textInputCursorRectChanged,
+                this,
+                &IMCandidatePanelManager::updateTextInputFocus);
+    }
+    updateTextInputFocus();
 }
 
-void IMCandidatePanelManager::onTextInputFocusSurfaceChanged()
+void IMCandidatePanelManager::updateTextInputFocus()
 {
-    // The panel is a normal client window, not a zwp_input_popup_surface_v2.
-    // Its position still has to follow the text-input anchor when one
-    // application moves focus between its own windows.
-    applyInitialPositionAtCursor();
-}
+    auto *focusSurface = m_inputMethodHelper && !m_imCandidatePanels.isEmpty()
+        ? m_inputMethodHelper->textInputFocusSurface() : nullptr;
+    auto *focusWrapper = focusSurface
+        ? m_shellHandler->rootSurfaceContainer()->getSurface(focusSurface) : nullptr;
+    if (focusWrapper != m_focusWrapper) {
+        if (m_focusWrapper)
+            disconnect(m_focusWrapper, &SurfaceWrapper::geometryChanged,
+                       this, &IMCandidatePanelManager::repositionCandidatePanels);
+        m_focusWrapper = focusWrapper;
+        if (focusWrapper)
+            connect(focusWrapper, &SurfaceWrapper::geometryChanged,
+                    this, &IMCandidatePanelManager::repositionCandidatePanels);
+    }
 
-void IMCandidatePanelManager::applyInitialPositionAtCursor()
-{
-    updateCandidatePanelPosition();
-}
-
-bool IMCandidatePanelManager::updateCandidatePanelPosition()
-{
-    if (!m_inputMethodHelper || m_imCandidatePanels.isEmpty())
-        return false;
-
-    auto cursorRect = m_inputMethodHelper->textInputCursorRect();
-    if (cursorRect.isEmpty())
-        return false;
-
-    auto *focusSurface = m_inputMethodHelper->textInputFocusSurface();
-    if (!focusSurface)
-        return false;
-
-    auto *rootContainer = m_shellHandler->rootSurfaceContainer();
-    auto *focusWrapper = rootContainer->getSurface(focusSurface);
-    if (!focusWrapper)
-        return false;
-
-    auto *output = focusWrapper->ownsOutput();
-    if (!output)
-        return false;
-
-    QPointF pos;
-    auto wrapperPos = focusWrapper->mapToGlobal(QPointF(0, 0));
-    auto *shellSurface = focusWrapper->shellSurface();
-    const QPointF contentOffset = shellSurface
-        ? shellSurface->getContentGeometry().topLeft() : QPointF(0, 0);
-    pos.setX(wrapperPos.x() + cursorRect.x() - contentOffset.x());
-    pos.setY(wrapperPos.y() + cursorRect.y() - contentOffset.y()
-             + cursorRect.height() + focusWrapper->titlebarGeometry().height());
-
-    arrangeIMCandidatePanels(output, pos);
-    return true;
+    repositionCandidatePanels();
 }
 
 void IMCandidatePanelManager::arrangeIMCandidatePanels(Output *output, const QPointF &basePos)
 {
-    for (auto it = m_imCandidatePanels.cbegin(); it != m_imCandidatePanels.cend();) {
-        auto *wrapper = it->data();
-        if (!wrapper) {
-            it = m_imCandidatePanels.erase(it);
+    // Moving a panel can synchronously emit normalGeometryChanged().
+    m_imCandidatePanels.removeAll(nullptr);
+    const auto panels = m_imCandidatePanels;
+    for (const auto &wrapper : panels) {
+        if (!wrapper)
             continue;
-        }
 
         auto normalGeo = wrapper->normalGeometry();
         // Wait for geometry to be valid before arranging
-        if (!normalGeo.isEmpty()) {
-            auto pos = basePos;
-            output->adjustToOutputBounds(pos, normalGeo, output->geometry());
-            wrapper->moveNormalGeometryInOutput(pos);
-        }
+        if (normalGeo.isEmpty())
+            continue;
 
-        ++it;
+        wrapper->setOwnsOutput(output);
+        if (!wrapper || wrapper->ownsOutput() != output)
+            continue;
+        auto pos = basePos;
+        output->adjustToOutputBounds(pos, normalGeo, output->geometry());
+        wrapper->moveNormalGeometryInOutput(pos);
     }
 }
 
-void IMCandidatePanelManager::onIMCandidatePanelGeometryChanged()
+void IMCandidatePanelManager::repositionCandidatePanels()
 {
-    updateCandidatePanelPosition();
+    if (m_imCandidatePanels.isEmpty() || !m_inputMethodHelper || !m_focusWrapper)
+        return;
+
+    const QRect cursorRect = m_inputMethodHelper->textInputCursorRect();
+    // A caret may have zero width.
+    if (cursorRect.height() <= 0)
+        return;
+
+    // A window can span outputs or move without another text-input commit.
+    // Select the output containing the caret before clamping the panel.
+    const QPointF surfacePoint(cursorRect.x(), cursorRect.y() + cursorRect.height());
+    const QPointF anchor = m_focusWrapper->mapToGlobal(m_focusWrapper->mapFromSurface(surfacePoint));
+    auto *output = m_focusWrapper->type() == SurfaceWrapper::Type::Layer
+        ? m_focusWrapper->ownsOutput()
+        : m_shellHandler->rootSurfaceContainer()->outputForAnchor(anchor);
+    if (output)
+        arrangeIMCandidatePanels(output, anchor);
 }
 
 #ifndef DISABLE_XWAYLAND

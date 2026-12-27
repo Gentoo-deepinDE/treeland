@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2020 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2020-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
@@ -170,8 +170,9 @@ class Q_DECL_HIDDEN SGTextureProviderNode : public QObject, public QSGNode
 {
     Q_OBJECT
 public:
-    SGTextureProviderNode()
-        : m_tp(nullptr)
+    explicit SGTextureProviderNode(WQuickTextureProxy *owner)
+        : m_owner(owner)
+        , m_tp(nullptr)
         , m_image(nullptr)
     {
 
@@ -227,12 +228,27 @@ private:
 
         if (texture) {
             m_image->setTexture(m_tp->texture());
+            // Content changed but Qt leaves the node clean; report damage so
+            // outputs showing this item (mirror) repaint.
+            // TODO: Propagate the source viewport's damage region into the
+            // proxy (mapped to sourceRect/scale/rotation) via
+            // WSGImageNode::setDamageRegion() before marking dirty. Without
+            // explicit damage the tracker marks the whole quad, so mirror
+            // outputs currently full-repaint on every source update.
+            m_image->markDirty(QSGNode::DirtyMaterial);
+            if (m_owner && !m_owner->sourceRect().isValid())
+                m_image->setSourceRect(QRectF(QPointF(), texture->textureSize()));
         } else {
             delete m_image;
             m_image = nullptr;
+            // A mirror may lose its snapshot on frame abort or a session
+            // change. Re-enter updatePaintNode to observe the next valid one.
+            if (m_owner)
+                m_owner->update();
         }
     }
 
+    QPointer<WQuickTextureProxy> m_owner;
     QPointer<QSGTextureProvider> m_tp;
     QSGImageNode *m_image;
 };
@@ -272,14 +288,14 @@ QSGNode *WQuickTextureProxy::updatePaintNode(QSGNode *old, QQuickItem::UpdatePai
     }
 
     auto node = static_cast<SGTextureProviderNode*>(old);
-    if (Q_UNLIKELY(!node)) {
-        node = new SGTextureProviderNode();
-        node->setImageNode(window()->createImageNode());
-    } else if (Q_UNLIKELY(!node->image())) {
-        node->setImageNode(window()->createImageNode());
-    }
+    if (Q_UNLIKELY(!node))
+        node = new SGTextureProviderNode(this);
 
+    // The previous provider may have lost its snapshot. Rebind first so it
+    // cannot immediately delete the replacement image for the new source.
     node->setTextureProvider(tp);
+    if (Q_UNLIKELY(!node->image()))
+        node->setImageNode(window()->createImageNode());
     QSGImageNode *imageNode = node->image();
     Q_ASSERT(imageNode);
 

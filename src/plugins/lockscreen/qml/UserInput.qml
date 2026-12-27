@@ -10,7 +10,7 @@ import LockScreen
 Item {
     id: loginGroup
     width: 220
-    height: 300
+    height: Math.max(300, userCol.height + hintText.height + 48)
 
     property string normalHint: qsTr("Please enter password")
     property bool enteringOtherUser: false
@@ -101,6 +101,9 @@ Item {
         Text {
             text: "User"
             id: username
+            width: loginGroup.width
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
             font.bold: true
             font.pixelSize: D.DTK.fontManager.t2.pixelSize
             font.family: D.DTK.fontManager.t2.family
@@ -111,7 +114,8 @@ Item {
         Item {
             id: passwordSlot
             width: loginGroup.width
-            height: 30
+            height: Math.max(30, loginGroup.noPasswdLogin ? noPwdLoginBtn.implicitHeight
+                                                        : passwordField.implicitHeight)
             anchors.horizontalCenter: parent.horizontalCenter
             enabled: !GreeterProxy.authPending
 
@@ -238,6 +242,7 @@ Item {
                 }
 
                 background: RoundBlur {
+                    objectName: "passwordBlur"
                     color: Qt.rgba(1, 1, 1, 0.4)
                     radius: 6
                 }
@@ -281,6 +286,7 @@ Item {
         enabled: passwordField.length != 0 && !GreeterProxy.authPending
         font: D.DTK.fontManager.t8
         background: RoundBlur {
+            objectName: "loginBtnBlur"
             anchors.fill: parent
             color: Qt.rgba(1.0, 1.0, 1.0, 0.4)
             radius: parent.height / 2

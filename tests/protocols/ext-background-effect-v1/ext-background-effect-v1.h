@@ -30,7 +30,8 @@ struct background_effect_server_state {
 	int valid; /* a mapped SurfaceWrapper was captured */
 	int blur_enabled; /* SurfaceWrapper::blur() (clipped region is non-empty) */
 	int covers_surface; /* clipped region equals the whole surface */
-	int rect_count; /* number of clipped rects reported below */
+	int total_rect_count; /* full clipped count before the snapshot cap */
+	int rect_count; /* number of clipped rects copied into rects[] below */
 	int rendered; /* a compositor frame was rendered by the last callback */
 	struct background_effect_rect rects[BACKGROUND_EFFECT_MAX_RECTS];
 };

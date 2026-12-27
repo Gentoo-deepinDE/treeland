@@ -17,6 +17,7 @@
 // We mean it.
 //
 
+#include "wsgdamage_p.h"
 #include <private/qsgrenderer_p.h>
 #include <private/qsgdefaultrendercontext_p.h>
 #include <private/qsgnodeupdater_p.h>
@@ -27,28 +28,38 @@
 #include <private/qsgnode_p.h>
 #endif
 
-#include <QtCore/QBitArray>
-#include <QtCore/QElapsedTimer>
-#include <QtCore/QStack>
-
 #include <rhi/qrhi.h>
 
-QT_BEGIN_NAMESPACE
+#include <wglobal.h>
+#include <wpixmanregion.h>
+
+#include <QtCore/QBitArray>
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QHash>
+#include <QtCore/QRectF>
+#include <QtCore/QStack>
+#include <QtCore/QStringList>
+#include <QtCore/QVarLengthArray>
+#include <QtCore/QVector>
+#include <QtGui/QRegion>
+
+#include <memory>
+
+WAYLIB_SERVER_BEGIN_NAMESPACE
+class WSGTextureProvider;
+WAYLIB_SERVER_END_NAMESPACE
+
+WAYLIB_SERVER_BEGIN_NAMESPACE
+
+class WSGDamageNode;
+class WSGDamageGeometryNode;
+class WSGDamageTracker;
 
 namespace WSGBatchRenderer
 {
-
 #define QSG_RENDERER_COORD_LIMIT 1000000.0f
 
-inline quint8 wsgNodeMutabilityGroup(const QSGNode *node)
-{
-    // Qt 6.12 declares QSGNodePrivate::mutabilityGroup() but only marks the
-    // class Q_AUTOTEST_EXPORT, so the symbol is missing from release builds.
-    // The vendored renderer follows Qt 6.11 invalidation rules, so keep the
-    // group neutral instead of linking against a private Qt symbol.
-    Q_UNUSED(node);
-    return 0;
-}
+quint8 wsgNodeMutabilityGroup(const QSGNode *node);
 
 struct Vec;
 struct Rect;
@@ -59,6 +70,11 @@ struct Node;
 class Updater;
 class Renderer;
 class ShaderManager;
+
+// Exact scissor region carried by a render node state. The public Qt
+// RenderState exposes a single bounding rect; nested renderers use this to
+// clip every inner draw to the combined damage region instead of its bounds.
+QVector<QRect> renderStateScissorRects(const QSGRenderNode::RenderState *state);
 
 template <typename Type, int PageSize> class AllocatorPage
 {
@@ -312,6 +328,7 @@ struct Element {
     void computeBounds();
 
     QSGGeometryNode *node = nullptr;
+    WSGDamageNode *damage = nullptr;
     Batch *batch = nullptr;
     Element *nextInBatch = nullptr;
     Node *root = nullptr;
@@ -407,6 +424,7 @@ struct StencilClipState
     StencilClipState() : drawCalls(1) { }
 
     bool updateStencilBuffer = false;
+    bool clearBeforeDraw = false;
     QRhiShaderResourceBindings *srb = nullptr;
     QRhiBuffer *vbuf = nullptr;
     QRhiBuffer *ibuf = nullptr;
@@ -420,6 +438,7 @@ struct StencilClipState
         quint32 vbufOffset;
         quint32 ibufOffset;
         quint32 ubufOffset;
+        bool compactBeforeDraw;
     };
     QDataBuffer<StencilDrawCall> drawCalls;
 
@@ -490,8 +509,12 @@ struct Batch
 // NOTE: Node is zero-initialized by the Allocator.
 struct Node
 {
+    using LocalRectFn = QRectF (*)(QSGNode *);
+
     QSGNode *sgNode;
     void *data;
+    WSGDamageNode *damage;
+    LocalRectFn localRectFn;
 
     Node *m_parent;
     Node *m_child;
@@ -785,7 +808,71 @@ public:
     }
 
     bool usesDepthBuffer() const { return useDepthBuffer(); }
-    ShaderManager *shaderManager() const { return m_shaderManager; }
+    bool needsDepthStencil() const;
+    void setInlineState(const QSGClipNode *clip, PassStatus *owner)
+    {
+        m_inheritedClip = clip;
+        m_inlineOwner = owner;
+    }
+    PassStatus &passStatus();
+
+    // Render region in scene coordinates: new scene damage + buffer-age damage
+    // + visible backdrop samples. prepareRenderPass() derives sceneScissors and
+    // nativeScissors from it. Used for QRhiScissor.
+    const WDamageRegion &lastRenderRegion() const;
+
+    // Content dirty region (scene graph damage only). Used for wlr_damage_ring.
+    const WDamageRegion &lastFlushRegion() const;
+
+    struct BackdropRevision {
+        quint64 node = 0;
+        quint64 sample = 0;
+        quint64 scene = 0;
+        bool operator==(const BackdropRevision &) const = default;
+    };
+    BackdropRevision backdropRevision(const QSGRenderNode *node, const QRect &sampleScissor) const;
+    bool isBackdropRenderNode(const QSGRenderNode *node) const;
+
+    WSGDamageTracker *damageTracker() const;
+    void setDamage(WDamageRegion flush, WDamageRegion renderRegion,
+                   const QRect &targetSceneRect = {});
+    // Restrict damage scissors to this RT. Nested QSGLayer/MultiEffect
+    // renders reuse this Renderer with a different RT; they must not inherit
+    // the output's scene-space scissors.
+    void setDamageScissorTarget(QRhiRenderTarget *rt);
+    // Only the compositor's main scene pass may clear its damage rects. Layer
+    // and blitter passes render into their own targets and composite later;
+    // clearing the shared output there would erase the already drawn scene.
+    // Rect used when the scissor test is forced on but the batch has no
+    // damage/clip scissor of its own; empty means the whole target.
+
+    enum class DamageMode
+    {
+        Off,    // No tracker. Draw and present like pre-damage QSGBatchRenderer.
+        Commit, // Track and report flush to the output. Draw is still fullscreen.
+        Full,   // Track, scissor, cull, and recopy blitters by damage.
+    };
+    // Global switch driven by treeland's DConfig (`damageTracking`). Off
+    // restores the pre-damage path: no tracker, draw and present fullscreen.
+    // WAYLIB_DAMAGE still wins when set, for debugging.
+    static void setDamageTrackingEnabled(bool enabled);
+    static bool damageTrackingEnabled();
+
+    static DamageMode defaultDamageMode();
+    void setDamageMode(DamageMode mode);
+
+    // Debug: the native scissor rects of the pass being recorded, in target
+    // pixels. Empty when the pass is not clipped to damage.
+    QVector<QRect> damageScissors() const;
+    bool renderSucceeded() const { return m_renderSucceeded; }
+    bool hasBackdropNodes() const;
+    // A nested renderer draws into the enclosing pass' target, so it must
+    // stay inside the enclosing pass' damage region instead of replacing it.
+    void setNestedScissors(const QVector<QRect> &scissors);
+    DamageMode damageMode() const
+    {
+        return m_damageMode;
+    }
 
 protected:
     void nodeChanged(QSGNode *node, QSGNode::DirtyState state) override;
@@ -801,6 +888,8 @@ protected:
 
     struct RenderPassContext {
         bool valid = false;
+        QList<WAYLIB_SERVER_NAMESPACE::WSGTextureProvider *> sampledProviders;
+        bool unknownSamples = false;
         QVarLengthArray<PreparedRenderBatch, 64> opaqueRenderBatches;
         QVarLengthArray<PreparedRenderBatch, 64> alphaRenderBatches;
         QElapsedTimer timer;
@@ -814,6 +903,7 @@ protected:
 
     // update batches and queue and commit rhi resource updates
     void prepareRenderPass(RenderPassContext *ctx);
+    bool prepareTextureSampling(const RenderPassContext &ctx);
     // records the beginPass()
     void beginRenderPass(RenderPassContext *ctx);
     // records the draw calls, must be preceded by a prepareRenderPass at minimum,
@@ -833,6 +923,9 @@ private:
 
     friend class Updater;
     friend class RhiVisualizer;
+    QMatrix4x4 renderNodeMatrix(const RenderNodeElement *element) const;
+    void recordBatch(PreparedRenderBatch *batch);
+    void runNodeDrawCallbacks(const Batch *batch);
 
     void destroyGraphicsResources();
     void map(Buffer *buffer, quint32 byteSize, bool isIndexBuf = false);
@@ -866,11 +959,17 @@ private:
     bool prepareRenderUnmergedBatch(Batch *batch, PreparedRenderBatch *renderBatch);
     void renderUnmergedBatch(PreparedRenderBatch *renderBatch, bool depthPostPass = false);
     void setViewportAndScissors(QRhiCommandBuffer *cb, const Batch *batch);
+    void collectScissorRectsForBatch(const Batch *batch, QVarLengthArray<QRect, 20> *out) const;
+    bool batchIntersectsDamage(const Batch *batch) const;
+    template<typename DrawFn>
+    void drawWithDamageScissors(QRhiCommandBuffer *cb, const Batch *batch, DrawFn &&draw);
     void setGraphicsPipeline(QRhiCommandBuffer *cb, const Batch *batch, Element *e, bool depthPostPass = false);
     ClipState::ClipType updateStencilClip(const QSGClipNode *clip);
     void updateClip(const QSGClipNode *clipList, const Batch *batch);
     void applyClipStateToGraphicsState();
-    QRhiGraphicsPipeline *buildStencilPipeline(const Batch *batch, bool firstStencilClipInBatch);
+    enum class StencilOp { Clear, Compact, Replace, Intersect };
+    QRhiGraphicsPipeline *buildStencilPipeline(const Batch *batch, StencilOp op);
+    void resetStencilMask(const Batch *batch, StencilOp op);
     void updateClipState(const QSGClipNode *clipList, Batch *batch);
     void enqueueStencilDraw(const Batch *batch);
     const QMatrix4x4 &matrixForRoot(Node *node);
@@ -898,6 +997,21 @@ private:
     void setVisualizationMode(const QByteArray &mode) override;
     bool hasVisualizationModeWithContinuousUpdate() const override;
 
+    bool tracksDamage() const
+    {
+        return m_damageTree != nullptr;
+    }
+    bool clipsDrawToDamage() const
+    {
+        return tracksDamage() && m_damageMode == DamageMode::Full;
+    }
+    void createDamageTree();
+    void destroyDamageTree();
+    void logFlushRegion();
+    void finishDamagePassLogs(bool recorded);
+    bool isCompositorOutputPass() const;
+    QRect sceneRectToNativeScissor(const QRectF &bbox) const;
+
     QSGDefaultRenderContext *m_context;
     QSGRendererInterface::RenderMode m_renderMode;
     QSet<Node *> m_taggedRoots;
@@ -907,6 +1021,16 @@ private:
     bool m_partialRebuild;
     QSGNode *m_partialRebuildRoot;
     bool m_forceNoDepthBuffer;
+    struct DamageTree;
+    std::unique_ptr<DamageTree> m_damageTree;
+    QSGNode *m_damageTrackedRoot = nullptr;
+    DamageMode m_damageMode = DamageMode::Full;
+    QVector<QRect> m_nestedScissors;
+    int m_clipNodeCount = 0;
+    const QSGClipNode *m_inheritedClip = nullptr;
+    PassStatus *m_inlineOwner = nullptr;
+    PassStatus m_untracked;
+    RenderPassContext *m_preparingContext = nullptr;
 
     QHash<QSGRenderNode *, RenderNodeElement *> m_renderNodeElements;
     QDataBuffer<Batch *> m_opaqueBatches;
@@ -961,14 +1085,34 @@ private:
     QRhiTexture *m_dummyTexture = nullptr;
 
     struct StencilClipCommonData {
+        QRhiGraphicsPipeline *clearPs = nullptr;
+        QRhiGraphicsPipeline *compactPs = nullptr;
         QRhiGraphicsPipeline *replacePs = nullptr;
         QRhiGraphicsPipeline *incrPs = nullptr;
+        QList<quint32> renderTargetDescription;
         QShader vs;
         QShader fs;
         QRhiVertexInputLayout inputLayout;
         QRhiGraphicsPipeline::Topology topology;
         inline void reset();
     } m_stencilClipCommon;
+
+    // Replace-writes the pass's clear color into the damage rects. The pass
+    // preserves color, so without this a partial repaint composites
+    // translucent content over its own previous output.
+    struct DamageClearData {
+        QRhiGraphicsPipeline *ps = nullptr;
+        QRhiBuffer *ubuf = nullptr;
+        QRhiBuffer *vbuf = nullptr;
+        QRhiShaderResourceBindings *srb = nullptr;
+        QList<quint32> rpDescFormat;
+        QShader vs;
+        QShader fs;
+        inline void reset();
+    } m_damageClear;
+    bool m_renderSucceeded = true;
+    bool prepareDamageClear();
+    void renderDamageClear(QRhiCommandBuffer *cb);
 
     inline int mergedIndexElemSize() const;
     inline bool useDepthBuffer() const;
@@ -1021,12 +1165,33 @@ void Renderer::setStateForDepthPostPass()
 
 void Renderer::StencilClipCommonData::reset()
 {
+    delete clearPs;
+    clearPs = nullptr;
+
+    delete compactPs;
+    compactPs = nullptr;
+
     delete replacePs;
     replacePs = nullptr;
 
     delete incrPs;
     incrPs = nullptr;
 
+    vs = QShader();
+    fs = QShader();
+}
+
+void Renderer::DamageClearData::reset()
+{
+    delete ps;
+    ps = nullptr;
+    delete ubuf;
+    ubuf = nullptr;
+    delete vbuf;
+    vbuf = nullptr;
+    delete srb;
+    srb = nullptr;
+    rpDescFormat.clear();
     vs = QShader();
     fs = QShader();
 }
@@ -1057,13 +1222,16 @@ void StencilClipState::reset()
     drawCalls.reset();
 }
 
-}
+} // namespace WSGBatchRenderer
 
-Q_DECLARE_TYPEINFO(WSGBatchRenderer::GraphicsState, Q_RELOCATABLE_TYPE);
-Q_DECLARE_TYPEINFO(WSGBatchRenderer::GraphicsPipelineStateKey, Q_RELOCATABLE_TYPE);
-Q_DECLARE_TYPEINFO(WSGBatchRenderer::RenderPassState, Q_RELOCATABLE_TYPE);
-Q_DECLARE_TYPEINFO(WSGBatchRenderer::DrawSet, Q_PRIMITIVE_TYPE);
+WAYLIB_SERVER_END_NAMESPACE
 
+QT_BEGIN_NAMESPACE
+Q_DECLARE_TYPEINFO(WAYLIB_SERVER_NAMESPACE::WSGBatchRenderer::GraphicsState, Q_RELOCATABLE_TYPE);
+Q_DECLARE_TYPEINFO(WAYLIB_SERVER_NAMESPACE::WSGBatchRenderer::GraphicsPipelineStateKey,
+                   Q_RELOCATABLE_TYPE);
+Q_DECLARE_TYPEINFO(WAYLIB_SERVER_NAMESPACE::WSGBatchRenderer::RenderPassState, Q_RELOCATABLE_TYPE);
+Q_DECLARE_TYPEINFO(WAYLIB_SERVER_NAMESPACE::WSGBatchRenderer::DrawSet, Q_PRIMITIVE_TYPE);
 QT_END_NAMESPACE
 
 #endif // WSGBATCHRENDERER_P_H

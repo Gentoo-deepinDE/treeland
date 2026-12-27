@@ -7,6 +7,8 @@
 #include <QAbstractListModel>
 #include <QQuickItem>
 #include <QPointer>
+#include <Qt>
+
 Q_MOC_INCLUDE("surface/surfacecontainer.h")
 Q_MOC_INCLUDE("workspace/workspacemodel.h")
 Q_MOC_INCLUDE("output/output.h")
@@ -61,11 +63,23 @@ public:
     void immediatelyExit() override;
     Status status() const;
     void commitGesture(bool triggered) override;
+    void switchSameApp(bool prev) override;
     void setStatus(Status status);
     void updatePartialFactor(qreal progress) override;
     ActiveReason activeReason() const;
     qreal partialFactor() const override;
     void setActiveReason(ActiveReason activeReason);
+
+    // Returns the index (0-8) of the workspace that the Super+Shift shortcut moves the focused
+    // window to, or -1 when the key is not that shortcut. Whether that workspace exists is up to
+    // the caller.
+    Q_INVOKABLE int workspaceIndexForShortcut(quint32 nativeScanCode,
+                                             int key,
+                                             Qt::KeyboardModifiers modifiers) const;
+
+    // True while keyboard focus is inside the view, which hasActiveFocus() cannot
+    // report: Qt marks only focus scopes with active focus.
+    Q_INVOKABLE bool hasKeyboardFocus() const;
 
 Q_SIGNALS:
     void desktopChanged();
@@ -73,6 +87,9 @@ Q_SIGNALS:
     void activeReasonChanged();
     void partialFactorChanged();
     void aboutToExit(); // Focus has been handled, waiting for exit
+    void sameAppSwitchRequested(bool prev);
+    // Focus moved to a container that still contains the view, which stays open.
+    void keyboardFocusLostToContainer();
 
 public Q_SLOTS:
     void exit(SurfaceWrapper *surface = nullptr, bool immediately = false, bool restoreFocus = true);
@@ -82,6 +99,8 @@ private:
     // Exits the multitask view when keyboard focus moves to an item that is not
     // part of this view (for example another compositor overlay).
     void onActiveFocusItemChanged();
+    // Queued: the grid that lost the focus is still being destroyed when it is detected.
+    void notifyKeyboardFocusLostToContainer();
 
     QPointer<DesktopEnvironment> m_desktop;
     Status m_status;
@@ -100,6 +119,7 @@ class MultitaskviewSurfaceModel : public QAbstractListModel
     Q_PROPERTY(uint rows READ rows NOTIFY rowsChanged FINAL)
     Q_PROPERTY(qreal contentHeight READ contentHeight NOTIFY contentHeightChanged FINAL)
     Q_PROPERTY(Output *output READ output WRITE setOutput NOTIFY outputChanged FINAL)
+    Q_PROPERTY(bool active READ isActive WRITE setActive NOTIFY activeChanged FINAL)
     Q_PROPERTY(uint count READ count NOTIFY countChanged FINAL)
 
     struct SurfaceModelData
@@ -179,6 +199,9 @@ public:
     Output *output() const;
     void setOutput(Output *newOutput);
 
+    bool isActive() const;
+    void setActive(bool active);
+
     uint count() const;
 
 Q_SIGNALS:
@@ -189,6 +212,7 @@ Q_SIGNALS:
     void workspaceChanged();
     void contentHeightChanged();
     void outputChanged();
+    void activeChanged();
     void countChanged();
 
 private:
@@ -198,6 +222,7 @@ private:
     void doUpdateZOrder(const QList<ModelDataPtr> &rawData);
     std::pair<int, int> commitAndGetUpdateRange(const QList<ModelDataPtr> &rawData);
     void handleWrapperGeometryChanged();
+    void handleWrapperSizeChanged();
     void handleWrapperOutputChanged();
     void handleMinimizedChanged();
     void handleSurfaceMappedChanged();
@@ -206,6 +231,7 @@ private:
     void addReadySurface(SurfaceWrapper *surface);
     bool removeReadySurface(SurfaceWrapper *surface);
     void monitorUnreadySurface(SurfaceWrapper *surface);
+    void disconnectOutputSurfaceSignals(SurfaceWrapper *surface);
     void disconnectSurface(SurfaceWrapper *surface);
     bool surfaceReady(SurfaceWrapper *surface);
     QRectF surfaceGeometry(SurfaceWrapper *surface);
@@ -219,6 +245,7 @@ private:
     qreal m_rowHeight{ 0 };
     qreal m_contentHeight{ 0 };
     bool m_modelReady{ false };
+    bool m_active{ false };
     QList<ModelDataPtr> m_toBeInserted;
     WorkspaceModel *m_workspace = nullptr;
     Output *m_output = nullptr;

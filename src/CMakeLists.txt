@@ -155,6 +155,12 @@ qt_add_qml_module(libtreeland
         dconfig/effectlevel.h
         dconfig/userconfigbackend.cpp
         dconfig/userconfigbackend.h
+        effects/shattereffect.cpp
+        effects/shattereffect.h
+        effects/wobbleeffect.cpp
+        effects/wobbleeffect.h
+        portal/portalmanager.cpp
+        portal/portalmanager.h
         core/layersurfacecontainer.cpp
         core/layersurfacecontainer.h
         core/qmlengine.cpp
@@ -227,6 +233,8 @@ qt_add_qml_module(libtreeland
         output/backlight.cpp
         output/outputmanager.cpp
         output/outputmanager.h
+        output/placementtracker.cpp
+        output/placementtracker.h
         placement/cascadesequencer.cpp
         placement/cascadesequencer.h
         placement/placement.cpp
@@ -329,6 +337,7 @@ qt_add_qml_module(libtreeland
         core/qml/MirrorOutput.qml
         core/qml/TitleBar.qml
         core/qml/Decoration.qml
+        core/qml/SurfaceResizeArea.qml
         core/qml/FrameClip.qml
         core/qml/WindowMenu.qml
         core/qml/TaskBar.qml
@@ -370,6 +379,8 @@ qt_add_qml_module(libtreeland
         core/qml/EdgeTilePreview.qml
         core/qml/LockScreenFallback.qml
         core/qml/PrelaunchSplash.qml
+        core/qml/WobbleEffect.qml
+        core/qml/PortalOverview.qml
     RESOURCE_PREFIX
         /qt/qml
     OUTPUT_DIRECTORY

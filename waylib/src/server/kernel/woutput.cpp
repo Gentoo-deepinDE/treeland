@@ -11,8 +11,10 @@
 #include "wtools.h"
 #include "platformplugin/qwlrootscreen.h"
 #include "private/wglobal_p.h"
+#include "private/woutput_p.h"
 #include "utils/private/wvulkantrace_p.h"
 #include "wayliblogging.h"
+#include <wrenderhelper.h>
 
 #include <wlr_all.h>
 
@@ -25,44 +27,13 @@
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
-class Q_DECL_HIDDEN WOutputPrivate : public WObjectPrivate
+WOutputPrivate::WOutputPrivate(WOutput *qq, wlr_output *_handle)
+    : WObjectPrivate(qq)
+    , handle(_handle)
 {
-public:
-    WOutputPrivate(WOutput *qq, wlr_output *handle)
-        : WObjectPrivate(qq)
-        , m_handle(handle)
-    {
-        Q_ASSERT(handle);
-        handle->data = qq;
-    }
-
-    inline wlr_output *handle() const {
-        return m_handle;
-    }
-
-    inline QSize size() const {
-        Q_ASSERT(handle());
-        return QSize(handle()->width, handle()->height);
-    }
-
-    inline WOutput::Transform orientation() const {
-        return static_cast<WOutput::Transform>(handle()->transform);
-    }
-
-    W_DECLARE_PUBLIC(WOutput)
-    bool forceSoftwareCursor = false;
-
-    QWlrootsScreen *screen = nullptr;
-    QQuickWindow *window = nullptr;
-
-    WBackend *backend = nullptr;
-    WOutputLayout *layout = nullptr;
-
-private:
-    // The backend owns this handle and destroys it after notifying the
-    // wrapper. Keep the address stable through that callback.
-    wlr_output *m_handle = nullptr;
-};
+    Q_ASSERT(handle);
+    handle->data = qq;
+}
 
 WOutput::WOutput(wlr_output *handle, WBackend *backend)
     : QObject(nullptr)
@@ -121,8 +92,8 @@ WOutput::~WOutput()
     // Clear the reverse fromHandle() mapping while the native handle is
     // still alive (owner teardown deletes this wrapper before the native
     // output is destroyed, or from its destroy callback).
-    if (d->m_handle && d->m_handle->data == this)
-        d->m_handle->data = nullptr;
+    if (d->handle && d->handle->data == this)
+        d->handle->data = nullptr;
     // Drop from the layout (owner teardown with a live handle included).
     if (d->layout)
         d->layout->remove(this);
@@ -142,31 +113,20 @@ WServer *WOutput::server() const
 
 wlr_renderer *WOutput::renderer() const
 {
-    W_DC(WOutput);
-    return d->handle()->renderer;
+    return handle()->renderer;
 }
 
 wlr_swapchain *WOutput::swapchain() const
 {
-    W_DC(WOutput);
-    return d->handle()->swapchain;
+    return handle()->swapchain;
 }
 
 wlr_allocator *WOutput::allocator() const
 {
-    W_DC(WOutput);
-    return d->handle()->allocator;
+    return handle()->allocator;
 }
 
 // Copy from wlroots
-static const struct wlr_drm_format_set *wlr_renderer_get_render_formats(
-    struct wlr_renderer *r) {
-    if (!r->impl->get_render_formats) {
-        return NULL;
-    }
-    return r->impl->get_render_formats(r);
-}
-
 static bool wlr_drm_format_copy(struct wlr_drm_format *dst, const struct wlr_drm_format *src) {
     assert(src->len <= src->capacity);
 
@@ -255,7 +215,7 @@ static bool output_pick_format(struct wlr_output *output,
     assert(renderer != NULL && output->allocator != NULL);
 
     const struct wlr_drm_format_set *render_formats =
-        wlr_renderer_get_render_formats(renderer);
+        WRenderHelper::renderFormats(renderer);
     if (render_formats == NULL) {
         qCCritical(lcWlOutputDrm) << "Failed to get renderer format support information";
         return false;
@@ -299,6 +259,57 @@ static bool output_pick_format(struct wlr_output *output,
     return true;
 }
 
+#ifdef ENABLE_VULKAN_RENDER
+// A format/modifier pair in wlroots' render set can have a smaller maximum
+// extent than the device (notably DCC on some AMD GPUs). Filter *before*
+// allocation: even the backend's test-only modeset can import this image.
+static bool filterVulkanModifiers(wlr_renderer *renderer, wlr_drm_format *format,
+                                  int width, int height)
+{
+    VkPhysicalDeviceImageFormatInfo2 info = {};
+    info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+    switch (format->format) {
+    case DRM_FORMAT_ARGB8888:
+    case DRM_FORMAT_XRGB8888: info.format = VK_FORMAT_B8G8R8A8_UNORM; break;
+    case DRM_FORMAT_ABGR8888:
+    case DRM_FORMAT_XBGR8888: info.format = VK_FORMAT_R8G8B8A8_UNORM; break;
+    case DRM_FORMAT_ARGB2101010:
+    case DRM_FORMAT_XRGB2101010: info.format = VK_FORMAT_A2R10G10B10_UNORM_PACK32; break;
+    case DRM_FORMAT_ABGR2101010:
+    case DRM_FORMAT_XBGR2101010: info.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32; break;
+    default: return true;
+    }
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier = {};
+    modifier.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+    modifier.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkPhysicalDeviceExternalImageFormatInfo external = {};
+    external.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+    external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    external.pNext = &modifier;
+    info.pNext = &external;
+    info.type = VK_IMAGE_TYPE_2D;
+    info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    const auto device = wlr_vk_renderer_get_physical_device(renderer);
+    size_t count = 0;
+    for (size_t i = 0; i < format->len; ++i) {
+        modifier.drmFormatModifier = format->modifiers[i];
+        VkImageFormatProperties2 props = {};
+        props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        if (modifier.drmFormatModifier != DRM_FORMAT_MOD_INVALID
+            && (vkGetPhysicalDeviceImageFormatProperties2(device, &info, &props) != VK_SUCCESS
+                || uint32_t(width) > props.imageFormatProperties.maxExtent.width
+                || uint32_t(height) > props.imageFormatProperties.maxExtent.height))
+            continue;
+        format->modifiers[count++] = modifier.drmFormatModifier;
+    }
+    format->len = count;
+    return count != 0;
+}
+#else
+static bool filterVulkanModifiers(wlr_renderer *, wlr_drm_format *, int, int) { return false; }
+#endif
+
 static struct wlr_swapchain *create_swapchain(struct wlr_output *output,
                                               int width, int height,
                                               uint32_t render_format,
@@ -312,6 +323,11 @@ static struct wlr_swapchain *create_swapchain(struct wlr_output *output,
     if (!output_pick_format(output, display_formats, format.get(), render_format)) {
         qCWarning(lcWlOutputBuffer) << "Failed to pick primary buffer format for output:" << QString::fromUtf8(output->name);
         return NULL;
+    }
+    if (WRenderHelper::isVulkanRenderer(output->renderer)
+        && !filterVulkanModifiers(output->renderer, format.get(), width, height)) {
+        qCWarning(lcWlOutputDrm) << "No renderable modifier for" << output->name << width << height;
+        return nullptr;
     }
 
     char *format_name = drmGetFormatName(format->format);
@@ -355,9 +371,12 @@ static bool test_swapchain(struct wlr_output *output,
 
 static bool wlr_output_configure_primary_swapchain(struct wlr_output *output, int width, int height,
                                                    uint32_t format, struct wlr_swapchain **swapchain_ptr,
-                                                   bool test, struct wlr_swapchain **replaced_swapchain_ptr) {
+                                                   bool test, struct wlr_swapchain **replaced_swapchain_ptr,
+                                                   const wlr_output_state *pending) {
     WOutputStateGuard empty_state;
-    wlr_output_state *state = empty_state.get();
+    // Test the buffer against the mode it will be committed with. Testing
+    // against the old size rejects every modifier during a resolution change.
+    const auto *state = pending ? pending : empty_state.get();
 
     if (replaced_swapchain_ptr)
         *replaced_swapchain_ptr = nullptr;
@@ -428,20 +447,43 @@ static bool output_pick_cursor_format(struct wlr_output *output,
 }
 // End
 
+bool WOutput::testState(const wlr_output_state *state) const
+{
+    auto *out = handle();
+    if (WRenderHelper::isVulkanRenderer(out->renderer)
+        && (state->committed & WLR_OUTPUT_STATE_MODE)
+        && !(state->committed & WLR_OUTPUT_STATE_BUFFER)
+        && ((state->committed & WLR_OUTPUT_STATE_ENABLED) ? state->enabled : out->enabled)) {
+        const QSize extent = state->mode_type == WLR_OUTPUT_STATE_MODE_FIXED
+            ? QSize(state->mode->width, state->mode->height)
+            : QSize(state->custom_mode.width, state->custom_mode.height);
+        if (extent.isEmpty())
+            return false;
+        const auto format = (state->committed & WLR_OUTPUT_STATE_RENDER_FORMAT)
+            ? state->render_format : out->render_format;
+        wlr_swapchain *probe = nullptr;
+        const bool ok = wlr_output_configure_primary_swapchain(
+            out, extent.width(), extent.height(), format, &probe, true, nullptr, state);
+        wlr_swapchain_destroy(probe);
+        return ok;
+    }
+    return wlr_output_test_state(handle(), state);
+}
+
 bool WOutput::configurePrimarySwapchain(const QSize &size, uint32_t format,
                                         wlr_swapchain **swapchain, bool doTest,
-                                        wlr_swapchain **replacedSwapchain)
+                                        wlr_swapchain **replacedSwapchain,
+                                        const wlr_output_state *pending)
 {
-    W_D(WOutput);
     Q_ASSERT(!size.isEmpty());
     if (replacedSwapchain)
         *replacedSwapchain = nullptr;
 
     wlr_swapchain *sc = *swapchain;
     wlr_swapchain *replacedSc = nullptr;
-    bool ok = wlr_output_configure_primary_swapchain(d->handle(), size.width(), size.height(),
+    bool ok = wlr_output_configure_primary_swapchain(handle(), size.width(), size.height(),
                                                      format, &sc, doTest,
-                                                     replacedSwapchain ? &replacedSc : nullptr);
+                                                     replacedSwapchain ? &replacedSc : nullptr, pending);
     if (!ok)
         return false;
     *swapchain = sc;
@@ -454,15 +496,15 @@ bool WOutput::configureCursorSwapchain(const QSize &size, uint32_t drmFormat,
                                        wlr_swapchain **swapchain,
                                        wlr_swapchain **replacedSwapchain)
 {
-    W_D(WOutput);
     Q_ASSERT(!size.isEmpty());
     if (replacedSwapchain)
         *replacedSwapchain = nullptr;
 
     auto sc = *swapchain;
-    if (!sc || sc->width != size.width() || sc->height != size.height()) {
+    if (!sc || sc->width != size.width() || sc->height != size.height()
+        || sc->format.format != drmFormat) {
         WDrmFormat format;
-        if (!output_pick_cursor_format(d->handle(), format.get(), drmFormat)) {
+        if (!output_pick_cursor_format(handle(), format.get(), drmFormat)) {
             qCDebug(lcWlOutputDrm) << "Failed to select compatible cursor format";
             return false;
         }
@@ -488,7 +530,8 @@ bool WOutput::configureCursorSwapchain(const QSize &size, uint32_t drmFormat,
 wlr_output *WOutput::handle() const
 {
     W_DC(WOutput);
-    return d->handle();
+
+    return d->handle;
 }
 
 WOutput *WOutput::fromHandle(wlr_output *handle)
@@ -517,14 +560,12 @@ QWlrootsScreen *WOutput::screen() const
 
 QString WOutput::name() const
 {
-    W_DC(WOutput);
-    return QString::fromUtf8(d->handle()->name);
+    return QString::fromUtf8(handle()->name);
 }
 
 bool WOutput::isEnabled() const
 {
-    W_DC(WOutput);
-    return d->handle()->enabled;
+    return handle()->enabled;
 }
 
 QPoint WOutput::position() const
@@ -536,7 +577,7 @@ QPoint WOutput::position() const
     if (Q_UNLIKELY(!d->layout))
         return p;
 
-    auto l_output = wlr_output_layout_get(d->layout->handle(), d->handle());
+    auto l_output = wlr_output_layout_get(d->layout->handle(), handle());
 
     if (Q_UNLIKELY(!l_output))
         return p;
@@ -548,23 +589,20 @@ QSize WOutput::size() const
 {
     W_DC(WOutput);
 
-    return d->size();
+    return QSize(handle()->width, handle()->height);
 }
 
 QSize WOutput::transformedSize() const
 {
-    W_DC(WOutput);
     int width, height;
-    wlr_output_transformed_resolution(d->handle(), &width, &height);
+    wlr_output_transformed_resolution(handle(), &width, &height);
     return QSize( width, height );
 }
 
 QSize WOutput::effectiveSize() const
 {
-    W_DC(WOutput);
-
     int width, height;
-    wlr_output_effective_resolution(d->handle(), &width, &height);
+    wlr_output_effective_resolution(handle(), &width, &height);
     return QSize( width, height );
 }
 
@@ -572,14 +610,12 @@ WOutput::Transform WOutput::orientation() const
 {
     W_DC(WOutput);
 
-    return d->orientation();
+    return static_cast<WOutput::Transform>(handle()->transform);
 }
 
 float WOutput::scale() const
 {
-    W_DC(WOutput);
-
-    return d->handle()->scale;
+    return handle()->scale;
 }
 
 void WOutput::attach(QQuickWindow *window)
@@ -642,7 +678,7 @@ void WOutput::setForceSoftwareCursor(bool on)
     if (d->forceSoftwareCursor == on)
         return;
     d->forceSoftwareCursor = on;
-    wlr_output_lock_software_cursors(d->handle(), on);
+    wlr_output_lock_software_cursors(handle(), on);
 
     Q_EMIT forceSoftwareCursorChanged();
 }

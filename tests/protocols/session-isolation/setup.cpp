@@ -22,6 +22,7 @@
 #include "modules/shortcut/shortcutmanager.h"
 #include "seat/seatmanager.h"
 #include <wseat.h>
+#include <winputdevice.h>
 #include <QKeyEvent>
 #include "session/sessionoutputmanager.h"
 #include "session/sessionswitcher.h"
@@ -53,6 +54,7 @@ int previewSurfaces = -1;
 int previewRequests = 0;
 int foreignPreviewSurfaces = 0;
 QPointer<WSocket> backgroundSocket;
+wlr_pointer testPointer;
 bool splashConfigReady = false;
 
 void enablePrelaunchSplash(WaylandServer *server)
@@ -124,6 +126,9 @@ void protocol_test_setup(WaylandServer *server)
     auto *manager = DConfigManager::instance();
     const auto appId = QStringLiteral("org.deepin.session-launch-test");
     manager->appConfig(appId);
+    // Register with the real backend so the account switch migrates the device.
+    wlr_pointer_init(&testPointer, nullptr, "session-isolation-pointer");
+    wl_signal_emit_mutable(&server->backend()->handle()->events.new_input, &testPointer.base);
     for (auto *owner : {sessionA.get(), sessionB.get()})
         manager->appUserConfig(owner->uid(), appId);
     // Keep the background test connection dispatchable. Visibility/authorization
@@ -300,6 +305,15 @@ extern "C" void isolation_read(void *data)
     const auto active = WaylandServer::instance()->sessionManager()->activeSessionObject();
     state->independent_seats = state->independent_seats && active
         && WaylandServer::instance()->seat() == active->seatManager()->fallbackSeat();
+    if (aSeat && bSeat && active) {
+        auto *foreground = active == sessionA.get() ? aSeat : bSeat;
+        auto *background = active == sessionA.get() ? bSeat : aSeat;
+        auto *pointer = WInputDevice::fromHandle(&testPointer.base);
+        state->isolated_input = pointer && pointer->seat() == foreground
+            && !background->deviceList().contains(pointer)
+            && !background->handle()->pointer_state.focused_surface
+            && !background->handle()->keyboard_state.focused_surface;
+    }
     auto *aDesktop = sessionA->desktop();
     auto *bDesktop = sessionB->desktop();
     state->independent_desktops = sessionA->scene() != sessionB->scene()
@@ -351,11 +365,20 @@ extern "C" void isolation_scale_a(void *)
         sessionA->outputManager()->setScale(output->output(), 1.5);
 }
 
-extern "C" void isolation_switch_b(void *)
+extern "C" void isolation_switch_b(void *data)
 {
     sessionA->workspace()->createModel(QStringLiteral("session-A-second"));
     sessionA->workspace()->switchTo(1, false);
-    WaylandServer::instance()->sessionManager()->updateActiveUserSession(sessionB->username(), sessionB->id());
+    auto *server = WaylandServer::instance();
+    const QPointer<Output> output = server->rootSurfaceContainer()->primaryOutput();
+    // Switch in the same event turn, before the menu's scale request can
+    // reach a frame. The already committed 150% is shared by both sessions.
+    if (output)
+        sessionA->outputManager()->setScale(output->output(), 1.25);
+    const auto staged = output ? output->extraState() : nullptr;
+    server->sessionManager()->updateActiveUserSession(sessionB->username(), sessionB->id());
+    *static_cast<int *>(data) = staged && staged->scale == 1.25f && output && output->output()
+        && output->extraState() != staged && output->output()->scale() == 1.5f;
     previewSurfaces = -1;
     previewRequests = 0;
     foreignPreviewSurfaces = 0;

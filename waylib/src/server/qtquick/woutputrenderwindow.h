@@ -3,13 +3,12 @@
 
 #pragma once
 
+#include <QColor>
 #include <wglobal.h>
-#include <wlr_fwd.h>
 #include <woutput.h>
 
 #include <QQuickWindow>
 #include <QQmlParserStatus>
-#include <QVector>
 
 Q_MOC_INCLUDE(<wquickoutputlayout.h>)
 
@@ -19,10 +18,10 @@ class WOutputViewport;
 class WOutputLayer;
 class WBufferRenderer;
 class WOutputHelper;
-class WSGTextureProvider;
+class WOutputRenderWindowPrivate;
 class WPresentation;
 class WSurface;
-class WOutputRenderWindowPrivate;
+class WSGTextureProvider;
 
 class WAYLIB_SERVER_EXPORT WOutputRenderWindow : public QQuickWindow, public QQmlParserStatus
 {
@@ -31,14 +30,28 @@ class WAYLIB_SERVER_EXPORT WOutputRenderWindow : public QQuickWindow, public QQm
     Q_PROPERTY(qreal width READ width WRITE setWidth NOTIFY widthChanged)
     Q_PROPERTY(qreal height READ height WRITE setHeight NOTIFY heightChanged)
     Q_PROPERTY(bool disableLayers READ disableLayers WRITE setDisableLayers NOTIFY disableLayersChanged FINAL)
+    Q_PROPERTY(DamageVisual damageVisual READ damageVisual WRITE setDamageVisual NOTIFY damageVisualChanged FINAL)
     QML_NAMED_ELEMENT(OutputRenderWindow)
     Q_INTERFACES(QQmlParserStatus)
 
 public:
+    enum class DamageVisual {
+        Off,
+        Highlight,
+    };
+    Q_ENUM(DamageVisual)
+
     explicit WOutputRenderWindow(QObject *parent = nullptr);
     ~WOutputRenderWindow();
 
     QQuickRenderControl *renderControl() const;
+
+    // Process-wide damage-tracking switch (treeland's DConfig). Off restores
+    // the full-redraw behaviour the renderer had before damage tracking
+    // existed. Each renderer picks the value up on its next settle, i.e. the
+    // next rendered frame; no frame is scheduled from here.
+    static void setDamageTrackingEnabled(bool enabled);
+    static bool damageTrackingEnabled();
 
     void attach(WOutputViewport *output);
     void detach(WOutputViewport *output);
@@ -50,42 +63,36 @@ public:
 
     WOutputHelper *getOutputHelper(WOutputViewport *output) const;
 
+    // Debug: dump every backdrop blitter's cached texture and the framebuffer
+    // region it was copied from into `dir` (PNG plus nodes.jsonl). Runs as an
+    // AfterRenderingStage render job, so the files only appear after the next
+    // render.
+    // When @p rootItem is set, only blitters whose item lies inside it are
+    // dumped.
+    void requestBufferNodeDump(const QString &dir, QQuickItem *rootItem = nullptr);
+
     void init(wlr_renderer *renderer, wlr_allocator *allocator);
     wlr_renderer *renderer() const;
     wlr_allocator *allocator() const;
-    void setPresentation(WPresentation *presentation);
-    void markSurfaceTexturedForPresentation(WSurface *surface);
-    // Whether a per-surface draw callback that reports "textured for
-    // presentation" can do anything. The callback is attached to the surface
-    // image node (and validated against its texture), and consumed by the
-    // vendored batch renderer after the image batch is drawn; it adds no
-    // render node and no batch split. Only register it when presentation
-    // feedback or VKTRACE can consume the report.
-    bool needsSurfaceDrawCallback(WSurface *surface) const;
-
-    // Fast path for pointer movement on the Vulkan/DRM hardware-cursor path:
-    // when the hardware cursor plane is already set up for \a output, move it
-    // directly and return true, so the caller can skip scheduling a full
-    // compositor frame. Returns false when a frame is still required (software
-    // cursor, cursor not set up yet, broken commit, or non-Vulkan backend).
-    bool tryMoveHardwareCursor(WOutput *output, QQuickItem *cursorItem);
-
-    bool prepareTextureSamplingForRenderPass(wlr_buffer *currentBuffer,
-                                             const QVector<WSGTextureProvider *> &activeProviders,
-                                             const char *purpose,
-                                             int sourceIndex,
-                                             QVector<wlr_texture *> *preparedTextures);
-    bool prepareTextureForCurrentRenderPass(wlr_texture *texture,
-                                            wlr_buffer *sampledBuffer,
-                                            const char *purpose);
-    bool finishTextureSamplingForRenderPass(const QVector<wlr_texture *> &preparedTextures,
-                                            const char *purpose,
-                                            int sourceIndex);
 
     qreal width() const;
     qreal height() const;
     WBufferRenderer *currentRenderer() const;
     bool inRendering() const;
+    bool frameRenderingFailed() const;
+    void requireCaptureCompletion();
+    void retrySurfaceImport(QQuickItem *item);
+    void setPresentation(WPresentation *presentation);
+    bool needsSurfaceDrawCallback(WSurface *surface) const;
+    void markSurfaceTexturedForPresentation(WSurface *surface);
+    bool tryMoveHardwareCursor(WOutput *output, QQuickItem *cursorItem);
+    void invalidateOutputContents();
+
+    // Used by the batch renderer, including nested QSG layers.
+    qsizetype textureSamplingCheckpoint() const;
+    bool prepareTextureSampling(const QList<WSGTextureProvider *> &providers,
+                                QRhiTexture *target, bool unknownSamples);
+    bool finishTextureSampling(qsizetype checkpoint);
 
     void setRenderEnabled(bool enabled);
 
@@ -93,12 +100,23 @@ public:
 
     bool disableLayers() const;
     void setDisableLayers(bool newDisableLayers);
+    DamageVisual damageVisual() const;
+    void setDamageVisual(DamageVisual visual);
+
+    // Process-wide damage-highlight overlay appearance (treeland-debug sets
+    // it at runtime). The overlay reads these on its next sync, so a change
+    // applies to the next rendered frame without forcing one.
+    static QColor damageHighlightColor();
+    static void setDamageHighlightColor(const QColor &color);
+    static QColor damageHighlightOutlineColor();
+    static void setDamageHighlightOutlineColor(const QColor &color);
+    static int damageHighlightFadeMs();
+    static void setDamageHighlightFadeMs(int ms);
 
 public Q_SLOTS:
-    void render();
     void render(WOutputViewport *output, bool doCommit);
-    void update();
     void update(WOutputViewport *output);
+    void scheduleFrame(WOutputViewport *output);
     void setWidth(qreal arg);
     void setHeight(qreal arg);
     void markItemClipRectDirty(QQuickItem *item);
@@ -109,6 +127,7 @@ Q_SIGNALS:
     void outputViewportInitialized(WAYLIB_SERVER_NAMESPACE::WOutputViewport *output);
     void initialized();
     void disableLayersChanged();
+    void damageVisualChanged();
     void renderEnd(QList<QPointer<WOutput>> committedOutputs);
     void effectiveDevicePixelRatioChanged(qreal scale);
 
@@ -122,6 +141,11 @@ private:
     friend class WOutputViewport;
     QList<WOutputLayer*> layers(const WOutputViewport *output) const;
     QList<WOutputLayer*> hardwareLayers(const WOutputViewport *output) const;
+
+    W_PRIVATE_SLOT(void requestInspectScene())
+    W_PRIVATE_SLOT(void requestRenderJobs())
 };
+
+WOutputRenderWindow *activeVulkanRenderWindow();
 
 WAYLIB_SERVER_END_NAMESPACE

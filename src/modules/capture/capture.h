@@ -241,6 +241,8 @@ private:
     void onSelectSource();
     void onCapture(treeland_capture_frame_v1 *frame);
     void onCreateSession(treeland_capture_session_v1 *session);
+    void notifyFrameBuffer();
+    void clearFrame();
     void handleFrameCopy(wlr_buffer *buffer);
     void failFrame(const char *reason);
     void handleSessionStart();
@@ -251,7 +253,8 @@ private:
     void handleSourceDestroyed();
 
     treeland_capture_context_v1 *const m_handle;
-    CaptureSource *m_captureSource{ nullptr };
+    QPointer<CaptureSource> m_captureSource;
+    bool m_frameRequested = false;
     QPointer<treeland_capture_frame_v1> m_frame{ nullptr };
     QPointer<treeland_capture_session_v1> m_session{ nullptr };
     const QPointer<WOutputRenderWindow> m_outputRenderWindow;
@@ -394,11 +397,7 @@ public:
     ItemSelector::ItemTypes selectionModeToItemTypes(const SelectionMode &selectionMode) const;
     QQmlListProperty<QObject> contents() const;
 
-    inline CaptureSource::CaptureSourceHint captureSourceHint() const
-    {
-        return captureManager() ? captureManager()->contextInSelection()->sourceHint()
-                                : CaptureSource::CaptureSourceHint();
-    }
+    CaptureSource::CaptureSourceHint captureSourceHint() const;
 
     ToolBarModel *toolBarModel() const;
     void doneSelection();
@@ -428,6 +427,7 @@ private:
     void setItemSelectionMode(bool itemSelection);
     CaptureSource *selectedSource() const;
     void setSelectedSource(CaptureSource *newSelectedSource, const QRect &region);
+    CaptureContextV1 *activeSelection() const;
     void handleItemSelectorSelectionRegionChanged();
     WOutputRenderWindow *renderWindow() const;
     void createImage();
@@ -439,8 +439,9 @@ private:
     QPointer<QQuickItem> m_internalContentItem{};
     QPointer<ItemSelector> m_itemSelector{};
     QPointer<SurfaceContainer> m_canvasContainer{};
-    CaptureSource *m_selectedSource{ nullptr };
+    QPointer<CaptureSource> m_selectedSource;
     QPointer<CaptureManagerV1> m_captureManager{ nullptr };
+    QPointer<CaptureContextV1> m_selectionContext;
     QRectF m_selectionRegion{};
     QPointF m_selectionAnchor{};
     bool m_itemSelectionMode{ true };

@@ -22,7 +22,7 @@ class DebugServer : public QObject
 
 public:
     explicit DebugServer(const QStringList &urls, const QString &name, int timeoutMs,
-                         QObject *parent = nullptr);
+                         int connectTimeoutMs, QObject *parent = nullptr);
 
     // Binds the HTTP and WebSocket listener to @p host:@p port.  Returns true
     // on success.
@@ -98,10 +98,11 @@ private:
     // --- Screenshot byte helpers (used by MCP to return base64 images) ---
     struct ScreenshotBytes {
         bool ok = false;
+        bool badRequest = false;
         QByteArray data;
         QString error;
     };
-    ScreenshotBytes captureOutputBytes(const QString &outputName);
+    ScreenshotBytes captureOutputBytes(const QString &outputName, qint64 layerItemId, bool compose);
     ScreenshotBytes captureWindowBytes(const QString &target);
 
     // --- MCP (Model Context Protocol) over Streamable HTTP ---
@@ -123,6 +124,7 @@ private:
     QStringList m_urls;
     QString m_name;
     int m_timeoutMs;
+    int m_connectTimeoutMs;
     QHttpServer m_httpServer;
 };
 

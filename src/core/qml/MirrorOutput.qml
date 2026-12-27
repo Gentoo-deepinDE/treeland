@@ -13,35 +13,21 @@ OutputItem {
     property QtObject treelandOutput
     property OutputViewport screenViewport: viewport
 
-    property OutputViewport sourceScreenViewport: targetOutputItem.screenViewport
+    property OutputViewport sourceScreenViewport: targetOutputItem?.screenViewport ?? null
 
     // Constants for fallback and precision thresholds
     readonly property int fallbackSize: 100
     readonly property real sizeMatchTolerance: 0.1
     readonly property real scaleEpsilon: 0.001
 
-    // WaylandServer property: source screen pixel size (physical size in pixels)
-    // Formula: pixelSize = effectiveSize * scale
-    // - output.size returns effectiveSize (logical size)
-    // - scale is the devicePixelRatio
-    // - pixelSize is the actual framebuffer size in pixels
-    // Fallback is used during component initialization or if source output is not ready
+    // The logical output size is truncated at fractional scale. The producer's
+    // untransformed buffer size already accounts for the source orientation.
     readonly property size sourcePixelSize: {
         if (!sourceScreenViewport || !sourceScreenViewport.output) {
             console.warn("MirrorOutput: Source viewport not ready, using fallback size");
             return Qt.size(fallbackSize, fallbackSize);
         }
-        const effectiveSize = sourceScreenViewport.output.size;
-        const scale = sourceScreenViewport.output.scale;
-        const rotatedSize = Qt.size(effectiveSize.width * scale, effectiveSize.height * scale);
-
-        const sourceRotation = sourceScreenViewport.rotation;
-        const isSourceRotated90or270 = (Math.abs(sourceRotation % 180) === 90);
-
-        if (isSourceRotated90or270) {
-            return Qt.size(rotatedSize.height, rotatedSize.width);
-        }
-        return rotatedSize;
+        return sourceScreenViewport.output.pixelSize;
     }
 
     devicePixelRatio: output?.scale ?? devicePixelRatio
@@ -55,11 +41,12 @@ OutputItem {
             id: proxy
             sourceItem: sourceScreenViewport
             anchors.centerIn: parent
-            rotation: targetOutputItem.keepAllOutputRotation ? 0 : sourceScreenViewport.rotation
+            rotation: sourceScreenViewport?.rotation ?? 0
 
             width: sourcePixelSize.width
             height: sourcePixelSize.height
-            sourceRect: Qt.rect(0, 0, sourcePixelSize.width, sourcePixelSize.height)
+            // Default sourceRect takes the whole current texture, including
+            // during a mode change before modeChanged has reached QML.
 
             smooth: true
             transformOrigin: Item.Center
@@ -100,72 +87,10 @@ OutputItem {
         id: viewport
 
         anchors.centerIn: parent
-        depends: [sourceScreenViewport]
+        depends: sourceScreenViewport ? [sourceScreenViewport] : []
         devicePixelRatio: outputItem.devicePixelRatio
         input: content
         output: outputItem.output
-
-        RotationAnimation {
-            id: rotationAnimator
-            target: viewport
-            duration: 200
-            alwaysRunToEnd: true
-        }
-
-        Timer {
-            id: transformTimer
-            property var scheduleTransform
-            onTriggered: treelandOutput.setTransform(scheduleTransform)
-            interval: rotationAnimator.duration / 2
-        }
-
-        // Rotation requests (protocol or menu) go through
-        // Output::rotationOutput(); this handler provides the animation.
-        Component.onCompleted: {
-            treelandOutput.rotationOutputHandler = function(transform) {
-                viewport.rotationOutput(transform)
-            }
-        }
-
-        function rotationAngle(orientation) {
-            switch(orientation) {
-            case WaylandOutput.R90:
-                return 90
-            case WaylandOutput.R180:
-                return 180
-            case WaylandOutput.R270:
-                return -90
-            default:
-                return 0
-            }
-        }
-
-        function rotationOutput(orientation) {
-            transformTimer.stop()
-
-            if (!(WaylandServer.config?.animationMirrorOutputRotation ?? true)) {
-                // Apply the visual value and the real transform together instead
-                // of waiting for the half-way timer.
-                rotationAnimator.complete()
-                rotation = rotationAngle(orientation)
-                treelandOutput.setTransform(orientation)
-                return
-            }
-
-            transformTimer.scheduleTransform = orientation
-            transformTimer.start()
-            rotationAnimator.to = rotationAngle(orientation)
-            rotationAnimator.from = rotation
-            rotationAnimator.start()
-        }
-    }
-
-    function setTransform(transform) {
-        treelandOutput.rotationOutput(transform)
-    }
-
-    function setScale(scale) {
-        WaylandServer.setOutputScale(outputItem.output, scale)
     }
 
     function invalidate() {

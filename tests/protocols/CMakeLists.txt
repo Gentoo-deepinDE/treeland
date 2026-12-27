@@ -21,6 +21,7 @@ add_subdirectory(drm)
 # WaylandServer::setCursorPosition() must reach the focused client the way a
 # real pointer motion does.
 add_subdirectory(pointer-injected-motion)
+add_subdirectory(pointer-implicit-grab)
 add_subdirectory(input-method-unstable-v2)
 add_subdirectory(virtual-keyboard-unstable-v1)
 add_subdirectory(wlr-data-control-unstable-v1)
@@ -71,6 +72,9 @@ add_subdirectory(treeland-region-watch-unstable-v1)
 add_subdirectory(treeland-window-transition-unstable-v1)
 add_subdirectory(treeland-wine-window-state-unstable-v1)
 add_subdirectory(treeland-wine-window-management-unstable-v1)
+# No protocol XML: drives Workspace::updateSurfaceOwnsOutput() through the
+# production geometry-change path with two headless outputs.
+add_subdirectory(treeland-workspace-owns-output)
 
 # --- Standard wayland-protocols (1.49) served by Treeland ---
 add_subdirectory(wayland-alpha-modifier-v1)

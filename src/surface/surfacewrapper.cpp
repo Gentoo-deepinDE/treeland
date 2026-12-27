@@ -14,6 +14,7 @@
 #include "core/waylandserver.h"
 #include "surface/surfacewindowtransition.h"
 #include "dconfig/effectlevel.h"
+#include "effects/wobbleeffect.h"
 #include "treelanduserconfig.hpp"
 #include "workspace/workspace.h"
 #include "wtoplevelsurface.h"
@@ -29,14 +30,22 @@
 #include <wxdgpopupsurfaceitem.h>
 #include <wxdgtoplevelsurfaceitem.h>
 #ifndef DISABLE_XWAYLAND
+#include <wxwayland.h>
 #include <wxwaylandsurface.h>
 #include <wxwaylandsurfaceitem.h>
 #endif
 
+#include <private/qquickitem_p.h>
+
 #include <QColor>
+#include <QPropertyAnimation>
 #include <QQuickWindow>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
+#include <QTimer>
 #include <QVariant>
+#include <QVariantAnimation>
+#include <QVarLengthArray>
 
 #include <cmath>
 
@@ -285,6 +294,13 @@ bool SurfaceWrapper::geometryAnimationEnabled(State state) const
 void SurfaceWrapper::invalidate()
 {
     Q_ASSERT_X(!m_wrapperAboutToRemove, Q_FUNC_INFO, "Can't call `invalidate` twice!");
+    cancelWobble();
+    if (m_dragOpacityAnimation) {
+        m_dragOpacityAnimation->stop();
+        setOpacity(1.0);
+    }
+    m_dragActive = 0;
+    m_dragMoving = 0;
     if (m_session && !m_isProxy)
         m_session->unregisterWindow(this);
     m_wrapperAboutToRemove = true;
@@ -320,8 +336,8 @@ void SurfaceWrapper::invalidate()
     }
     for (auto subS : std::as_const(m_subSurfaces)) {
         subS->m_parentSurface = nullptr;
-        if (subS->m_inputPopupPlacementParent == this)
-            subS->m_inputPopupPlacementParent = nullptr;
+        if (subS->m_type == Type::InputPopup)
+            subS->updateVisible();
     }
 
     updateHasActiveCapability(ActiveControlState::MappedOrSplash, false);
@@ -335,6 +351,9 @@ void SurfaceWrapper::invalidate()
 
 SurfaceWrapper::~SurfaceWrapper()
 {
+    cancelWobble();
+    if (m_dragOpacityAnimation)
+        m_dragOpacityAnimation->stop();
     if (!m_wrapperAboutToRemove) {
         if (isWindowAnimationRunning()) {
             qCWarning(lcTlSurface)
@@ -418,10 +437,21 @@ void SurfaceWrapper::setup()
     m_surfaceItem->setResizeMode(WSurfaceItem::ManualResize);
     // Must set the shell surface before instantiating the QML delegate.
     m_surfaceItem->setShellSurface(m_shellSurface);
+    updateSurfaceSizeRatio();
     m_surfaceItem->setDelegate(m_engine->surfaceContentComponent());
     syncRenderingState();
     // Initialize focus policy even if focus capability state never toggles later.
     m_surfaceItem->setFocusPolicy(hasFocusCapability() ? Qt::StrongFocus : Qt::NoFocus);
+
+    if (!m_isProxy && m_type == Type::XdgToplevel) {
+        // CSD windows have no Decoration.qml, so they have no compositor-side
+        // resize band.  Keep one above the client surface; its containment
+        // mask excludes the content rect, so only the decoration shadow
+        // starts an interactive resize.  SSD windows hide it and keep the
+        // band in Decoration.qml.
+        m_resizeArea = m_engine->createSurfaceResizeArea(this, this);
+        m_resizeArea->setZ(1.0);
+    }
 
     if (!m_isProxy) {
         QObject::connect(m_shellSurface, &WToplevelSurface::requestMinimize, this, [this]() {
@@ -513,6 +543,9 @@ void SurfaceWrapper::setup()
         QObject::connect(m_shellSurface, &WToplevelSurface::maximumSizeChanged,
                                     this,
                                     &SurfaceWrapper::updateSizeCapabilities);
+        QObject::connect(m_shellSurface, &WToplevelSurface::fullscreenChanged,
+                                    this,
+                                    &SurfaceWrapper::updateSizeCapabilities);
     }
     updateSizeCapabilities();
 
@@ -537,15 +570,6 @@ void SurfaceWrapper::setup()
             bindVisibilitySocket(client->socket()->rootSocket());
     }
 
-    // XWayland reports its position and size in physical pixels, while the
-    // scene works in logical pixels.  The session (and therefore the output
-    // scale) is known here, but the wrapper has not entered a QQuick scene yet,
-    // so updateSurfaceSizeRatio() used to be a no-op at this point.  Initialize
-    // the ratio before the initial X11 position is converted; otherwise at
-    // 125% the physical position is stored as logical and scaled a second time
-    // when it is sent back to Xwayland.
-    updateSurfaceSizeRatio();
-
     if (m_type == Type::XdgToplevel && !m_isProxy) // x11 will set later
         setSkipDockPreView(false);
 
@@ -567,16 +591,7 @@ void SurfaceWrapper::setup()
                 &WXWaylandSurfaceItem::implicitPositionChanged,
                 this,
                 [this, xwaylandSurfaceItem]() {
-                    // A popup with a parent is arranged by Output from the
-                    // parent-relative anchor: its absolute X11 geometry does
-                    // not include the parent's compositor-side decoration.
-                    // A parentless popup (an X11 IME candidate, combo or
-                    // tooltip) has no such decoration to compensate and owns
-                    // its absolute root position like any other XWayland
-                    // surface.  Skipping every popup-like surface would leave
-                    // it at the automatic-placement position instead.
-                    const bool parentAnchoredPopup = isXWaylandPopupLike() && parentSurface();
-                    if (m_xwaylandPositionFromSurface && !parentAnchoredPopup) {
+                    if (m_xwaylandPositionFromSurface && m_surfaceState == State::Normal) {
                         QScopedValueRollback<bool> guard(m_applyingXwaylandImplicitPosition, true);
                         moveNormalGeometryInOutput(xwaylandSurfaceItem->implicitPosition());
                     }
@@ -586,6 +601,9 @@ void SurfaceWrapper::setup()
                 &WXWaylandSurface::requestConfigure,
                 this,
                 [this, xwaylandSurface, xwaylandSurfaceItem]() {
+                    if (m_surfaceState != State::Normal || isAnimationRunning())
+                        return;
+
                     const auto flags = xwaylandSurface->requestConfigureFlags();
                     if (!flags.testAnyFlags(WXWaylandSurface::XCB_CONFIG_WINDOW_SIZE))
                         return;
@@ -598,23 +616,15 @@ void SurfaceWrapper::setup()
                     const QSizeF requestedSize = QSizeF(xwaylandSurface->requestConfigureGeometry().size())
                         / ratio + paddings;
 
-                    setSize(alignGeometryToPixelGrid(QRectF(position(), requestedSize)).size());
+                    resize(alignGeometryToPixelGrid(QRectF(position(), requestedSize)).size());
                 });
 
         connect(this, &QQuickItem::xChanged, xwaylandSurface, [this, xwaylandSurfaceItem]() {
-            auto *x11 = xwaylandSurfaceItem->xwaylandSurface();
-            xwaylandSurfaceItem->moveTo(position(),
-                                        !m_applyingXwaylandImplicitPosition
-                                            && !isXWaylandPopupLike()
-                                            && (!x11 || !x11->isBypassManager()));
+            xwaylandSurfaceItem->moveTo(position(), !m_applyingXwaylandImplicitPosition);
         });
 
         connect(this, &QQuickItem::yChanged, xwaylandSurface, [this, xwaylandSurfaceItem]() {
-            auto *x11 = xwaylandSurfaceItem->xwaylandSurface();
-            xwaylandSurfaceItem->moveTo(position(),
-                                        !m_applyingXwaylandImplicitPosition
-                                            && !isXWaylandPopupLike()
-                                            && (!x11 || !x11->isBypassManager()));
+            xwaylandSurfaceItem->moveTo(position(), !m_applyingXwaylandImplicitPosition);
         });
 
         // A non-zero X11 creation coordinate is not a position request: most
@@ -623,16 +633,17 @@ void SurfaceWrapper::setup()
         // mean the client wants to control the position; otherwise the surface
         // must stay automatic and be centered by Output.
         const auto configureFlags = xwaylandSurface->requestConfigureFlags();
-        const bool hasRequestedPosition =
-            configureFlags.testAnyFlags(WXWaylandSurface::XCB_CONFIG_WINDOW_POSITION)
+        // An override-redirect surface is positioned by its client by protocol and
+        // never sends a ConfigureRequest: its own geometry is the only source of
+        // truth, and (0, 0) is a legal position that QPoint::isNull() reports as
+        // null. Treating such a window as "no position requested" made
+        // Output::arrangeNonLayerSurface() center it (placeCentered()) and then
+        // write that position back to X, i.e. a menu mapped at (0, 0) travelled to
+        // the middle of the screen.
+        const bool hasRequestedPosition = xwaylandSurface->isBypassManager()
+            || configureFlags.testAnyFlags(WXWaylandSurface::XCB_CONFIG_WINDOW_POSITION)
             || xwaylandSurface->hasPositionHint();
-        // A parentless override-redirect window is not managed by the
-        // compositor.  Its X11 root geometry is the position request even when
-        // it carries no ICCCM position hint; this is how fcitx5 places its XCB
-        // input window.  Parented popups keep the parent-relative Output path.
-        const bool clientOwnsPosition = xwaylandSurface->isBypassManager()
-            && !xwaylandSurface->parentSurface();
-        if (clientOwnsPosition || hasRequestedPosition) {
+        if (hasRequestedPosition) {
             // Route through setClientRequstPos() instead of placing the surface
             // directly here: that direct placement bypassed
             // Output::arrangeNonLayerSurface's InitialPlacement handling entirely
@@ -641,68 +652,24 @@ void SurfaceWrapper::setup()
             // never clamped. Recording the request and letting the normal arrange
             // pass (placeClientRequstPos clamps both size and position) apply it
             // once the surface is added to its output keeps the initial request
-            // inside the normal placement path. Later ConfigureRequests still
-            // follow the X11 position path wired up above
-            // (m_xwaylandPositionFromSurface is never cleared), so only this
-            // initial request is validated here.
-            //
-            // implicitPosition() converts the physical X11 request to scene
-            // coordinates with surfaceSizeRatio.  The ratio has been initialized
-            // above, before the wrapper enters a scene, so this conversion is
-            // performed exactly once.
+            // inside the normal placement path. An override-redirect surface is
+            // the one exception: Output::arrangeNonLayerSurface() applies its
+            // request verbatim and never clamps it, because X11 leaves such a
+            // window to its client. Later ConfigureRequests still follow the X11
+            // position path wired up above (m_xwaylandPositionFromSurface is
+            // never cleared), so only this initial request is decoded here.
             setClientRequstPos(xwaylandSurfaceItem->implicitPosition());
         }
-
-        auto updateX11SkipFlags = [this]() {
-            // TODO: support missing type in waylib
-            // https://github.com/linuxdeepin/dde-shell/blob/b94a3cec4e01cba64f56e040e74419248985d03d/panels/dock/taskmanager/x11window.cpp#L81-L107
-            auto xwaylandSurface = qobject_cast<WXWaylandSurface *>(this->shellSurface());
-            if (!xwaylandSurface)
-                return;
-            auto atoms = xwaylandSurface->windowTypes();
-            bool skipDock = false;
-            skipDock |= xwaylandSurface->isBypassManager();
-            // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::_NET_WM_WINDOW_TYPE_DIALOG)
-            // && !isActionMinimizeAllowed();
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_UTILITY);
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_COMBO);
-            // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DESKTOP);
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DND);
-            // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DOCK);
-            skipDock |=
-                atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DROPDOWN_MENU);
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_MENU);
-            skipDock |=
-                atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_NOTIFICATION);
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_POPUP_MENU);
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_SPLASH);
-            // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_TOOLBAR);
-            skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_TOOLTIP);
-            setSkipDockPreView(skipDock);
-
-            bool notSkipSwitcher = false;
-            notSkipSwitcher |=
-                atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_NORMAL);
-            notSkipSwitcher |=
-                atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DIALOG);
-            setSkipSwitcher(!notSkipSwitcher);
-            setSkipMutiTaskView(!notSkipSwitcher);
-        };
 
         connect(xwaylandSurface,
                 &WXWaylandSurface::bypassManagerChanged,
                 this,
-                [this, updateX11SkipFlags]() {
-                    updateX11SkipFlags();
-                    updateSizeCapabilities();
-                    updateActivateCapability();
-                    updateFocusCapability();
-                });
+                &SurfaceWrapper::handleXWaylandBypassManagerChanged);
         connect(xwaylandSurface,
                 &WXWaylandSurface::windowTypesChanged,
                 this,
-                [this, updateX11SkipFlags]() {
-                    updateX11SkipFlags();
+                [this]() {
+                    updateXWaylandSkipFlags();
                     updateSizeCapabilities();
                 });
         connect(xwaylandSurface,
@@ -710,12 +677,20 @@ void SurfaceWrapper::setup()
                 this,
                 &SurfaceWrapper::updateXWaylandStackingState);
         connect(xwaylandSurface,
+                &WXWaylandSurface::requestActivate,
+                this,
+                &SurfaceWrapper::onXWaylandRequestActivate);
+        connect(xwaylandSurface,
+                &WXWaylandSurface::demandsAttentionChanged,
+                this,
+                &SurfaceWrapper::setAttention);
+        setAttention(xwaylandSurface->demandsAttention());
+        connect(xwaylandSurface,
                 &WXWaylandSurface::belowChanged,
                 this,
                 &SurfaceWrapper::updateXWaylandStackingState);
-        updateX11SkipFlags();
+        updateXWaylandSkipFlags();
         updateXWaylandStackingState();
-        scheduleXWaylandStackingUpdate();
     }
 #endif
     updateActivateCapability();
@@ -730,6 +705,9 @@ void SurfaceWrapper::setup()
             // ActiveControlState::MappedOrSplash is already true
             syncPrelaunchMappedState();
             startPrelaunchSplashHideSequence();
+#ifndef DISABLE_XWAYLAND
+            scheduleActiveXWaylandRaise();
+#endif
         }
     } else {
         updateFocusControlState(FocusControlState::Mapped, surface() && surface()->mapped());
@@ -771,6 +749,12 @@ void SurfaceWrapper::setActivate(bool activate)
 
     Q_ASSERT(!activate || hasActiveCapability());
     m_isActivated = activate;
+#ifndef DISABLE_XWAYLAND
+    // A pending map raise belongs to this activation only: a later one may be
+    // made without raising, which the pending raise must not override.
+    if (!activate)
+        m_xwaylandRaisePending = false;
+#endif
 
     if (m_attention && m_isActivated)
         setAttention(false);
@@ -1019,124 +1003,6 @@ void SurfaceWrapper::completeSplashTransition(const QSizeF &targetImplicitSize, 
     updateHasActiveCapability(ActiveControlState::MappedOrSplash, surface() && surface()->mapped());
 }
 
-#ifndef DISABLE_XWAYLAND
-void SurfaceWrapper::applyXWaylandStacking()
-{
-    if (m_wrapperAboutToRemove || m_isProxy || m_type != Type::XWayland || !shouldBeVisible()
-        || !parentItem()) {
-        return;
-    }
-
-    auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
-    if (!xwaylandSurface || xwaylandSurface->isBypassManager() || !xwaylandSurface->isX11Mapped()) {
-        return;
-    }
-
-    // Place this window relative to its visible scene neighbors instead of
-    // raising it to the absolute top. The native stack must follow the painted
-    // order for ABOVE/BELOW layers, transient windows and restored windows, so
-    // only this window is moved and the anchor is the adjacent visible managed
-    // XWayland window.
-    WXWaylandSurface *surfaceBelow = nullptr;
-    WXWaylandSurface *surfaceAbove = nullptr;
-    qreal belowZ = 0;
-    qreal aboveZ = 0;
-    int belowIndex = -1;
-    int aboveIndex = -1;
-
-    const auto &items = parentItem()->childItems();
-    const int selfIndex = items.indexOf(this);
-    if (selfIndex < 0)
-        return;
-
-    const qreal selfZ = z();
-    for (int i = 0; i < items.size(); ++i) {
-        if (i == selfIndex)
-            continue;
-
-        auto *sibling = qobject_cast<SurfaceWrapper *>(items.at(i));
-        // Descendants are positioned after this window below; using a
-        // transient that may itself be out of place as the anchor would drag
-        // this window into the wrong layer.
-        if (!sibling || sibling->m_wrapperAboutToRemove || sibling->m_isProxy
-            || sibling->m_type != Type::XWayland || !sibling->isVisible() || hasChild(sibling)) {
-            continue;
-        }
-
-        auto *siblingSurface = qobject_cast<WXWaylandSurface *>(sibling->m_shellSurface.data());
-        if (!siblingSurface || siblingSurface->isBypassManager()
-            || !siblingSurface->isX11Mapped()) {
-            continue;
-        }
-
-        const qreal siblingZ = sibling->z();
-        const bool isBelow = siblingZ < selfZ || (siblingZ == selfZ && i < selfIndex);
-        if (isBelow) {
-            if (!surfaceBelow || siblingZ > belowZ || (siblingZ == belowZ && i > belowIndex)) {
-                surfaceBelow = siblingSurface;
-                belowZ = siblingZ;
-                belowIndex = i;
-            }
-        } else if (!surfaceAbove || siblingZ < aboveZ || (siblingZ == aboveZ && i < aboveIndex)) {
-            surfaceAbove = siblingSurface;
-            aboveZ = siblingZ;
-            aboveIndex = i;
-        }
-    }
-
-    if (surfaceBelow) {
-        xwaylandSurface->restack(surfaceBelow, WXWaylandSurface::XCB_STACK_MODE_ABOVE);
-    } else if (surfaceAbove) {
-        xwaylandSurface->restack(surfaceAbove, WXWaylandSurface::XCB_STACK_MODE_BELOW);
-    } else {
-        // The only visible managed X11 window still needs to sit above hidden
-        // windows so a later workspace or minimize restore cannot put them in
-        // front of visible content.
-        xwaylandSurface->restack(nullptr, WXWaylandSurface::XCB_STACK_MODE_ABOVE);
-    }
-
-    // Transients inherit the stacking layer of their parent, so they must be
-    // placed again after the parent moved or changed layer.
-    for (auto *child : std::as_const(m_subSurfaces))
-        child->applyXWaylandStacking();
-}
-
-void SurfaceWrapper::lowerXWaylandStacking()
-{
-    if (m_wrapperAboutToRemove || m_isProxy || m_type != Type::XWayland)
-        return;
-
-    auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
-    if (!xwaylandSurface || xwaylandSurface->isBypassManager() || !xwaylandSurface->isX11Mapped()) {
-        return;
-    }
-
-    xwaylandSurface->restack(nullptr, WXWaylandSurface::XCB_STACK_MODE_BELOW);
-}
-
-void SurfaceWrapper::scheduleXWaylandStackingUpdate()
-{
-    if (m_wrapperAboutToRemove || m_isProxy || m_type != Type::XWayland
-        || m_xwaylandStackingUpdateQueued) {
-        return;
-    }
-
-    m_xwaylandStackingUpdateQueued = true;
-    // MapNotify and the first Wayland buffer commit can be ready in the same
-    // wl_event_loop_dispatch(). Queue the update so it runs after the loop has
-    // dispatched the pending X11 source as well.
-    QMetaObject::invokeMethod(this,
-                              &SurfaceWrapper::flushXWaylandStackingUpdate,
-                              Qt::QueuedConnection);
-}
-
-void SurfaceWrapper::flushXWaylandStackingUpdate()
-{
-    m_xwaylandStackingUpdateQueued = false;
-    applyXWaylandStacking();
-}
-#endif
-
 WSurface *SurfaceWrapper::surface() const
 {
     if (!m_shellSurface)
@@ -1226,9 +1092,9 @@ QSizeF SurfaceWrapper::placementSize() const
     return m_normalGeometry.size();
 }
 
+#ifndef DISABLE_XWAYLAND
 bool SurfaceWrapper::isInitialPlacementSizeReady() const
 {
-#ifndef DISABLE_XWAYLAND
     if (m_type != Type::XWayland || !m_surfaceItem)
         return true;
 
@@ -1253,10 +1119,8 @@ bool SurfaceWrapper::isInitialPlacementSizeReady() const
     // physical X11 size into the scene.  A missing dimension is unconstrained.
     return (!hasMinWidth || size.width() + 0.5 >= logicalMinimum.width())
         && (!hasMinHeight || size.height() + 0.5 >= logicalMinimum.height());
-#else
-    return true;
-#endif
 }
+#endif
 
 bool SurfaceWrapper::initialPlacementDone() const
 {
@@ -1268,6 +1132,7 @@ void SurfaceWrapper::setInitialPlacementDone(bool done)
     m_initialPlacementDone = done;
 }
 
+#ifndef DISABLE_XWAYLAND
 qreal SurfaceWrapper::initialPlacementTitlebarHeight() const
 {
     return m_initialPlacementTitlebarHeight;
@@ -1277,6 +1142,7 @@ void SurfaceWrapper::setInitialPlacementTitlebarHeight(qreal height)
 {
     m_initialPlacementTitlebarHeight = height;
 }
+#endif
 
 QPointF SurfaceWrapper::mapFromSurface(const QPointF &surfacePoint) const
 {
@@ -1504,16 +1370,14 @@ SurfaceWrapper *SurfaceWrapper::parentSurface() const
     return m_parentSurface;
 }
 
-SurfaceWrapper *SurfaceWrapper::inputPopupPlacementParent() const
+void SurfaceWrapper::updateInputPopupPosition()
 {
-    return m_inputPopupPlacementParent;
-}
-
-void SurfaceWrapper::setInputPopupPlacementParent(SurfaceWrapper *parent)
-{
-    if (m_inputPopupPlacementParent == parent)
+    if (!m_parentSurface || m_wrapperAboutToRemove)
         return;
-    m_inputPopupPlacementParent = parent;
+    if (m_ownsOutput)
+        m_ownsOutput->arrangePopupSurface(this);
+    else
+        setOwnsOutput(m_parentSurface->ownsOutput());
 }
 
 Output *SurfaceWrapper::ownsOutput() const
@@ -1656,34 +1520,57 @@ bool SurfaceWrapper::shouldUpdateNormalGeometry() const
         && !xdgSurface->handle()->current.fullscreen;
 }
 
-void SurfaceWrapper::setSurfaceState(State newSurfaceState)
+void SurfaceWrapper::requestSurfaceState(State newSurfaceState, bool animate)
 {
-    if (!checkSetSurfaceState(newSurfaceState, true))
+    if (!checkSetSurfaceState(newSurfaceState, animate)) {
+        syncXWaylandShellState();
         return;
+    }
 
-    // The exposed state changes immediately, but the shell surface is only
-    // notified at the animation's first frame: the animation captures its
-    // snapshot of the old content there, and notifying earlier makes the
-    // client resize before that snapshot, which flickers the first frame.
+    container()->endInteractiveMoveResize(this);
+
+    // The exposed state changes immediately, but when animating the shell
+    // surface is only notified at the animation's first frame: the animation
+    // captures its snapshot of the old content there, and notifying earlier
+    // makes the client resize before that snapshot, which flickers the first
+    // frame.
     abortGeometryAnimation();
     setSurfaceStateValue(newSurfaceState);
 
-    const QRectF targetGeometry = targetGeometryForState(newSurfaceState);
-    if (targetGeometry.isValid() && isVisible() && !m_sessionVisibilityChanging
-        && geometryAnimationEnabled(newSurfaceState))
-        startStateChangeAnimation(targetGeometry);
-    else
-        applySurfaceState();
+    if (animate) {
+        const QRectF targetGeometry = targetGeometryForState(newSurfaceState);
+        if (targetGeometry.isValid() && isVisible() && !m_sessionVisibilityChanging
+            && geometryAnimationEnabled(newSurfaceState)
+            && startStateChangeAnimation(targetGeometry)) {
+            return;
+        }
+
+        // A toplevel that mapped maximized has no normal size yet: the client
+        // has never committed one and shouldUpdateNormalGeometry() rejects the
+        // maximized rect.  Snapshot the maximized content now, request the
+        // client's normal size, and start the animation when that size lands.
+        // Forcing the maximized rect into m_normalGeometry here would break
+        // the restore-size invariant and make the window stay full-screen.
+        if (newSurfaceState == State::Normal && !targetGeometry.isValid()
+            && m_type == Type::XdgToplevel && isVisible()
+            && !m_sessionVisibilityChanging
+            && geometryAnimationEnabled(newSurfaceState)
+            && startDeferredRestoreAnimation()) {
+            return;
+        }
+    }
+
+    applySurfaceState();
+}
+
+void SurfaceWrapper::setSurfaceState(State newSurfaceState)
+{
+    requestSurfaceState(newSurfaceState, true);
 }
 
 void SurfaceWrapper::setSurfaceStateDirectly(State newSurfaceState)
 {
-    if (!checkSetSurfaceState(newSurfaceState))
-        return;
-
-    abortGeometryAnimation();
-    setSurfaceStateValue(newSurfaceState);
-    applySurfaceState();
+    requestSurfaceState(newSurfaceState, false);
 }
 
 QRectF SurfaceWrapper::targetGeometryForState(State state) const
@@ -1729,6 +1616,7 @@ bool SurfaceWrapper::applySurfaceState()
 
 void SurfaceWrapper::abortGeometryAnimation()
 {
+    m_pendingRestoreAnimation = false;
     if (m_geometryAnimation) {
         m_geometryAnimation->disconnect(this);
         m_geometryAnimation->deleteLater();
@@ -1849,18 +1737,6 @@ bool SurfaceWrapper::isInputPopupLike() const
     return m_type == Type::InputPopup || m_isIMCandidatePanel;
 }
 
-bool SurfaceWrapper::isXWaylandPopupLike() const
-{
-#ifndef DISABLE_XWAYLAND
-    if (m_type != Type::XWayland)
-        return false;
-    auto *x11Surface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
-    return x11Surface && x11Surface->isPopupLike();
-#else
-    return false;
-#endif
-}
-
 bool SurfaceWrapper::isIMCandidatePanel() const
 {
     return m_isIMCandidatePanel;
@@ -1922,7 +1798,21 @@ void SurfaceWrapper::setNoDecoration(bool newNoDecoration)
         return;
 
     m_noDecoration = newNoDecoration;
-    setNoCornerRadius(newNoDecoration);
+    // X11 clients cannot draw Wayland-style rounded corners themselves.  Keep
+    // the compositor radius for managed X-Wayland windows that request no
+    // server-side border (frameless or client-decorated requests, e.g. QQ);
+    // override-redirect X11 menus and tooltips stay square.
+    const bool keepXWaylandRadius = m_type == Type::XWayland
+        && !isXWaylandBypassManager()
+        && (!m_shellSurface
+            || !qobject_cast<WXWaylandSurface *>(m_shellSurface.data())->isPopupLike());
+    // Wayland clients that draw client-side decorations reserve margins
+    // outside the xdg window geometry for their shadow.  An undecorated
+    // toplevel whose content geometry fills the whole surface has no such
+    // margins and cannot round itself (for example Clash Verge with
+    // decorations disabled), so keep the compositor corner radius there.
+    const bool keepUndecoratedWaylandRadius = isUndecoratedWaylandToplevel();
+    setNoCornerRadius(newNoDecoration && !keepXWaylandRadius && !keepUndecoratedWaylandRadius);
 
     updateDecoration();
 }
@@ -2051,6 +1941,10 @@ void SurfaceWrapper::retireAnimation(QPointer<QQuickItem> &animation)
 
 void SurfaceWrapper::suspendAnimations()
 {
+    // A pending restore snapshot must not survive a render/session suspension:
+    // its target may never arrive, and the fallback timer belongs to the old
+    // visibility state.
+    m_pendingRestoreAnimation = false;
     const bool geometryPending = m_geometryAnimation;
     const bool windowPending = isWindowAnimationRunning();
     retireAnimation(m_geometryAnimation);
@@ -2088,33 +1982,24 @@ void SurfaceWrapper::setRenderingEnabled(bool enabled)
     updateVisible();
 }
 
-bool SurfaceWrapper::shouldBeVisible() const
+bool SurfaceWrapper::shouldBeVisible(bool ignoreShowDesktop) const
 {
     const bool mapped = surface() && surface()->mapped();
     // A pure splash must not depend on its child's effective visibility:
     // hiding this wrapper also hides that child, preventing later restoration.
     const bool splash = m_prelaunchSplash
         && (m_type == Type::SplashScreen || m_prelaunchSplash->isVisible());
+    const bool hasInputPopupParent = (m_type != Type::InputPopup || m_parentSurface != nullptr);
     return m_renderingEnabled && !m_hideByWorkspace && !isMinimized() && (mapped || splash)
-        && m_socketEnabled && m_hideByshowDesk && !m_confirmHideByLockScreen;
+        && m_socketEnabled && (ignoreShowDesktop || m_hideByshowDesk) && !m_confirmHideByLockScreen
+        && hasInputPopupParent;
 }
 
 void SurfaceWrapper::updateVisible()
 {
     if (m_wrapperAboutToRemove)
         return;
-    const bool isVisible = shouldBeVisible();
-    setVisible(isVisible);
-
-#ifndef DISABLE_XWAYLAND
-    if (m_xwaylandStackingVisible != isVisible) {
-        m_xwaylandStackingVisible = isVisible;
-        if (isVisible)
-            applyXWaylandStacking();
-        else
-            lowerXWaylandStacking();
-    }
-#endif
+    setVisible(shouldBeVisible());
 }
 
 void SurfaceWrapper::updateSubSurfaceStacking()
@@ -2122,13 +2007,14 @@ void SurfaceWrapper::updateSubSurfaceStacking()
     SurfaceWrapper *lastSurface = this;
     auto *container = parentItem();
     for (auto surface : std::as_const(m_subSurfaces)) {
-        // Input-method popups and XWayland popup-like surfaces are children in
-        // the ownership tree but are rendered in m_popupContainer.  They are
-        // not siblings of this surface, so they cannot participate in this
-        // child-order walk and must keep their own container stacking.
-        if (!surface || surface->parentItem() != container)
+        // A candidate panel in the popup container cannot anchor the next sibling.
+        if (!container || surface->parentItem() != container)
             continue;
-        surface->stackAfter(lastSurface);
+        // Replay the existing order. Calling SurfaceWrapper::stackAfter()
+        // here could move entries in the list we are walking.
+        surface->QQuickItem::stackAfter(lastSurface);
+        surface->updateSubSurfaceStacking();
+        surface->restackWindowAnimationAbove();
         lastSurface = surface->stackLastSurface();
     }
 }
@@ -2148,9 +2034,6 @@ void SurfaceWrapper::ensureAboveParent()
 
     // Surface that should sit directly below this child: the previous sibling's
     // top-most surface, or the parent itself if this is the first child.
-    // Cross-container popups (input-method candidates, XWayland popup-like
-    // surfaces) are not siblings here, so skip them when looking for the
-    // anchor.
     const auto &siblings = m_parentSurface->m_subSurfaces;
     const int myPos = siblings.lastIndexOf(this);
     SurfaceWrapper *below = m_parentSurface;
@@ -2190,6 +2073,11 @@ void SurfaceWrapper::geometryChange(const QRectF &newGeo, const QRectF &oldGeome
     if (shouldUpdateNormalGeometry()) {
         setNormalGeometry(newGeometry);
     }
+
+    // The deferred restore animation was waiting for the client to commit the
+    // normal size requested by the 0x0 configure.  Start it now, with the old
+    // maximized content snapshot still held by the animation item.
+    tryStartDeferredRestoreAnimation();
 
     if (widthValid() && heightValid()) {
         resize(newGeometry.size());
@@ -2351,7 +2239,6 @@ void SurfaceWrapper::beginWindowTransition(int direction,
                                                          container(),
                                                          m_windowTransition->sourceSurface(),
                                                          direction);
-    m_windowAnimation->setProperty("enableBlur", blur());
 }
 
 void SurfaceWrapper::createNewOrClose(uint direction)
@@ -2385,6 +2272,10 @@ void SurfaceWrapper::createNewOrClose(uint direction)
     case Type::XWayland: {
         m_windowAnimation = m_engine->createNewAnimation(this, container(), direction);
         m_windowAnimation->setProperty("enableBlur", blur());
+        if (direction == CLOSE_ANIMATION && closeShatterEligible()
+            && isEffectEnabled(EffectLevel::WindowCloseShatter)) {
+            m_windowAnimation->setProperty("shatter", true);
+        }
     } break;
     case Type::Layer: {
         auto *surface = qobject_cast<WLayerSurface *>(m_shellSurface);
@@ -2447,6 +2338,15 @@ void SurfaceWrapper::itemChange(ItemChange change, const ItemChangeData &data)
 {
     if (change == ItemSceneChange) {
         updateSurfaceSizeRatio();
+#ifndef DISABLE_XWAYLAND
+    } else if (change == ItemVisibleHasChanged && m_type == Type::XWayland
+               && !m_isProxy && !m_wrapperAboutToRemove && surface() && surface()->mapped()) {
+        // A minimized window stays mapped in X11 and can still take clicks.
+        if (data.boolValue)
+            raiseXWaylandStacking();
+        else if (auto *x11 = qobject_cast<WXWaylandSurface *>(m_shellSurface.data()))
+            x11->restack(nullptr, WXWaylandSurface::XCB_STACK_MODE_BELOW);
+#endif
     }
 
     return QQuickItem::itemChange(change, data);
@@ -2457,16 +2357,30 @@ void SurfaceWrapper::setSurfaceStateValue(State newSurfaceState)
     if (m_wrapperAboutToRemove)
         return;
 
+    const TileMode previousEffectiveTileMode = tileMode();
     m_previousSurfaceState.setValueBypassingBindings(m_surfaceState);
     m_surfaceState.setValueBypassingBindings(newSurfaceState);
     m_previousSurfaceState.notify();
     m_surfaceState.notify();
+    // Keep m_tileMode while temporarily fullscreen so leaveFullscreen() can
+    // return to State::Tiling with its tile mode intact (like m_tilingGeometry).
+    if (newSurfaceState != State::Tiling && newSurfaceState != State::Fullscreen
+        && m_tileMode != TileMode::None) {
+        m_tileMode = TileMode::None;
+    }
+    if (tileMode() != previousEffectiveTileMode)
+        Q_EMIT tileModeChanged();
 }
 
 void SurfaceWrapper::applyShellSurfaceState()
 {
-    if (m_wrapperAboutToRemove || m_appliedSurfaceState == m_surfaceState)
+    if (m_wrapperAboutToRemove)
         return;
+
+    if (m_appliedSurfaceState == m_surfaceState) {
+        syncXWaylandShellState();
+        return;
+    }
 
     const State newSurfaceState = m_surfaceState;
 
@@ -2514,7 +2428,23 @@ void SurfaceWrapper::applyShellSurfaceState()
     // Before recording the state, so a padding change here does not re-apply the geometry.
     updateTitleBar();
     m_appliedSurfaceState = newSurfaceState;
+    syncXWaylandShellState();
     updateVisible();
+}
+
+void SurfaceWrapper::syncXWaylandShellState()
+{
+    if (m_type != Type::XWayland || m_isProxy || !m_shellSurface || m_wrapperAboutToRemove)
+        return;
+
+    // Skip only the dimension currently in flight (applyShellSurfaceState()
+    // will write it at the animation's first frame), while still syncing
+    // unchanged dimensions and the orthogonal minimized flag immediately.
+    if ((m_surfaceState == State::Maximized) == (m_appliedSurfaceState == State::Maximized))
+        m_shellSurface->setMaximize(m_surfaceState == State::Maximized);
+    if ((m_surfaceState == State::Fullscreen) == (m_appliedSurfaceState == State::Fullscreen))
+        m_shellSurface->setFullScreen(m_surfaceState == State::Fullscreen);
+    m_shellSurface->setMinimize(m_minimized);
 }
 
 void SurfaceWrapper::onAnimationReady()
@@ -2555,6 +2485,105 @@ bool SurfaceWrapper::startStateChangeAnimation(const QRectF &targetGeometry)
     ok = QMetaObject::invokeMethod(m_geometryAnimation, "start");
     Q_ASSERT(ok);
     return ok;
+}
+
+bool SurfaceWrapper::startDeferredRestoreAnimation()
+{
+    if (!m_renderingEnabled || m_sessionVisibilityChanging || !container())
+        return false;
+    if (m_geometryAnimation) // animation running
+        return false;
+
+    // Create the animation before notifying the client.  GeometryAnimation's
+    // frontEffect captures the current (maximized) content here; the source is
+    // hidden while the client restores its normal size.
+    const QRectF maximizedGeometry = geometry();
+    m_geometryAnimation =
+        m_engine->createGeometryAnimation(this, maximizedGeometry, maximizedGeometry, container());
+    if (!m_geometryAnimation)
+        return false;
+    m_geometryAnimation->setProperty("enableBlur", blur());
+    QObject::connect(m_geometryAnimation, SIGNAL(finished()), this, SLOT(onAnimationFinished()));
+    QObject::connect(m_surfaceItem,
+                     &WSurfaceItem::implicitWidthChanged,
+                     this,
+                     &SurfaceWrapper::onDeferredRestoreSizeChanged,
+                     Qt::UniqueConnection);
+    QObject::connect(m_surfaceItem,
+                     &WSurfaceItem::implicitHeightChanged,
+                     this,
+                     &SurfaceWrapper::onDeferredRestoreSizeChanged,
+                     Qt::UniqueConnection);
+    m_pendingRestoreAnimation = true;
+
+    // Notify the client that it is normal and let it choose its size.  Do not
+    // apply a geometry: the target is the rect it commits, which is not known
+    // yet.  The animation item keeps the maximized snapshot on screen until
+    // geometryChange() supplies that rect.
+    applyShellSurfaceState();
+    resetXdgToplevelSize();
+
+    // A client that never commits a new size must not leave the window frozen
+    // on the snapshot.  One frame is normally enough; allow some slack for a
+    // busy client, then land the state without animation.  The serial keeps a
+    // previous restore's timer from cancelling a newer one.
+    const quint64 serial = ++m_deferredRestoreSerial;
+    QTimer::singleShot(250, this, [this, serial] {
+        if (m_pendingRestoreAnimation && serial == m_deferredRestoreSerial)
+            finishDeferredRestoreAnimation();
+    });
+    return true;
+}
+
+void SurfaceWrapper::finishDeferredRestoreAnimation()
+{
+    if (!m_pendingRestoreAnimation)
+        return;
+
+    m_pendingRestoreAnimation = false;
+    abortGeometryAnimation();
+    applySurfaceState();
+}
+
+void SurfaceWrapper::onDeferredRestoreSizeChanged()
+{
+    if (!m_pendingRestoreAnimation || !m_surfaceItem || !isNormal())
+        return;
+
+    const qreal width = m_surfaceItem->implicitWidth();
+    const qreal height = m_surfaceItem->implicitHeight();
+    if (width <= 0 || height <= 0)
+        return;
+
+    // Do not assign width/height here: that would turn the wrapper's implicit
+    // size into an explicit one and freeze every later interactive resize.
+    // The wrapper follows the surface item's implicit size, exactly as in the
+    // normal restore path; only the restore rect and the animation target have
+    // to be supplied explicitly.
+    if (m_normalGeometry.isEmpty()) {
+        setNormalGeometry(QRectF(alignToPixelGrid(position()), QSizeF(width, height)));
+    }
+
+    tryStartDeferredRestoreAnimation();
+}
+
+void SurfaceWrapper::tryStartDeferredRestoreAnimation()
+{
+    if (!m_pendingRestoreAnimation || !isNormal() || m_normalGeometry.isEmpty()
+        || !m_geometryAnimation) {
+        return;
+    }
+
+    const QPointer<QQuickItem> animation = m_geometryAnimation;
+    m_pendingRestoreAnimation = false;
+    animation->setProperty("toGeometry", m_normalGeometry);
+
+    // Let the geometry/layout pass triggered by the client's normal-size
+    // commit settle before the animation reads toGeometry.
+    if (!QMetaObject::invokeMethod(animation.data(), "start", Qt::QueuedConnection)) {
+        abortGeometryAnimation();
+        applySurfaceState();
+    }
 }
 
 void SurfaceWrapper::onWindowAnimationFinished()
@@ -2623,9 +2652,6 @@ void SurfaceWrapper::onMappedChanged()
         }
     }
 
-    if (mapped)
-        tryFlushPendingActivation();
-
     if (m_coverContent) {
         m_coverContent->setProperty("mapped", mapped);
     }
@@ -2633,10 +2659,15 @@ void SurfaceWrapper::onMappedChanged()
     // Splash can't call onMappedChanged, just use mapped state to update
     updateHasActiveCapability(ActiveControlState::MappedOrSplash, mapped);
     updateFocusControlState(FocusControlState::Mapped, mapped);
+
+    if (mapped)
+        tryFlushPendingActivation();
+
     updateVisible();
+
 #ifndef DISABLE_XWAYLAND
     if (mapped)
-        scheduleXWaylandStackingUpdate();
+        scheduleActiveXWaylandRaise();
 #endif
 }
 
@@ -2710,6 +2741,7 @@ void SurfaceWrapper::setHideByShowDesk(bool show)
         return;
 
     m_hideByshowDesk = show;
+    updateVisible();
 }
 
 void SurfaceWrapper::setHideByLockScreen(bool hide)
@@ -2775,6 +2807,8 @@ void SurfaceWrapper::initializeFrameGeometry()
     connect(this, &SurfaceWrapper::visibleDecorationChanged, this, &SurfaceWrapper::updateFrameGeometry);
     connect(this, &SurfaceWrapper::surfaceItemCreated, this, &SurfaceWrapper::updateFrameGeometry);
     connect(this, &SurfaceWrapper::prelaunchSplashChanged, this, &SurfaceWrapper::updateFrameGeometry);
+    connect(this, &QQuickItem::widthChanged, this, &SurfaceWrapper::cancelWobble);
+    connect(this, &QQuickItem::heightChanged, this, &SurfaceWrapper::cancelWobble);
     bindWindowEffectsConfig();
 }
 
@@ -2795,6 +2829,14 @@ void SurfaceWrapper::applyEffectMask(EffectMask nextMask)
         Q_EMIT borderChanged();
     if (diff & effectFeatureBit(EffectLevel::BackgroundEffect))
         Q_EMIT blurChanged();
+    if (diff & effectFeatureBit(EffectLevel::WindowDragTranslucency))
+        updateDragTranslucency();
+    if (diff & effectFeatureBit(EffectLevel::WindowWobble)) {
+        if (!isEffectEnabled(EffectLevel::WindowWobble))
+            cancelWobble();
+        else if (m_dragActive && m_dragMoving)
+            updateMoveEffects();
+    }
 }
 
 void SurfaceWrapper::onEffectConfigValueChanged(const QString &key, const QVariant &value)
@@ -2869,7 +2911,14 @@ void SurfaceWrapper::updateFrameGeometry()
     // Static QQuickWindow::graphicsApi() can report the RHI API for the software scene graph.
     // Proxies round on the radius alone: a client-side decorated source has no decoration
     // item, but its thumbnail still needs a frame to clip the scaled content.
-    const bool rounded = (m_decoration || m_isProxy) && m_visibleDecoration && !m_noCornerRadius
+    const bool xwaylandRounded = m_type == Type::XWayland
+        && !isXWaylandBypassManager()
+        && (!m_shellSurface
+            || !qobject_cast<WXWaylandSurface *>(m_shellSurface.data())->isPopupLike());
+    const bool undecoratedWaylandRounded = isUndecoratedWaylandToplevel();
+    const bool rounded = (m_decoration || m_isProxy || xwaylandRounded || undecoratedWaylandRounded)
+        && m_visibleDecoration
+        && !m_noCornerRadius
         && QQuickWindow::sceneGraphBackend() != QStringLiteral("software");
     const FrameGeometry geometry(QRectF(QPointF(), item ? item->size() : QSizeF()),
                                  rounded ? radius() : 0);
@@ -2997,15 +3046,22 @@ void SurfaceWrapper::setBorderVisible(bool visible)
 
 void SurfaceWrapper::minimize(bool onAnimation)
 {
+    minimizeImpl(onAnimation, MinimizeScope::WithTransients);
+}
+
+void SurfaceWrapper::minimizeImpl(bool onAnimation, MinimizeScope scope)
+{
     if (m_wrapperAboutToRemove)
         return;
 
-    if (m_minimized)
+    if (m_minimized) {
+        syncXWaylandShellState();
         return;
+    }
 
-    // The parent container may reject state changes during interactive edge resize.
-    if (container()->filterSurfaceStateChange(this, m_surfaceState, m_surfaceState))
-        return;
+    // End any interactive move/resize before minimizing.
+    if (container())
+        container()->endInteractiveMoveResize(this);
 
     abortGeometryAnimation();
 
@@ -3018,7 +3074,8 @@ void SurfaceWrapper::minimize(bool onAnimation)
 
     // Keep modal/parent minimize linkage ahead of this surface's own state change
     // so focus fallback never sees the parent in the old state first.
-    if (modal() && m_parentSurface && !m_parentSurface->isMinimized())
+    if (scope == MinimizeScope::WithTransients && modal() && m_parentSurface
+        && !m_parentSurface->isMinimized())
         m_parentSurface->minimize(false);
 
     m_shellSurface->setMinimize(true);
@@ -3029,11 +3086,13 @@ void SurfaceWrapper::minimize(bool onAnimation)
     updateFocusControlState(FocusControlState::UnMinimized, false);
     updateVisible();
 
-    for (SurfaceWrapper *child : std::as_const(m_subSurfaces)) {
-        if (child->modal())
-            continue; // Modal children stay visible when parent is minimized.
-        if (!child->isMinimized())
-            child->minimize(false);
+    if (scope == MinimizeScope::WithTransients) {
+        for (SurfaceWrapper *child : std::as_const(m_subSurfaces)) {
+            if (child->modal())
+                continue; // Modal children stay visible when parent is minimized.
+            if (!child->isMinimized())
+                child->minimize(false);
+        }
     }
 
     if (onAnimation)
@@ -3042,11 +3101,23 @@ void SurfaceWrapper::minimize(bool onAnimation)
 
 void SurfaceWrapper::restoreFromMinimized(bool onAnimation)
 {
+    doRestoreMinimized(onAnimation, true);
+}
+
+void SurfaceWrapper::restoreFromMinimizedSilently(bool onAnimation)
+{
+    doRestoreMinimized(onAnimation, false);
+}
+
+void SurfaceWrapper::doRestoreMinimized(bool onAnimation, bool requestActivation)
+{
     if (m_wrapperAboutToRemove)
         return;
 
-    if (!m_minimized && m_hideByshowDesk)
+    if (!m_minimized && m_hideByshowDesk) {
+        syncXWaylandShellState();
         return;
+    }
     if (!m_hideByshowDesk)
         setHideByShowDesk(true);
 
@@ -3056,17 +3127,20 @@ void SurfaceWrapper::restoreFromMinimized(bool onAnimation)
         updateVisible();
     } else {
         if (modal() && m_parentSurface && m_parentSurface->isMinimized())
-            m_parentSurface->restoreFromMinimized(false);
+            m_parentSurface->doRestoreMinimized(false, requestActivation);
 
         updateFocusControlState(FocusControlState::UnMinimized, true);
-        updateHasActiveCapability(ActiveControlState::UnMinimized, true);
+        if (requestActivation)
+            updateHasActiveCapability(ActiveControlState::UnMinimized, true);
+        else
+            setActiveCapabilitySilently(ActiveControlState::UnMinimized, true);
 
         m_shellSurface->setMinimize(false);
         updateVisible();
 
         for (SurfaceWrapper *child : std::as_const(m_subSurfaces)) {
             if (child->isMinimized())
-                child->restoreFromMinimized(false);
+                child->doRestoreMinimized(false, requestActivation);
         }
     }
 
@@ -3084,8 +3158,10 @@ void SurfaceWrapper::maximize()
     }
 
     // A fullscreen window must be un-fullscreened before it can be maximized.
-    if (m_surfaceState == State::Fullscreen || !isMaximizable())
+    if (m_surfaceState == State::Fullscreen || !isMaximizable()) {
+        syncXWaylandShellState();
         return;
+    }
 
     setSurfaceState(State::Maximized);
 }
@@ -3099,8 +3175,10 @@ void SurfaceWrapper::unmaximize()
         return;
     }
 
-    if (m_surfaceState != State::Maximized)
+    if (m_surfaceState != State::Maximized) {
+        syncXWaylandShellState();
         return;
+    }
 
     setSurfaceState(State::Normal);
 }
@@ -3132,6 +3210,606 @@ bool SurfaceWrapper::supportsTileMode(TileMode mode) const
     Q_UNREACHABLE_RETURN(false);
 }
 
+SurfaceWrapper::TileMode SurfaceWrapper::tileMode() const
+{
+    return m_surfaceState == State::Tiling ? m_tileMode : TileMode::None;
+}
+
+quint64 SurfaceWrapper::interactiveMoveResizeCount() const
+{
+    return m_interactiveMoveResizeCount;
+}
+
+void SurfaceWrapper::incrementInteractiveMoveResizeCount()
+{
+    ++m_interactiveMoveResizeCount;
+    Q_EMIT interactiveMoveResizeCountChanged();
+}
+
+bool SurfaceWrapper::dragEffectsEligible() const
+{
+    if (m_isProxy || m_wrapperAboutToRemove)
+        return false;
+    if (m_type != Type::XdgToplevel && m_type != Type::XWayland)
+        return false;
+    if (isInputPopupLike())
+        return false;
+#ifndef DISABLE_XWAYLAND
+    if (m_type == Type::XWayland && isXWaylandBypassManager())
+        return false;
+#endif
+    if (!m_surfaceItem || !surface() || !surface()->mapped())
+        return false;
+    return true;
+}
+
+bool SurfaceWrapper::closeShatterEligible() const
+{
+    if (m_isProxy || m_wrapperAboutToRemove)
+        return false;
+    if (m_type != Type::XdgToplevel && m_type != Type::XWayland)
+        return false;
+    if (isInputPopupLike())
+        return false;
+#ifndef DISABLE_XWAYLAND
+    if (m_type == Type::XWayland && isXWaylandBypassManager())
+        return false;
+#endif
+    return m_surfaceItem != nullptr;
+}
+
+void SurfaceWrapper::beginInteractiveMoveResize(bool moving, const QPointF &grabLocal)
+{
+    if (!dragEffectsEligible()) {
+        cancelWobble();
+        m_dragActive = 0;
+        m_dragMoving = 0;
+        updateDragTranslucency();
+        return;
+    }
+    if (m_wobbleActive)
+        cancelWobble();
+    m_dragActive = 1;
+    m_dragMoving = moving ? 1 : 0;
+    m_wobbleGrabLocal = grabLocal;
+    updateMoveEffects();
+}
+
+void SurfaceWrapper::endInteractiveMoveResize()
+{
+    if (!m_dragActive && !m_dragMoving)
+        return;
+    m_dragActive = 0;
+    m_dragMoving = 0;
+    updateMoveEffects();
+}
+
+void SurfaceWrapper::updateMoveEffects()
+{
+    updateDragTranslucency();
+
+    const bool shouldWobble = m_dragActive && m_dragMoving && dragEffectsEligible()
+        && isEffectEnabled(EffectLevel::WindowWobble)
+        && QQuickWindow::sceneGraphBackend() != QStringLiteral("software");
+    if (shouldWobble) {
+        if (!m_wobbleActive)
+            startWobble(m_wobbleGrabLocal);
+        else
+            m_wobbleDragging = 1;
+    } else if (m_wobbleActive && m_wobbleDragging) {
+        m_wobbleDragging = 0;
+    }
+}
+
+void SurfaceWrapper::updateDragTranslucency()
+{
+    const bool active = m_dragActive && dragEffectsEligible()
+        && isEffectEnabled(EffectLevel::WindowDragTranslucency);
+    if (!active && !m_dragOpacityAnimation)
+        return;
+    animateDragOpacity(active ? 0.8 : 1.0);
+}
+
+void SurfaceWrapper::animateDragOpacity(qreal target)
+{
+    if (!m_dragOpacityAnimation) {
+        m_dragOpacityAnimation = new QPropertyAnimation(this, "opacity", this);
+        m_dragOpacityAnimation->setDuration(250);
+        m_dragOpacityAnimation->setEasingCurve(QEasingCurve::OutCubic);
+    }
+    if (qFuzzyCompare(opacity(), target)) {
+        m_dragOpacityAnimation->stop();
+        return;
+    }
+    m_dragOpacityAnimation->stop();
+    m_dragOpacityAnimation->setStartValue(opacity());
+    m_dragOpacityAnimation->setEndValue(target);
+    m_dragOpacityAnimation->start();
+}
+
+namespace {
+constexpr int kWobbleControlColumns = 4;
+constexpr int kWobbleControlRows = 4;
+constexpr int kWobbleControlCount = kWobbleControlColumns * kWobbleControlRows;
+// KWin wobblywindows default parameter set (stiffness, drag, move factor).
+constexpr qreal kWobbleStiffness = 0.15;
+constexpr qreal kWobbleDrag = 0.80;
+constexpr qreal kWobbleMoveFactor = 0.10;
+constexpr qreal kWobbleMinAcceleration = 0.0;
+constexpr qreal kWobbleMaxAcceleration = 1000.0;
+constexpr qreal kWobbleMinVelocity = 0.0;
+constexpr qreal kWobbleMaxVelocity = 1000.0;
+constexpr qreal kWobbleStopAcceleration = 0.5;
+constexpr qreal kWobbleStopVelocity = 0.5;
+constexpr qreal kWobbleStepMs = 10.0;
+
+QPointF clampWobbleVector(QPointF vec, qreal minimum, qreal maximum)
+{
+    if (qAbs(vec.x()) < minimum)
+        vec.setX(0.0);
+    else if (qAbs(vec.x()) > maximum)
+        vec.setX(vec.x() > 0.0 ? maximum : -maximum);
+    if (qAbs(vec.y()) < minimum)
+        vec.setY(0.0);
+    else if (qAbs(vec.y()) > maximum)
+        vec.setY(vec.y() > 0.0 ? maximum : -maximum);
+    return vec;
+}
+
+void smoothWobbleRing(QVector<QPointF> &data, QVector<QPointF> &buffer)
+{
+    buffer.resize(kWobbleControlCount);
+    for (int row = 0; row < kWobbleControlRows; ++row) {
+        for (int column = 0; column < kWobbleControlColumns; ++column) {
+            const int index = row * kWobbleControlColumns + column;
+            const bool top = row == 0;
+            const bool bottom = row == kWobbleControlRows - 1;
+            const bool left = column == 0;
+            const bool right = column == kWobbleControlColumns - 1;
+            const bool corner = (top || bottom) && (left || right);
+            const bool border = !corner && (top || bottom || left || right);
+
+            int neighbours[8];
+            int count = 0;
+            if (corner) {
+                const int inwardRow = top ? 1 : -1;
+                const int inwardColumn = left ? 1 : -1;
+                neighbours[count++] = (row) * kWobbleControlColumns + (column + inwardColumn);
+                neighbours[count++] = (row + inwardRow) * kWobbleControlColumns + column;
+                neighbours[count++] =
+                    (row + inwardRow) * kWobbleControlColumns + (column + inwardColumn);
+            } else if (border) {
+                if (top || bottom) {
+                    const int inwardRow = top ? 1 : -1;
+                    neighbours[count++] = row * kWobbleControlColumns + column - 1;
+                    neighbours[count++] = row * kWobbleControlColumns + column + 1;
+                    neighbours[count++] = (row + inwardRow) * kWobbleControlColumns + column;
+                    neighbours[count++] = (row + inwardRow) * kWobbleControlColumns + column - 1;
+                    neighbours[count++] = (row + inwardRow) * kWobbleControlColumns + column + 1;
+                } else {
+                    const int inwardColumn = left ? 1 : -1;
+                    neighbours[count++] = (row - 1) * kWobbleControlColumns + column;
+                    neighbours[count++] = (row + 1) * kWobbleControlColumns + column;
+                    neighbours[count++] = row * kWobbleControlColumns + column + inwardColumn;
+                    neighbours[count++] =
+                        (row - 1) * kWobbleControlColumns + column + inwardColumn;
+                    neighbours[count++] =
+                        (row + 1) * kWobbleControlColumns + column + inwardColumn;
+                }
+            } else {
+                for (int dr = -1; dr <= 1; ++dr) {
+                    for (int dc = -1; dc <= 1; ++dc) {
+                        if (dr == 0 && dc == 0)
+                            continue;
+                        neighbours[count++] =
+                            (row + dr) * kWobbleControlColumns + (column + dc);
+                    }
+                }
+            }
+
+            const qreal selfWeight = corner ? 3.0 : (border ? 5.0 : 8.0);
+            const qreal totalWeight = corner ? 6.0 : (border ? 10.0 : 16.0);
+            QPointF value = data.at(index) * selfWeight;
+            for (int i = 0; i < count; ++i)
+                value += data.at(neighbours[i]);
+            buffer[index] = value / totalWeight;
+        }
+    }
+    data.swap(buffer);
+}
+} // namespace
+
+void SurfaceWrapper::startWobble(const QPointF &grabLocal)
+{
+    if (m_wobbleActive)
+        cancelWobble();
+    if (!m_engine || !dragEffectsEligible() || !isEffectEnabled(EffectLevel::WindowWobble)
+        || QQuickWindow::sceneGraphBackend() == QStringLiteral("software")
+        || width() < 4 || height() < 4)
+        return;
+
+    // The layer's default sourceRect is used: a negative/expanded sourceRect
+    // breaks the offscreen QSGRhiLayer capture on this Vulkan backend.
+    m_wobbleMargin = 0;
+
+    const qreal w = width();
+    const qreal h = height();
+    const qreal x = position().x();
+    const qreal y = position().y();
+    const qreal xLength = w / qreal(kWobbleControlColumns - 1);
+    const qreal yLength = h / qreal(kWobbleControlRows - 1);
+
+    m_wobbleControlPositions.resize(kWobbleControlCount);
+    m_wobbleControlOrigins.resize(kWobbleControlCount);
+    m_wobbleControlVelocities.fill(QPointF(), kWobbleControlCount);
+    m_wobbleControlAccelerations.fill(QPointF(), kWobbleControlCount);
+    m_wobbleConstraints.fill(0, kWobbleControlCount);
+    for (int row = 0; row < kWobbleControlRows; ++row) {
+        for (int column = 0; column < kWobbleControlColumns; ++column) {
+            const int index = row * kWobbleControlColumns + column;
+            const QPointF point(x + column * xLength, y + row * yLength);
+            m_wobbleControlPositions[index] = point;
+            m_wobbleControlOrigins[index] = point;
+        }
+    }
+    const QPointF grab(qBound(0.0, grabLocal.x(), w), qBound(0.0, grabLocal.y(), h));
+    const int pickedColumn =
+        qBound(0, int(grab.x() / xLength + 0.5), kWobbleControlColumns - 1);
+    const int pickedRow =
+        qBound(0, int(grab.y() / yLength + 0.5), kWobbleControlRows - 1);
+    m_wobbleConstraints[pickedRow * kWobbleControlColumns + pickedColumn] = 1;
+
+    m_wobbleOffsets.resize(WobbleGrid::VertexCount);
+
+    auto *layer = QQuickItemPrivate::get(this)->layer();
+    layer->setSmooth(true);
+    layer->setLive(true);
+    layer->setEffect(m_engine->wobbleEffectComponent());
+    layer->setEnabled(true);
+    if (!m_wobbleEffect) {
+        layer->setEnabled(false);
+        return;
+    }
+
+    wobbleUpdateOffsets();
+    m_wobbleActive = 1;
+    m_wobbleDragging = 1;
+    m_wobbleAccumulator = 0;
+    m_wobbleClock.restart();
+    if (!m_wobbleAnimation) {
+        // Advanced by WOutputRenderWindow's per-output QAnimationDriver, so
+        // the spring simulation runs once per rendered frame instead of on a
+        // timer that drifts against vsync.
+        m_wobbleAnimation = new QVariantAnimation(this);
+        m_wobbleAnimation->setStartValue(0.0);
+        m_wobbleAnimation->setEndValue(1.0);
+        m_wobbleAnimation->setDuration(3600000);
+        m_wobbleAnimation->setLoopCount(-1);
+        connect(m_wobbleAnimation, &QVariantAnimation::valueChanged,
+                this, &SurfaceWrapper::wobbleTick);
+    }
+    applyWobbleOffsets();
+    m_wobbleAnimation->start();
+}
+
+void SurfaceWrapper::cancelWobble()
+{
+    if (!m_wobbleActive && !m_wobbleEffect)
+        return;
+    if (m_wobbleAnimation)
+        m_wobbleAnimation->stop();
+    m_wobbleActive = 0;
+    m_wobbleDragging = 0;
+    m_wobbleOffsets.clear();
+    m_wobbleControlPositions.clear();
+    m_wobbleControlVelocities.clear();
+    m_wobbleControlAccelerations.clear();
+    m_wobbleControlOrigins.clear();
+    m_wobbleControlBuffer.clear();
+    m_wobbleConstraints.clear();
+    auto *layer = QQuickItemPrivate::get(this)->layer();
+    if (layer->enabled())
+        layer->setEnabled(false);
+    m_wobbleEffect.clear();
+}
+
+void SurfaceWrapper::attachWobbleEffect(QQuickItem *effect)
+{
+    m_wobbleEffect = effect;
+    applyWobbleOffsets();
+}
+
+void SurfaceWrapper::applyWobbleOffsets()
+{
+    if (auto *effect = qobject_cast<WobbleLayerEffect *>(m_wobbleEffect.data()))
+        effect->setWobbleMesh(m_wobbleOffsets, m_wobbleMargin);
+}
+
+bool SurfaceWrapper::wobbleStep(qreal timeMs)
+{
+    const QRectF rect(position(), size());
+    if (rect.isEmpty() || m_wobbleControlPositions.size() != kWobbleControlCount)
+        return false;
+
+    const qreal x = rect.x();
+    const qreal y = rect.y();
+    const qreal width = rect.width();
+    const qreal height = rect.height();
+    const qreal xLength = width / qreal(kWobbleControlColumns - 1);
+    const qreal yLength = height / qreal(kWobbleControlRows - 1);
+
+    for (int row = 0; row < kWobbleControlRows; ++row) {
+        for (int column = 0; column < kWobbleControlColumns; ++column) {
+            const int index = row * kWobbleControlColumns + column;
+            m_wobbleControlOrigins[index] = QPointF(x + column * xLength, y + row * yLength);
+
+            if (m_wobbleConstraints.at(index)) {
+                m_wobbleControlAccelerations[index] =
+                    (m_wobbleControlOrigins.at(index) - m_wobbleControlPositions.at(index))
+                    * kWobbleStiffness;
+                continue;
+            }
+
+            static constexpr int kNeighbourOffsets[4][2] = {
+                { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }
+            };
+            QPointF force;
+            int neighbourCount = 0;
+            for (const auto &offset : kNeighbourOffsets) {
+                const int neighbourRow = row + offset[0];
+                const int neighbourColumn = column + offset[1];
+                if (neighbourRow < 0 || neighbourRow >= kWobbleControlRows
+                    || neighbourColumn < 0 || neighbourColumn >= kWobbleControlColumns) {
+                    continue;
+                }
+                const int neighbourIndex =
+                    neighbourRow * kWobbleControlColumns + neighbourColumn;
+                const QPointF restDelta(offset[1] * xLength, offset[0] * yLength);
+                force += m_wobbleControlPositions.at(neighbourIndex)
+                    - m_wobbleControlPositions.at(index) - restDelta;
+                ++neighbourCount;
+            }
+            if (neighbourCount > 0)
+                force /= qreal(neighbourCount);
+            m_wobbleControlAccelerations[index] = force * kWobbleStiffness;
+        }
+    }
+
+    smoothWobbleRing(m_wobbleControlAccelerations, m_wobbleControlBuffer);
+
+    qreal accelerationSum = 0.0;
+    for (int i = 0; i < kWobbleControlCount; ++i) {
+        const QPointF acceleration = clampWobbleVector(
+            m_wobbleControlAccelerations.at(i), kWobbleMinAcceleration, kWobbleMaxAcceleration);
+        m_wobbleControlAccelerations[i] = acceleration;
+        m_wobbleControlVelocities[i] =
+            acceleration * timeMs + m_wobbleControlVelocities.at(i) * kWobbleDrag;
+        accelerationSum += qAbs(acceleration.x()) + qAbs(acceleration.y());
+    }
+
+    smoothWobbleRing(m_wobbleControlVelocities, m_wobbleControlBuffer);
+
+    qreal velocitySum = 0.0;
+    for (int i = 0; i < kWobbleControlCount; ++i) {
+        const QPointF velocity = clampWobbleVector(
+            m_wobbleControlVelocities.at(i), kWobbleMinVelocity, kWobbleMaxVelocity);
+        m_wobbleControlVelocities[i] = velocity;
+        m_wobbleControlPositions[i] += velocity * timeMs * kWobbleMoveFactor;
+        velocitySum += qAbs(velocity.x()) + qAbs(velocity.y());
+    }
+
+    const bool wobbling =
+        !(accelerationSum < kWobbleStopAcceleration && velocitySum < kWobbleStopVelocity);
+    if (!m_wobbleDragging && !wobbling)
+        return false;
+    return true;
+}
+
+void SurfaceWrapper::wobbleUpdateOffsets()
+{
+    const int vertexCount = WobbleGrid::VertexCount;
+    if (m_wobbleOffsets.size() != vertexCount)
+        m_wobbleOffsets.resize(vertexCount);
+    if (m_wobbleControlPositions.size() != kWobbleControlCount)
+        return;
+
+    const QRectF rect(position(), size());
+    const qreal width = rect.width();
+    const qreal height = rect.height();
+    const qreal xLength = width / qreal(kWobbleControlColumns - 1);
+    const qreal yLength = height / qreal(kWobbleControlRows - 1);
+
+    QPointF displacements[kWobbleControlCount];
+    for (int row = 0; row < kWobbleControlRows; ++row) {
+        for (int column = 0; column < kWobbleControlColumns; ++column) {
+            const int index = row * kWobbleControlColumns + column;
+            const QPointF origin(rect.x() + column * xLength, rect.y() + row * yLength);
+            displacements[index] = m_wobbleControlPositions.at(index) - origin;
+        }
+    }
+
+    int vertexIndex = 0;
+    for (int row = 0; row <= WobbleGrid::Rows; ++row) {
+        const qreal v = qreal(row) / WobbleGrid::Rows;
+        const qreal oneMinusV = 1.0 - v;
+        const qreal py[4] = {
+            oneMinusV * oneMinusV * oneMinusV,
+            3.0 * oneMinusV * oneMinusV * v,
+            3.0 * oneMinusV * v * v,
+            v * v * v
+        };
+        for (int column = 0; column <= WobbleGrid::Columns; ++column) {
+            const qreal u = qreal(column) / WobbleGrid::Columns;
+            const qreal oneMinusU = 1.0 - u;
+            const qreal px[4] = {
+                oneMinusU * oneMinusU * oneMinusU,
+                3.0 * oneMinusU * oneMinusU * u,
+                3.0 * oneMinusU * u * u,
+                u * u * u
+            };
+            QPointF offset;
+            for (int controlRow = 0; controlRow < kWobbleControlRows; ++controlRow) {
+                for (int controlColumn = 0; controlColumn < kWobbleControlColumns;
+                     ++controlColumn) {
+                    offset += px[controlColumn] * py[controlRow]
+                        * displacements[controlRow * kWobbleControlColumns + controlColumn];
+                }
+            }
+            m_wobbleOffsets[vertexIndex++] = offset;
+        }
+    }
+}
+
+void SurfaceWrapper::wobbleTick()
+{
+    if (!m_wobbleActive)
+        return;
+    const qreal elapsedMs = m_wobbleClock.nsecsElapsed() / 1000000.0;
+    m_wobbleClock.restart();
+    if (elapsedMs <= 0.0)
+        return;
+
+    m_wobbleAccumulator += qMin(elapsedMs, 50.0);
+    while (m_wobbleAccumulator >= kWobbleStepMs) {
+        m_wobbleAccumulator -= kWobbleStepMs;
+        if (!wobbleStep(kWobbleStepMs)) {
+            cancelWobble();
+            return;
+        }
+    }
+    wobbleUpdateOffsets();
+    applyWobbleOffsets();
+}
+
+void SurfaceWrapper::restorePlacement(Output *targetOutput,
+                                      State targetState,
+                                      TileMode targetTileMode,
+                                      const QRectF &targetGeometry,
+                                      const QRectF &targetNormalGeometry,
+                                      const QRectF &targetNormalArea,
+                                      const QRectF &targetTilingGeometry,
+                                      bool allowClearNormalGeometry)
+{
+    if (m_wrapperAboutToRemove || !targetOutput)
+        return;
+
+    abortGeometryAnimation();
+
+    const QRectF workArea = targetOutput->validGeometryForSurface(this);
+    const QRectF fullArea = (desktop() && desktop()->outputs())
+        ? desktop()->outputs()->outputState(targetOutput)->geometry()
+        : targetOutput->geometry();
+    const QRectF effectiveNormalArea = !workArea.isEmpty() ? workArea : targetNormalArea;
+
+    if (m_ownsOutput != targetOutput) {
+        // Suppress InitialPlacement auto-cascading while attaching to targetOutput;
+        // restorePlacement() applies the saved geometry and state explicitly below.
+        const bool wasAutomatic = m_positionAutomatic;
+        m_positionAutomatic = false;
+        const auto restoreAuto = qScopeGuard([this, wasAutomatic] {
+            m_positionAutomatic = wasAutomatic;
+        });
+        setOwnsOutput(targetOutput);
+    }
+
+    setFullscreenGeometry(fullArea);
+    setMaximizedGeometry(workArea);
+
+    switch (targetState) {
+    case State::Normal: {
+        const QRectF liveRect = (targetGeometry.isValid() && !targetGeometry.isEmpty())
+            ? targetGeometry
+            : targetNormalGeometry;
+        if (m_surfaceState != State::Normal) {
+            if (liveRect.isValid() && !liveRect.isEmpty())
+                setNormalGeometry(liveRect);
+            setSurfaceStateDirectly(State::Normal);
+            if (liveRect.isValid() && !liveRect.isEmpty()) {
+                const QPointF alignedPos = alignToPixelGrid(liveRect.topLeft());
+                if (position() != alignedPos)
+                    setPosition(alignedPos);
+            }
+        } else if (liveRect.isValid() && !liveRect.isEmpty()) {
+            const QPointF alignedPos = alignToPixelGrid(liveRect.topLeft());
+            if (position() != alignedPos)
+                setPosition(alignedPos);
+            if (!liveRect.size().isEmpty() && size() != liveRect.size())
+                resize(liveRect.size());
+            setNormalGeometry(QRectF(alignedPos, liveRect.size()));
+        }
+        if (!effectiveNormalArea.isEmpty())
+            setNormalGeometryArea(effectiveNormalArea);
+        break;
+    }
+    case State::Maximized: {
+        if (m_surfaceState != State::Maximized) {
+            setSurfaceStateDirectly(State::Maximized);
+        } else if (m_maximizedGeometry.isValid() && !m_maximizedGeometry.isEmpty()) {
+            const QPointF alignedPos = alignToPixelGrid(m_maximizedGeometry.topLeft());
+            if (position() != alignedPos)
+                setPosition(alignedPos);
+            if (size() != m_maximizedGeometry.size())
+                resize(m_maximizedGeometry.size());
+        }
+        if (targetNormalGeometry.isValid() && !targetNormalGeometry.isEmpty())
+            setNormalGeometry(targetNormalGeometry);
+        else if (allowClearNormalGeometry)
+            setNormalGeometry(QRectF());
+        if (!effectiveNormalArea.isEmpty())
+            setNormalGeometryArea(effectiveNormalArea);
+        break;
+    }
+    case State::Fullscreen: {
+        if (m_surfaceState != State::Fullscreen) {
+            setSurfaceStateDirectly(State::Fullscreen);
+        } else if (m_fullscreenGeometry.isValid() && !m_fullscreenGeometry.isEmpty()) {
+            const QPointF alignedPos = alignToPixelGrid(m_fullscreenGeometry.topLeft());
+            if (position() != alignedPos)
+                setPosition(alignedPos);
+            if (size() != m_fullscreenGeometry.size())
+                resize(m_fullscreenGeometry.size());
+        }
+        if (targetNormalGeometry.isValid() && !targetNormalGeometry.isEmpty())
+            setNormalGeometry(targetNormalGeometry);
+        else if (allowClearNormalGeometry)
+            setNormalGeometry(QRectF());
+        if (!effectiveNormalArea.isEmpty())
+            setNormalGeometryArea(effectiveNormalArea);
+        break;
+    }
+    case State::Tiling: {
+        const QRectF tileGeo = (targetTileMode != TileMode::None)
+            ? targetOutput->tileGeometry(targetTileMode, this)
+            : targetTilingGeometry;
+        if (tileGeo.isValid() && !tileGeo.isEmpty()) {
+            const TileMode previousTileMode = m_tileMode;
+            m_tileMode = targetTileMode;
+            setTilingGeometry(tileGeo);
+            if (m_surfaceState != State::Tiling) {
+                setSurfaceStateDirectly(State::Tiling);
+                if (m_surfaceState != State::Tiling)
+                    m_tileMode = previousTileMode;
+            } else {
+                const QPointF alignedPos = alignToPixelGrid(tileGeo.topLeft());
+                if (position() != alignedPos)
+                    setPosition(alignedPos);
+                if (size() != tileGeo.size())
+                    resize(tileGeo.size());
+                if (m_tileMode != previousTileMode)
+                    Q_EMIT tileModeChanged();
+            }
+        }
+        if (targetNormalGeometry.isValid() && !targetNormalGeometry.isEmpty())
+            setNormalGeometry(targetNormalGeometry);
+        else if (allowClearNormalGeometry)
+            setNormalGeometry(QRectF());
+        if (!effectiveNormalArea.isEmpty())
+            setNormalGeometryArea(effectiveNormalArea);
+        break;
+    }
+    }
+}
+
 void SurfaceWrapper::applyTileMode(TileMode mode, Output *output)
 {
     if (mode == TileMode::None) {
@@ -3157,8 +3835,18 @@ void SurfaceWrapper::applyTileMode(TileMode mode, Output *output)
 
     // Order matters: setTilingGeometry first so that a subsequent
     // setSurfaceState(Tiling) reads the new m_tilingGeometry as its target.
+    const TileMode previousTileMode = m_tileMode;
+    m_tileMode = mode;
     setTilingGeometry(geo);
-    setSurfaceState(State::Tiling);
+    if (m_surfaceState != State::Tiling) {
+        setSurfaceState(State::Tiling);
+        if (m_surfaceState != State::Tiling) {
+            m_tileMode = previousTileMode;
+            return;
+        }
+    } else if (m_tileMode != previousTileMode) {
+        Q_EMIT tileModeChanged();
+    }
 }
 
 void SurfaceWrapper::cancelTileMode()
@@ -3196,8 +3884,10 @@ void SurfaceWrapper::leaveFullscreen()
         return;
     }
 
-    if (m_surfaceState != State::Fullscreen)
+    if (m_surfaceState != State::Fullscreen) {
+        syncXWaylandShellState();
         return;
+    }
 
     setSurfaceState(m_previousSurfaceState);
 }
@@ -3213,34 +3903,23 @@ void SurfaceWrapper::closeSurface()
 
 SurfaceWrapper *SurfaceWrapper::stackFirstSurface() const
 {
-    // Only sub-surfaces in the same QML container participate in this
-    // surface's sibling stacking.  Input-method candidate windows and
-    // XWayland popup-like surfaces are kept as sub-surfaces for ownership and
-    // placement, but live in m_popupContainer so they stay above every
-    // workspace window.  Returning one of them here makes stackBefore/After()
-    // target a non-sibling and silently fail (QQuickItem::stackAfter requires
-    // both items to share parentItem()), which leaves the clicked window below
-    // the one it should cover.
+    // The owner sits below its descendants. An unrelated window lowered
+    // before the family must not split the owner from its first dialog.
+    auto *first = const_cast<SurfaceWrapper *>(this);
     auto *container = parentItem();
-    for (auto *surface : std::as_const(m_subSurfaces)) {
-        if (!surface || surface->parentItem() != container)
-            continue;
-        return surface->stackFirstSurface();
-    }
-    return const_cast<SurfaceWrapper *>(this);
+    while (container && first->m_parentSurface && first->m_parentSurface->parentItem() == container)
+        first = first->m_parentSurface;
+    return first;
 }
 
 SurfaceWrapper *SurfaceWrapper::stackLastSurface() const
 {
-    // See stackFirstSurface(): skip sub-surfaces that are rendered in another
-    // container.  They are above this surface by container layering and must
-    // not be used as a sibling anchor.
-    auto *container = parentItem();
-    for (auto it = m_subSurfaces.crbegin(); it != m_subSurfaces.crend(); ++it) {
-        auto *surface = *it;
-        if (!surface || surface->parentItem() != container)
-            continue;
-        return surface->stackLastSurface();
+    if (auto *parent = parentItem()) {
+        for (auto it = m_subSurfaces.crbegin(); it != m_subSurfaces.crend(); ++it) {
+            auto *surface = *it;
+            if (surface->parentItem() == parent)
+                return surface->stackLastSurface();
+        }
     }
     return const_cast<SurfaceWrapper *>(this);
 }
@@ -3271,9 +3950,8 @@ bool SurfaceWrapper::stackBefore(QQuickItem *item)
                 QQuickItem::stackBefore(item);
                 break;
             }
-            item = s->stackFirstSurface();
-
             if (m_parentSurface && m_parentSurface == s->m_parentSurface) {
+                // The sibling itself lies below its descendants.
                 QQuickItem::stackBefore(item);
 
                 int myIndex = m_parentSurface->m_subSurfaces.lastIndexOf(this);
@@ -3285,9 +3963,10 @@ bool SurfaceWrapper::stackBefore(QQuickItem *item)
                                                                                : siblingIndex);
                 break;
             }
+            item = s->stackFirstSurface();
         }
 
-        if (m_parentSurface) {
+        if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
             if (!m_parentSurface->stackBefore(item))
                 return false;
         } else {
@@ -3297,12 +3976,6 @@ bool SurfaceWrapper::stackBefore(QQuickItem *item)
 
     updateSubSurfaceStacking();
     restackWindowAnimationAbove();
-#ifndef DISABLE_XWAYLAND
-    // Any scene restack can change the native order even when it does not go
-    // through FocusController (e.g. raising a modal parent or a no-focus
-    // window). Coalesce the native mirror with other pending updates.
-    scheduleXWaylandStackingUpdate();
-#endif
     return true;
 }
 
@@ -3339,7 +4012,7 @@ bool SurfaceWrapper::stackAfter(QQuickItem *item)
             }
         }
 
-        if (m_parentSurface) {
+        if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
             if (!m_parentSurface->stackAfter(item))
                 return false;
         } else {
@@ -3349,12 +4022,6 @@ bool SurfaceWrapper::stackAfter(QQuickItem *item)
 
     updateSubSurfaceStacking();
     restackWindowAnimationAbove();
-#ifndef DISABLE_XWAYLAND
-    // Any scene restack can change the native order even when it does not go
-    // through FocusController (e.g. raising a modal parent or a no-focus
-    // window). Coalesce the native mirror with other pending updates.
-    scheduleXWaylandStackingUpdate();
-#endif
     return true;
 }
 
@@ -3365,12 +4032,14 @@ void SurfaceWrapper::stackToLast()
 
     if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
         m_parentSurface->stackToLast();
-        stackAfter(m_parentSurface->stackLastSurface());
+        for (auto it = m_parentSurface->m_subSurfaces.crbegin();
+             it != m_parentSurface->m_subSurfaces.crend(); ++it) {
+            if ((*it)->parentItem() == parentItem()) {
+                stackAfter(*it);
+                break;
+            }
+        }
     } else {
-        // Also covers sub-surfaces rendered in another container (input-method
-        // popups, XWayland popup-like surfaces): they are not siblings of
-        // their owner, so they can only be stacked among children of their own
-        // container.
         auto last = parentItem()->childItems().last();
         stackAfter(last);
     }
@@ -3383,9 +4052,13 @@ void SurfaceWrapper::stackToFirst()
 
     if (m_parentSurface && m_parentSurface->parentItem() == parentItem()) {
         m_parentSurface->stackToFirst();
-        stackBefore(m_parentSurface->stackFirstSurface());
+        for (auto *sibling : std::as_const(m_parentSurface->m_subSurfaces)) {
+            if (sibling->parentItem() == parentItem()) {
+                stackBefore(sibling);
+                break;
+            }
+        }
     } else {
-        // See stackToLast().
         auto first = parentItem()->childItems().first();
         stackBefore(first);
     }
@@ -3404,13 +4077,13 @@ void SurfaceWrapper::addSubSurface(SurfaceWrapper *surface)
     surface->updateStackingLayer();
     m_subSurfaces.append(surface);
     surface->ensureAboveParent();
-
-#ifndef DISABLE_XWAYLAND
-    // Re-evaluate the window state against the new parent: a transient must
-    // stay above its owner even if it carries _NET_WM_STATE_BELOW.
-    if (!surface->m_isProxy)
-        surface->updateXWaylandStackingState();
-#endif
+    if (surface->m_type == Type::InputPopup) {
+        connect(this, &SurfaceWrapper::geometryChanged,
+                surface, &SurfaceWrapper::updateInputPopupPosition);
+        connect(this, &SurfaceWrapper::ownsOutputChanged,
+                surface, &SurfaceWrapper::updateInputPopupPosition);
+        surface->updateVisible();
+    }
 }
 
 void SurfaceWrapper::removeSubSurface(SurfaceWrapper *surface)
@@ -3419,6 +4092,13 @@ void SurfaceWrapper::removeSubSurface(SurfaceWrapper *surface)
     surface->m_parentSurface = nullptr;
     surface->updateStackingLayer();
     m_subSurfaces.removeOne(surface);
+    if (surface->m_type == Type::InputPopup) {
+        disconnect(this, &SurfaceWrapper::geometryChanged,
+                   surface, &SurfaceWrapper::updateInputPopupPosition);
+        disconnect(this, &SurfaceWrapper::ownsOutputChanged,
+                   surface, &SurfaceWrapper::updateInputPopupPosition);
+        surface->updateVisible();
+    }
 }
 
 const QList<SurfaceWrapper *> &SurfaceWrapper::subSurfaces() const
@@ -3750,8 +4430,15 @@ bool SurfaceWrapper::socketEnabled() const
 
 void SurfaceWrapper::updateSurfaceSizeRatio()
 {
-    if (m_type != Type::XWayland || !m_surfaceItem)
+    // Only desktop() is required, not window(): setup() runs while the wrapper is
+    // still parentless, and it records the first X11 position through
+    // WXWaylandSurfaceItem::implicitPosition(), which divides the X geometry by this
+    // ratio. Waiting for a scene made that very first conversion use the 1.0 default,
+    // so on a scaled output the position was recorded 1/scale too large and
+    // Output::placeClientRequstPos() later moved the X window to position * scale.
+    if (m_type != Type::XWayland || !m_surfaceItem || (!desktop() && !window()))
         return;
+
     // A destroyed wrapper can still be alive in the scene while its close
     // animation runs, and a QPointer can already be nulled by the
     // WToplevelSurface destructor. Neither is a programming error: there is
@@ -3764,22 +4451,164 @@ void SurfaceWrapper::updateSurfaceSizeRatio()
         return;
     }
 
-    // Prefer the session scale over the QQuickWindow DPR: setup() needs the
-    // ratio before the wrapper enters a scene (notably to convert the initial
-    // X11 position), and in a multi-output session the QQuickWindow DPR is the
-    // same maximum scale the XWayland root coordinate space uses.
-    qreal targetScale = 0.0;
-    if (desktop())
-        targetScale = desktop()->outputs()->effectiveScale();
-    else if (window())
-        targetScale = window()->effectiveDevicePixelRatio();
-    if (targetScale <= 0.0)
-        return;
-
+    const qreal targetScale = desktop() ? desktop()->outputs()->effectiveScale()
+                                       : window()->effectiveDevicePixelRatio();
+    const qreal previousRatio = m_surfaceItem->surfaceSizeRatio();
     if (m_surfaceItem->bufferScale() < targetScale)
         m_surfaceItem->setSurfaceSizeRatio(targetScale / m_surfaceItem->bufferScale());
     else
         m_surfaceItem->setSurfaceSizeRatio(1.0);
+
+    // setup() may still run before the session or the output scale is known, in
+    // which case the ratio settled now rather than there. The pending X11
+    // position was converted with the old ratio, so convert it again from the
+    // live X geometry; leaving it would place the window at logical * old ratio.
+    if (!qFuzzyCompare(previousRatio, m_surfaceItem->surfaceSizeRatio()))
+        resyncXWaylandClientRequstPos();
+}
+
+void SurfaceWrapper::resyncXWaylandClientRequstPos()
+{
+    if (m_type != Type::XWayland || m_isProxy)
+        return;
+
+#ifndef DISABLE_XWAYLAND
+    auto *item = qobject_cast<WXWaylandSurfaceItem *>(m_surfaceItem);
+    if (!item)
+        return;
+
+    if (m_clientRequstPos) {
+        // Not applied yet: rewrite it from the live X geometry, so the arrange
+        // pass converts it with the ratio that is in effect now instead of the
+        // one setup() had (see updateSurfaceSizeRatio()).
+        setClientRequstPos(item->implicitPosition());
+        return;
+    }
+
+    // Already applied with the stale ratio. That is only correctable for a
+    // client-positioned surface: a managed one is placed by the compositor and
+    // implicitPosition() would just report back the position we wrote to X.
+    adoptXWaylandClientPosition();
+#endif
+}
+
+bool SurfaceWrapper::isXWaylandBypassManager() const
+{
+#ifndef DISABLE_XWAYLAND
+    if (m_type != Type::XWayland)
+        return false;
+    auto surface = qobject_cast<WXWaylandSurface *>(m_shellSurface);
+    return surface && surface->isBypassManager();
+#else
+    return false;
+#endif
+}
+
+bool SurfaceWrapper::isUndecoratedWaylandToplevel() const
+{
+    if (m_type != Type::XdgToplevel || m_isProxy || !m_noDecoration || !m_shellSurface)
+        return false;
+    auto *surface = m_shellSurface->surface();
+    if (!surface)
+        return false;
+    return m_shellSurface->getContentGeometry() == QRect(QPoint(0, 0), surface->size());
+}
+
+void SurfaceWrapper::updateXWaylandSkipFlags()
+{
+#ifndef DISABLE_XWAYLAND
+    // TODO: support missing type in waylib
+    // https://github.com/linuxdeepin/dde-shell/blob/b94a3cec4e01cba64f56e040e74419248985d03d/panels/dock/taskmanager/x11window.cpp#L81-L107
+    auto xwaylandSurface = qobject_cast<WXWaylandSurface *>(this->shellSurface());
+    if (!xwaylandSurface)
+        return;
+    auto atoms = xwaylandSurface->windowTypes();
+    bool skipDock = false;
+    skipDock |= xwaylandSurface->isBypassManager();
+    // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::_NET_WM_WINDOW_TYPE_DIALOG)
+    // && !isActionMinimizeAllowed();
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_UTILITY);
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_COMBO);
+    // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DESKTOP);
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DND);
+    // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DOCK);
+    skipDock |=
+        atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DROPDOWN_MENU);
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_MENU);
+    skipDock |=
+        atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_NOTIFICATION);
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_POPUP_MENU);
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_SPLASH);
+    // skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_TOOLBAR);
+    skipDock |= atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_TOOLTIP);
+    setSkipDockPreView(skipDock);
+
+    bool notSkipSwitcher = false;
+    notSkipSwitcher |=
+        atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_NORMAL);
+    notSkipSwitcher |=
+        atoms.testFlag(WXWaylandSurface::WindowType::NET_WM_WINDOW_TYPE_DIALOG);
+    setSkipSwitcher(!notSkipSwitcher);
+    setSkipMutiTaskView(!notSkipSwitcher);
+#endif
+}
+
+void SurfaceWrapper::handleXWaylandBypassManagerChanged()
+{
+#ifndef DISABLE_XWAYLAND
+    updateXWaylandSkipFlags();
+    updateSizeCapabilities();
+    updateActivateCapability();
+    updateFocusCapability();
+    adoptXWaylandClientPosition();
+#endif
+}
+
+void SurfaceWrapper::adoptXWaylandClientPosition()
+{
+#ifndef DISABLE_XWAYLAND
+    // Only an override-redirect surface is positioned by its client: X11 leaves
+    // both position and size to it once it is bypass-managed, so every placement
+    // decision taken before that has to be dropped here.
+    if (!isXWaylandBypassManager())
+        return;
+
+    auto *item = qobject_cast<WXWaylandSurfaceItem *>(m_surfaceItem);
+    if (!item)
+        return;
+
+    // A request recorded while the window was still managed is a placement
+    // decision of the compositor; leaving it pending lets the next arrange pass
+    // re-apply it and move the window away from where the client now has it.
+    m_clientRequstPos.reset();
+
+    // The client position is not a transition target: an animation would
+    // configure every intermediate position back to X through the x/y handlers.
+    abortGeometryAnimation();
+
+    // The rollback guard keeps every move below off the X side, exactly like the
+    // implicitPositionChanged() handler: the window is already where its client
+    // put it, and nothing here may configure it elsewhere.
+    QScopedValueRollback<bool> guard(m_applyingXwaylandImplicitPosition, true);
+
+    // A maximized or fullscreen restore rect says nothing about an
+    // override-redirect window, and moveNormalGeometryInOutput() would only
+    // update that hidden rect, so leave the state first. Only the state value and
+    // the shell notification: setSurfaceStateDirectly() would also land the
+    // stale restore rect through applyGeometry(), which resizes the X window
+    // synchronously and moves it there, so implicitPosition() would afterwards
+    // report that rect instead of the client's position. The window's current
+    // geometry belongs to the client and becomes the restore rect instead.
+    if (!isNormal()) {
+        if (!checkSetSurfaceState(State::Normal, false))
+            return;
+        setSurfaceStateValue(State::Normal);
+        applyShellSurfaceState();
+        setNormalGeometry(QRectF(m_normalGeometry.topLeft(), size()));
+    }
+
+    moveNormalGeometryInOutput(item->implicitPosition());
+#endif
 }
 
 void SurfaceWrapper::setXwaylandPositionFromSurface(bool value)
@@ -3863,6 +4692,29 @@ void SurfaceWrapper::updateStackingLayer()
 }
 
 #ifndef DISABLE_XWAYLAND
+void SurfaceWrapper::onXWaylandRequestActivate()
+{
+    auto *server = WaylandServer::instance();
+    auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
+    if (!server || !xwaylandSurface)
+        return;
+
+    if (server->blockActivateSurface()) {
+        setAttention(true);
+        return;
+    }
+
+    WSeat *seat = xwaylandSurface->xwayland() ? xwaylandSurface->xwayland()->seat() : nullptr;
+    if (!surface() || !surface()->mapped() || !hasInitializeContainer()) {
+        setPendingActivation(seat);
+        if (surface() && surface()->mapped())
+            tryFlushPendingActivation();
+        return;
+    }
+
+    server->forceActivateSurface(this, Qt::OtherFocusReason, seat);
+}
+
 void SurfaceWrapper::updateXWaylandStackingState()
 {
     auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
@@ -3870,21 +4722,127 @@ void SurfaceWrapper::updateXWaylandStackingState()
         return;
 
     const bool above = xwaylandSurface->isAbove();
-    // A transient child always belongs above its owner. Do not let a client
-    // asking for _NET_WM_STATE_BELOW push it underneath the parent; the
-    // parent relation wins over the window state hint.
+    // A transient must stay above its owner even if it requests BELOW.
     const bool below = !above && !m_parentSurface && xwaylandSurface->isBelow();
     setAlwaysOnBottom(below);
     setAlwaysOnTop(above);
-
-    if (above)
+    if (above) {
         stackToLast();
-    else if (below)
+    } else if (below) {
         stackToFirst();
-    else if (m_parentSurface)
-        ensureAboveParent();
+    }
+    // Changing or clearing a layer hint does not activate the window.
+    raiseXWaylandStacking();
+}
 
-    applyXWaylandStacking();
+void SurfaceWrapper::scheduleActiveXWaylandRaise()
+{
+    // Only a window that is already active when it maps needs this. One that
+    // is activated later is raised, or deliberately left in place, by
+    // FocusController::setActivatedSurface().
+    if (m_type != Type::XWayland || m_isProxy || !m_isActivated || m_xwaylandRaisePending)
+        return;
+
+    m_xwaylandRaisePending = true;
+    QMetaObject::invokeMethod(this,
+                              &SurfaceWrapper::raiseActiveXWaylandStacking,
+                              Qt::QueuedConnection);
+}
+
+void SurfaceWrapper::raiseActiveXWaylandStacking()
+{
+    // A prelaunch wrapper is already active when its X11 window maps, so
+    // FocusController::setActivatedSurface() returns early and never raises
+    // it, while wlroots restacks every newly mapped managed window below in
+    // MapNotify. This runs queued so the pending XWM events have been
+    // dispatched; raise the active window again to keep X11 input on it.
+    if (!m_xwaylandRaisePending)
+        return;
+    m_xwaylandRaisePending = false;
+
+    if (m_wrapperAboutToRemove || !m_isActivated || !surface() || !surface()->mapped())
+        return;
+
+    raiseXWaylandStacking();
+}
+
+void SurfaceWrapper::raiseXWaylandStacking()
+{
+    if (m_type != Type::XWayland || m_isProxy || !parentItem() || !isVisible())
+        return;
+
+    // stackToLast() moves the owner along with its transient. Move only
+    // the members of that family sharing this Qt stacking context.
+    auto *owner = this;
+    while (owner->m_parentSurface && owner->m_parentSurface->m_type == Type::XWayland
+           && owner->m_parentSurface->parentItem() == parentItem())
+        owner = owner->m_parentSurface;
+    owner->restackXWaylandFamily();
+}
+
+void SurfaceWrapper::restackXWaylandFamily()
+{
+    // Position the upper sibling before using it as the X11 anchor.
+    for (auto it = m_subSurfaces.crbegin(); it != m_subSurfaces.crend(); ++it) {
+        auto *child = *it;
+        if (child->m_type == Type::XWayland && child->parentItem() == parentItem())
+            child->restackXWaylandFamily();
+    }
+    if (m_wrapperAboutToRemove || m_isProxy || !isVisible() || !surface() || !surface()->mapped())
+        return;
+    auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
+    if (!xwaylandSurface || !xwaylandSurface->isInStack())
+        return;
+
+    // X11 has no stacking layers, and restacking above without a sibling puts
+    // this window above every managed X11 window, including always-on-top ones
+    // the compositor still paints above it. Stay below the lowest X11 window of
+    // a higher layer so X11 input matches what is painted.
+    if (auto *above = lowestXWaylandSurfaceAbove()) {
+        xwaylandSurface->restack(qobject_cast<WXWaylandSurface *>(above->m_shellSurface.data()),
+                                 WXWaylandSurface::XCB_STACK_MODE_BELOW);
+        return;
+    }
+
+    xwaylandSurface->restack(nullptr, WXWaylandSurface::XCB_STACK_MODE_ABOVE);
+}
+
+SurfaceWrapper *SurfaceWrapper::lowestXWaylandSurfaceAbove() const
+{
+    const auto *self = qobject_cast<WXWaylandSurface *>(m_shellSurface.data());
+    if (!parentItem() || !self)
+        return nullptr;
+
+    const int z = effectiveStackingZ();
+    SurfaceWrapper *lowest = nullptr;
+    bool afterSelf = false;
+    const auto children = parentItem()->childItems();
+    for (auto *item : children) {
+        if (item == this) {
+            afterSelf = true;
+            continue;
+        }
+        auto *wrapper = qobject_cast<SurfaceWrapper *>(item);
+        if (!wrapper || wrapper->m_isProxy || wrapper->m_type != Type::XWayland
+            || wrapper->m_wrapperAboutToRemove || !wrapper->isVisible()
+            || !wrapper->surface() || !wrapper->surface()->mapped()) {
+            continue;
+        }
+
+        // A restore or a layer change can leave a same-layer sibling above
+        // us. childItems() is bottom to top within each layer.
+        const int wrapperZ = wrapper->effectiveStackingZ();
+        if (wrapperZ < z || (wrapperZ == z && !afterSelf)
+            || (lowest && wrapperZ >= lowest->effectiveStackingZ()))
+            continue;
+
+        auto *xwaylandSurface = qobject_cast<WXWaylandSurface *>(wrapper->m_shellSurface.data());
+        if (xwaylandSurface && xwaylandSurface->isInStack()
+            && xwaylandSurface->xwayland() == self->xwayland())
+            lowest = wrapper;
+    }
+
+    return lowest;
 }
 #endif
 
@@ -3920,6 +4878,11 @@ void SurfaceWrapper::updateHasActiveCapability(ActiveControlState state, bool va
         else
             Q_EMIT inactivationRequested();
     }
+}
+
+void SurfaceWrapper::setActiveCapabilitySilently(ActiveControlState state, bool value)
+{
+    m_hasActiveCapability.setFlag(state, value);
 }
 
 void SurfaceWrapper::updateActivateCapability()

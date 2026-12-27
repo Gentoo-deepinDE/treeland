@@ -96,13 +96,20 @@ FocusScope {
         id: layout
         spacing: 100
         anchors.centerIn: parent
+
+        // The row is laid out in logical pixels, so a scaled output gives it
+        // less room than the design size needs: 200% on a 1920-wide screen
+        // leaves 960 logical pixels for a row of 1100. Scale the row down as a
+        // whole when it does not fit, and keep the design size when it does.
+        readonly property real sideMargin: 24
+        scale: Math.min(1, (root.width - 2 * sideMargin) / implicitWidth)
         Repeater {
             model: ObjectModel {
                 id: objModel
 
                 ShutdownButton {
                     id: powerOffBtn
-                    enabled: GreeterProxy.canPowerOff
+                    available: GreeterProxy.canPowerOff
                     Keys.forwardTo: [root]
                     text: qsTr("Shut Down")
                     icon.name: "login_shutdown"
@@ -111,7 +118,7 @@ FocusScope {
 
                 ShutdownButton {
                     id: rebootBtn
-                    enabled: GreeterProxy.canReboot
+                    available: GreeterProxy.canReboot
                     Keys.forwardTo: [root]
                     text: qsTr("Reboot")
                     icon.name: "login_reboot"
@@ -120,7 +127,7 @@ FocusScope {
 
                 ShutdownButton {
                     id: suspendBtn
-                    enabled: GreeterProxy.canSuspend
+                    available: GreeterProxy.canSuspend
                     Keys.forwardTo: [root]
                     text: qsTr("Suspend")
                     icon.name: "login_suspend"
@@ -131,7 +138,7 @@ FocusScope {
 
                 ShutdownButton {
                     id: hibernateBtn
-                    enabled: GreeterProxy.canHibernate
+                    available: GreeterProxy.canHibernate
                     Keys.forwardTo: [root]
                     text: qsTr("Hibernate")
                     icon.name: "login_hibernate"

@@ -27,14 +27,6 @@ public:
         return q->d_func();
     }
 
-    inline wlr_xwayland_surface *handle() const {
-        return m_handle;
-    }
-
-    inline bool isMaximized() const {
-        return handle()->maximized_horz && handle()->maximized_vert;
-    }
-
     wl_client *waylandClient() const override {
         return surface->handle()->resource->client;
     }
@@ -45,6 +37,28 @@ public:
     void updateSizeHints();
     void updateWindowTypes();
     void updateClipShape();
+    void updateAllowedActions();
+
+    bool isSpecialWindow() const;
+    bool isNormalOrDialog() const;
+    bool isTransient() const;
+    bool isMovable() const;
+    bool isResizable() const;
+    bool isMinimizable() const;
+    bool isMaximizable() const;
+    bool isFullScreenable() const;
+    bool isCloseable() const;
+
+    enum WindowAction {
+        ActionMove = 1u << 0,
+        ActionResize = 1u << 1,
+        ActionMinimize = 1u << 2,
+        ActionMaximize = 1u << 3,
+        ActionFullscreen = 1u << 4,
+        ActionClose = 1u << 5,
+    };
+
+    uint32_t allowedActions() const;
     // Called by the owner (WXWayland) while the native parent surface is
     // being destroyed, before the parent wrapper is deleted: the child's
     // QPointer to the parent wrapper would otherwise be cleared by the
@@ -73,6 +87,8 @@ public:
     uint minimized:1;
     uint fullscreen:1;
     uint activated:1;
+    bool allowedActionsInitialized = false;
+    uint32_t lastAllowedActions = 0;
 
 private:
     // XWayland owns this handle and destroys it after notifying the

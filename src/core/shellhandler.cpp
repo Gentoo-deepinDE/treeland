@@ -115,6 +115,8 @@ ShellHandler::ShellHandler(RootSurfaceContainer *rootContainer, [[maybe_unused]]
             this,
             [this] {
                 for (auto *output : m_rootSurfaceContainer->outputs()) {
+                    if (!output->isSource())
+                        continue;
                     watchXWaylandDesktopOutput(output);
                 }
                 updateXWaylandDesktopProperties();
@@ -146,8 +148,8 @@ void ShellHandler::watchXWaylandDesktopOutput(Output *output)
             this,
             &ShellHandler::updateXWaylandDesktopProperties,
             Qt::UniqueConnection);
-    connect(output->output(),
-            &WOutput::enabledChanged,
+    connect(output,
+            &Output::activeChanged,
             this,
             &ShellHandler::updateXWaylandDesktopProperties,
             Qt::UniqueConnection);
@@ -187,6 +189,8 @@ void ShellHandler::updateXWaylandDesktopProperties()
         QRect geometry;
         QRect workarea;
         for (auto *output : m_rootSurfaceContainer->outputs()) {
+            if (!output->isSource())
+                continue;
             auto *state = session->outputManager()->outputState(output);
             const auto logical = state->geometry();
             const auto valid = state->validGeometry();
@@ -247,11 +251,6 @@ void ShellHandler::updateWrapperContainer(SurfaceWrapper *wrapper, WSurface *par
         }
         // Plain containers do not initialize surfaces like Workspace does.
         wrapper->setHasInitializeContainer(true);
-        // The first arrange may have run while the wrapper was still in a
-        // workspace; place it again from the parent anchor now that the popup
-        // container is known.
-        if (auto *output = wrapper->ownsOutput())
-            output->arrangePopupSurface(wrapper);
         return;
     }
 #endif
@@ -416,6 +415,8 @@ WXWayland *ShellHandler::createXWayland(WServer *server,
         xwayland->setAtomSupported(atomNoTitlebar, true);
 
         for (auto *output : m_rootSurfaceContainer->outputs()) {
+            if (!output->isSource())
+                continue;
             watchXWaylandDesktopOutput(output);
         }
         updateXWaylandDesktopProperties();
@@ -655,28 +656,27 @@ void ShellHandler::onXdgPopupSurfaceAdded(WXdgPopupSurface *surface)
                                       SurfaceWrapper::Type::XdgPopup);
 
     auto parent = surface->parentSurface();
-    auto parentWrapper = m_rootSurfaceContainer->getSurface(parent);
-    parentWrapper->addSubSurface(wrapper);
+    auto parentWrapper = parent ? m_rootSurfaceContainer->getSurface(parent) : nullptr;
+    if (parentWrapper)
+        parentWrapper->addSubSurface(wrapper);
 
-    // When the `parent` is in a specific `container`. for example, when the parent's
-    // 'container' has a higher z-index than the `popup`, it is necessary to add the `popup`
-    // to the parent's `container` to ensure that the `popup` displays above it's `parent`.
-    QQuickItem *ancestorContainer = parentWrapper->container();
+    // Keep popups above parents whose container is stacked above the popup container.
+    auto *parentContainer = parentWrapper ? parentWrapper->container() : nullptr;
+    QQuickItem *ancestorContainer = parentContainer;
     while (ancestorContainer && ancestorContainer->parentItem() != m_popupContainer->parentItem()) {
         ancestorContainer = ancestorContainer->parentItem();
     }
     if (ancestorContainer && ancestorContainer->z() > m_popupContainer->z()) {
-        // Set the z-index of the popup itself to ensure it is higher
-        // than other types of windows within the same container
         wrapper->setZ(5);
-        parentWrapper->container()->addSurface(wrapper);
+        parentContainer->addSurface(wrapper);
     } else {
         m_popupContainer->addSurface(wrapper);
     }
     // m_popupContainer is a Simple `SurfaceContainer`
     // Need to call `setHasInitializeContainer` manually
     wrapper->setHasInitializeContainer(true);
-    wrapper->setOwnsOutput(parentWrapper->ownsOutput());
+    if (parentWrapper && !wrapper->ownsOutput())
+        wrapper->setOwnsOutput(parentWrapper->ownsOutput());
     setupSurfaceActiveWatcher(wrapper);
 
     Q_ASSERT(wrapper->parentItem());
@@ -856,6 +856,14 @@ void ShellHandler::ensureXwaylandWrapper(WXWaylandSurface *surface, const QStrin
             return;
 
         updateWrapperContainer(wrapperGuard, surfaceGuard->parentSurface());
+
+        if (surfaceGuard && wrapperGuard && wrapperGuard->shellSurface() == surfaceGuard
+            && !surfaceGuard->isBypassManager()) {
+            if (surfaceGuard->isBelow())
+                wrapperGuard->updateXWaylandStackingState();
+            else if (surfaceGuard->parentXWaylandSurface())
+                wrapperGuard->raiseXWaylandStacking();
+        }
     };
     QObject::connect(surface,
                      &WXWaylandSurface::parentSurfaceChanged,
@@ -865,29 +873,13 @@ void ShellHandler::ensureXwaylandWrapper(WXWaylandSurface *surface, const QStrin
                      &WXWaylandSurface::windowTypesChanged,
                      wrapper,
                      updateSurfaceWithParentContainer);
-    // XWayland may publish _NET_WM_WINDOW_TYPE after the native surface is
-    // created; wlroots then leaves window_type_len empty and does not emit
-    // set_window_type.  Re-check on the raw property notify as well.
-    if (auto *xwayland = surface->xwayland()) {
-        QObject::connect(xwayland,
-                         &WXWayland::windowPropertyChanged,
-                         wrapper,
-                         [surfaceGuard, updateSurfaceWithParentContainer](WXWaylandSurface *changed,
-                                                                          xcb_atom_t atom) {
-            if (!surfaceGuard || changed != surfaceGuard.data())
-                return;
-            auto *xwayland = changed->xwayland();
-            if (xwayland
-                && atom == xwayland->atom(QByteArrayLiteral("_NET_WM_WINDOW_TYPE"))) {
-                updateSurfaceWithParentContainer();
-            }
-        });
-    }
+    QObject::connect(surface,
+                     &WXWaylandSurface::bypassManagerChanged,
+                     wrapper,
+                     updateSurfaceWithParentContainer);
     updateSurfaceWithParentContainer();
-    // Also re-check once after the current X11 event batch: the property may
-    // already have been set before this callback but still be invisible to the
-    // synchronous read above.
-    QTimer::singleShot(0, wrapper, updateSurfaceWithParentContainer);
+    if (!surfaceGuard || !wrapperGuard || wrapperGuard->shellSurface() != surfaceGuard)
+        return;
     Q_ASSERT(wrapper->parentItem());
     const auto initialState = surface->handle()->fullscreen
         ? SurfaceWrapper::State::Fullscreen
@@ -1197,78 +1189,57 @@ void ShellHandler::updateLayerSurfaceContainer(SurfaceWrapper *surface)
     }
 }
 
-void ShellHandler::onInputPopupSurfaceV2Added(WInputMethodHelper *helper,
-                                              WInputPopupSurface *surface)
+void ShellHandler::updateInputPopupParent(SurfaceWrapper *wrapper, WInputPopupSurface *surface)
 {
+    if (!wrapper || !surface)
+        return;
+    if (auto *oldParent = wrapper->parentSurface())
+        oldParent->removeSubSurface(wrapper);
+
     auto *parent = surface->parentSurface();
-    auto *parentWrapper = m_rootSurfaceContainer->getSurface(parent);
+    auto *parentWrapper = parent ? m_rootSurfaceContainer->getSurface(parent) : nullptr;
     if (!parentWrapper) {
-        // The anchoring text-input surface is already gone (client teardown):
-        // there is nothing to attach the candidate window to.
-        qCWarning(lcTlShell) << "[popup] skip input popup without a parent wrapper"
-                             << "surface=" << surface
-                             << "parent=" << parent;
+        wrapper->setOwnsOutput(nullptr);
         return;
     }
+    parentWrapper->addSubSurface(wrapper);
+    wrapper->updateInputPopupPosition();
+}
 
+void ShellHandler::onInputPopupParentSurfaceChanged()
+{
+    auto *surface = qobject_cast<WInputPopupSurface *>(sender());
+    if (!surface)
+        return;
+    updateInputPopupParent(m_rootSurfaceContainer->getSurface(surface), surface);
+}
+
+void ShellHandler::onInputPopupSurfaceV2Added(WInputPopupSurface *surface)
+{
     auto wrapper = new SurfaceWrapper(WaylandServer::instance()->qmlEngine(),
                                       surface,
                                       SurfaceWrapper::Type::InputPopup);
-    wrapper->setInputPopupPlacementParent(parentWrapper);
-    parentWrapper->addSubSurface(wrapper);
     m_popupContainer->addSurface(wrapper);
     // m_popupContainer is a simple SurfaceContainer, so input popups need the
     // same explicit initialization marker as xdg popups for their first layout.
     wrapper->setHasInitializeContainer(true);
-    wrapper->setOwnsOutput(parentWrapper->ownsOutput());
+    updateInputPopupParent(wrapper, surface);
+    connect(surface, &WInputPopupSurface::parentSurfaceChanged,
+            this, &ShellHandler::onInputPopupParentSurfaceChanged);
     Q_ASSERT(wrapper->parentItem());
-    m_inputPopupWrappers[helper].append(wrapper);
     Q_EMIT surfaceWrapperAdded(wrapper);
 }
 
-void ShellHandler::onInputPopupSurfaceV2Removed(WInputMethodHelper *helper,
-                                                WInputPopupSurface *surface)
+void ShellHandler::onInputPopupSurfaceV2Removed(WInputPopupSurface *surface)
 {
-    auto wrapper = m_rootSurfaceContainer->getSurface(surface->surface());
-    if (!wrapper) {
-        // onInputPopupSurfaceV2Added() skipped this popup (no parent wrapper
-        // left), so there is no wrapper to detach here either.
+    auto *wrapper = m_rootSurfaceContainer->getSurface(surface);
+    if (!wrapper)
         return;
-    }
-
-    auto &wrappers = m_inputPopupWrappers[helper];
-    wrappers.removeAll(wrapper);
-    if (wrappers.isEmpty())
-        m_inputPopupWrappers.remove(helper);
-
+    disconnect(surface, &WInputPopupSurface::parentSurfaceChanged,
+               this, &ShellHandler::onInputPopupParentSurfaceChanged);
     Q_EMIT surfaceWrapperAboutToRemove(wrapper);
     wrapper->setHasInitializeContainer(false);
     m_rootSurfaceContainer->destroyForSurface(wrapper);
-}
-
-void ShellHandler::onTextInputFocusSurfaceChanged(WInputMethodHelper *helper)
-{
-    const auto it = m_inputPopupWrappers.constFind(helper);
-    if (it == m_inputPopupWrappers.cend())
-        return;
-
-    // Copy before arranging: setOwnsOutput() and the output layout can run
-    // compositor code that removes another popup or the helper's map entry.
-    const auto popups = it.value();
-
-    SurfaceWrapper *placementParent = nullptr;
-    if (auto *focusSurface = helper->textInputFocusSurface())
-        placementParent = m_rootSurfaceContainer->getSurface(focusSurface);
-
-    for (const auto &popup : popups) {
-        if (!popup)
-            continue;
-        auto *target = placementParent ? placementParent : popup->inputPopupPlacementParent();
-        if (!target)
-            target = popup->parentSurface();
-        if (auto *output = popup->ownsOutput())
-            output->retargetInputPopupSurface(popup, target);
-    }
 }
 
 void ShellHandler::setupSurfaceWindowMenu(SurfaceWrapper *wrapper)
@@ -1414,25 +1385,7 @@ IMCandidatePanelManager *ShellHandler::candidatePanels(Session *session) const
 void ShellHandler::registerInputMethodHelper(WInputMethodHelper *helper)
 {
     connect(helper, &WInputMethodHelper::inputPopupSurfaceV2Added,
-            this, [this, helper](WInputPopupSurface *surface) {
-        onInputPopupSurfaceV2Added(helper, surface);
-    });
+            this, &ShellHandler::onInputPopupSurfaceV2Added);
     connect(helper, &WInputMethodHelper::inputPopupSurfaceV2Removed,
-            this, [this, helper](WInputPopupSurface *surface) {
-        onInputPopupSurfaceV2Removed(helper, surface);
-    });
-    connect(helper, &WInputMethodHelper::textInputFocusSurfaceChanged,
-            this, [this, helper](WSurface *) {
-        onTextInputFocusSurfaceChanged(helper);
-    });
-    connect(helper, &QObject::destroyed, this, [this, helper] {
-        const auto wrappers = m_inputPopupWrappers.take(helper);
-        for (const auto &popup : wrappers) {
-            if (!popup)
-                continue;
-            Q_EMIT surfaceWrapperAboutToRemove(popup);
-            popup->setHasInitializeContainer(false);
-            m_rootSurfaceContainer->destroyForSurface(popup);
-        }
-    });
+            this, &ShellHandler::onInputPopupSurfaceV2Removed);
 }

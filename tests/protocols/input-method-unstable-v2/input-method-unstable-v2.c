@@ -9,6 +9,7 @@
 #include "input-method-unstable-v2-client-protocol.h"
 #include "client-connection.h"
 #include "xdg-toplevel-client.h"
+#include "xdg-toplevel-tag-v1-client-protocol.h"
 #include "text-input-unstable-v2-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 
@@ -25,6 +26,9 @@ extern int protocol_test_activate_toplevel(int index);
 // Activate the second toplevel while the first one owns an input popup and
 // verify that the scene stack still moves it above the first toplevel.
 extern int protocol_test_activation_restacks_above_input_popup(void);
+extern int protocol_test_nested_dialog_stacking(int detached);
+extern int protocol_test_candidate_position(int *x, int *y);
+extern int protocol_test_candidate_follows_window(void);
 // Suspend the seat's input-method helper the way a session switch does, then
 // churn the keyboard focus; returns 1 when the composition stayed cleared.
 extern int protocol_test_input_method_suspension(void);
@@ -365,6 +369,50 @@ static const struct zwp_input_method_keyboard_grab_v2_listener keyboard_grab_lis
     .repeat_info = keyboard_grab_repeat_info,
 };
 
+static int test_candidate_follows_cursor(struct client_connection *app,
+                                         struct client_connection *im,
+                                         struct zwp_text_input_v2 *input)
+{
+    struct xdg_toplevel_client panel = {0};
+    struct xdg_toplevel_tag_manager_v1 *tags = client_bind(
+        im, "xdg_toplevel_tag_manager_v1", &xdg_toplevel_tag_manager_v1_interface, 1);
+    if (!tags)
+        return 0;
+    if (!xdg_toplevel_client_create_pending(im, &panel)) {
+        xdg_toplevel_tag_manager_v1_destroy(tags);
+        return 0;
+    }
+    xdg_toplevel_tag_manager_v1_set_toplevel_tag(
+        tags, panel.toplevel, "org.deepin.treeland.im-candidate-panel");
+    xdg_toplevel_tag_manager_v1_destroy(tags);
+    zwp_text_input_v2_set_cursor_rectangle(input, 11, 12, 2, 14);
+    zwp_text_input_v2_update_state(input, 0, ZWP_TEXT_INPUT_V2_UPDATE_STATE_FULL);
+    int x, y, next_x, next_y;
+    if (wl_display_roundtrip(app->display) < 0 || !xdg_toplevel_client_complete_map(im, &panel)
+        || !protocol_test_candidate_position(&x, &y)) {
+        xdg_toplevel_client_destroy(&panel);
+        return 0;
+    }
+    /* Applications can report a caret with height but no width. */
+    zwp_text_input_v2_set_cursor_rectangle(input, 41, 27, 0, 14);
+    zwp_text_input_v2_update_state(input, 0, ZWP_TEXT_INPUT_V2_UPDATE_STATE_FULL);
+    const int moved = wl_display_roundtrip(app->display) >= 0
+        && protocol_test_candidate_position(&next_x, &next_y);
+    const int switched = moved && protocol_test_candidate_follows_window();
+    xdg_toplevel_client_destroy(&panel);
+    if (!moved)
+        return 0;
+    if (next_x != x + 30 || next_y != y + 15) {
+        TEST_ERROR("Candidate moved by (%d,%d), expected (30,15)\n", next_x - x, next_y - y);
+        return 0;
+    }
+    if (!switched) {
+        TEST_ERROR("Candidate did not follow the focused window across outputs\n");
+        return 0;
+    }
+    return wl_display_roundtrip(im->display) >= 0;
+}
+
 int protocol_test_run(const char *socket_name)
 {
     struct client_connection app = {0};
@@ -602,9 +650,43 @@ int protocol_test_run(const char *socket_name)
         goto failed;
     stage = 10;
 
+    // Regression: creating an input popup while no text input is enabled must
+    // still track the popup so it attaches and receives text_input_rectangle
+    // when a text input enables afterwards, and re-attaches cleanly across
+    // disable/re-enable even with an unchanged cursor rectangle.
+    popup_events = (struct popup_events){0};
+    popup_surface = wl_compositor_create_surface(im_compositor);
+    popup = popup_surface ? zwp_input_method_v2_get_input_popup_surface(first, popup_surface) : NULL;
+    if (!popup)
+        goto failed;
+    zwp_input_popup_surface_v2_add_listener(popup, &popup_listener, &popup_events);
+    if (wl_display_roundtrip(im_connection.display) < 0 || popup_events.text_input_rectangle != 0)
+        goto failed;
+
     zwp_text_input_v2_enable(text_input, toplevel.surface);
     if (wl_display_roundtrip(app.display) < 0 || wl_display_roundtrip(im_connection.display) < 0
-        || first_events.activate != 2 || first_events.deactivate != 1 || first_events.done != 3)
+        || first_events.activate != 2 || first_events.deactivate != 1 || first_events.done != 3
+        || popup_events.text_input_rectangle != 1
+        || popup_events.x != 11 || popup_events.y != 12
+        || popup_events.width != 13 || popup_events.height != 14)
+        goto failed;
+
+    zwp_text_input_v2_disable(text_input, toplevel.surface);
+    if (wl_display_roundtrip(app.display) < 0 || wl_display_roundtrip(im_connection.display) < 0
+        || first_events.deactivate != 2 || first_events.done != 4)
+        goto failed;
+    zwp_text_input_v2_enable(text_input, toplevel.surface);
+    if (wl_display_roundtrip(app.display) < 0 || wl_display_roundtrip(im_connection.display) < 0
+        || first_events.activate != 3 || first_events.deactivate != 2 || first_events.done != 5
+        || popup_events.text_input_rectangle != 2
+        || popup_events.x != 11 || popup_events.y != 12
+        || popup_events.width != 13 || popup_events.height != 14)
+        goto failed;
+    zwp_input_popup_surface_v2_destroy(popup);
+    popup = NULL;
+    wl_surface_destroy(popup_surface);
+    popup_surface = NULL;
+    if (wl_display_roundtrip(im_connection.display) < 0)
         goto failed;
     stage = 11;
 
@@ -620,6 +702,7 @@ int protocol_test_run(const char *socket_name)
         goto failed;
     if (wl_display_roundtrip(app.display) < 0 || wl_display_roundtrip(im_connection.display) < 0
         || text_events.leave != leavesBeforeSwitch + 1
+        || text_events.enter != entersBeforeSwitch + 1
         || text_events.preedit_string != preeditsBeforeSwitch + 1
         || text_events.preedit[0] != '\0'
         || first_events.deactivate != deactivationsBeforeSwitch + 1)
@@ -629,8 +712,8 @@ int protocol_test_run(const char *socket_name)
     if (!protocol_test_activate_toplevel(0))
         goto failed;
     if (wl_display_roundtrip(app.display) < 0 || wl_display_roundtrip(im_connection.display) < 0
-        || text_events.enter != entersBeforeSwitch + 1
-        || text_events.leave != leavesBeforeSwitch + 1
+        || text_events.enter != entersBeforeSwitch + 2
+        || text_events.leave != leavesBeforeSwitch + 2
         || first_events.activate != activationsBeforeSwitch + 1)
         goto failed;
     stage = 13;
@@ -662,7 +745,7 @@ int protocol_test_run(const char *socket_name)
     // client must be told to drop its composing text before it loses focus.
     if (wl_display_roundtrip(im_connection.display) < 0 || wl_display_roundtrip(app.display) < 0
         || text_events.preedit_string != 6 || text_events.preedit[0] != '\0'
-        || text_events.leave != 3 || text_events.preedit_string_at_leave != 6)
+        || text_events.leave != leavesBeforeSwitch + 5 || text_events.preedit_string_at_leave != 6)
         goto failed;
     stage = 15;
 
@@ -677,12 +760,8 @@ int protocol_test_run(const char *socket_name)
         goto failed;
     stage = 16;
 
-    // Upstream c128bdf regression, adapted to the local single-owner helper:
-    // destroying the input method leaves the text input enabled but leaves its
-    // focused surface. Recreating the input method must re-enter the focused
-    // text input and activate it exactly once. handleNewIMV2() only resends
-    // keyboard focus; reconcileTextInput() is the sole activation point, so
-    // there must be no duplicate activate/surrounding_text/done sequence.
+    // The enabled surface survives input-method destruction. Reconnecting
+    // must re-enter it and send exactly one activate/surrounding_text/done.
     manager = client_bind(&im_connection, "zwp_input_method_manager_v2",
                           &zwp_input_method_manager_v2_interface, 1);
     third = manager ? zwp_input_method_manager_v2_get_input_method(manager, im_seat) : NULL;
@@ -703,10 +782,8 @@ int protocol_test_run(const char *socket_name)
     if (wl_display_roundtrip(im_connection.display) < 0 || wl_display_roundtrip(app.display) < 0)
         goto failed;
 
-    // The local helper keeps one eligible text-input owner. Enabling a second
-    // text input on the same surface must not make the next input method
-    // activate both objects: the newly eligible owner is activated once, and
-    // the previous one is not activated again by the resend.
+    // On reconnect each enabled text input receives focus in order, with
+    // one activation per object. The second becomes the final owner.
     second_text_input = zwp_text_input_manager_v2_get_text_input(text_manager, app_seat);
     if (!second_text_input)
         goto failed;
@@ -722,10 +799,33 @@ int protocol_test_run(const char *socket_name)
         goto failed;
     zwp_input_method_v2_add_listener(fourth, &im_listener, &fourth_events);
     if (wl_display_roundtrip(im_connection.display) < 0 || wl_display_roundtrip(app.display) < 0
-        || fourth_events.activate != 1 || fourth_events.deactivate
-        || fourth_events.done != 1 || fourth_events.unavailable)
+        || fourth_events.activate != 2 || fourth_events.deactivate != 1
+        || fourth_events.done != 3 || fourth_events.unavailable)
         goto failed;
     stage = 19;
+
+    if (!test_candidate_follows_cursor(&app, &im_connection, second_text_input))
+        goto failed;
+    stage = 20;
+
+    struct xdg_toplevel_client sibling = {0}, nested = {0};
+    xdg_toplevel_set_parent(other_toplevel.toplevel, toplevel.toplevel);
+    if (!xdg_toplevel_client_create_pending(&app, &sibling))
+        goto failed;
+    xdg_toplevel_set_parent(sibling.toplevel, toplevel.toplevel);
+    if (!xdg_toplevel_client_complete_map(&app, &sibling)
+        || !xdg_toplevel_client_create_pending(&app, &nested))
+        goto failed;
+    xdg_toplevel_set_parent(nested.toplevel, other_toplevel.toplevel);
+    if (!xdg_toplevel_client_complete_map(&app, &nested)
+        || wl_display_roundtrip(app.display) < 0 || !protocol_test_nested_dialog_stacking(0))
+        goto failed;
+    stage = 21;
+    xdg_toplevel_set_parent(sibling.toplevel, NULL);
+    if (wl_display_roundtrip(app.display) < 0 || !protocol_test_nested_dialog_stacking(1))
+        goto failed;
+    xdg_toplevel_client_destroy(&nested);
+    xdg_toplevel_client_destroy(&sibling);
 
     zwp_input_method_v2_destroy(fourth);
     fourth = NULL;
@@ -746,7 +846,7 @@ int protocol_test_run(const char *socket_name)
     return 0;
 
 failed:
-    fprintf(stderr, "input-method-v2 failure at stage %d: IM=(activate=%u surrounding=%u cause=%u content=%u done=%u unavailable=%u) text=(enter=%u commit=%u delete=%u preedit=%u leave=%u preedit_at_leave=%u) restarted_im=(activate=%u deactivate=%u surrounding=%u done=%u unavailable=%u) two_text_inputs=(activate=%u deactivate=%u done=%u unavailable=%u)\n",
+    TEST_ERROR("input-method-v2 failure at stage %d: IM=(activate=%u surrounding=%u cause=%u content=%u done=%u unavailable=%u) text=(enter=%u commit=%u delete=%u preedit=%u leave=%u preedit_at_leave=%u) restarted_im=(activate=%u deactivate=%u surrounding=%u done=%u unavailable=%u) two_text_inputs=(activate=%u deactivate=%u done=%u unavailable=%u)\n",
             stage, first_events.activate, first_events.surrounding_text,
             first_events.text_change_cause, first_events.content_type, first_events.done,
             first_events.unavailable, text_events.enter, text_events.commit_string,

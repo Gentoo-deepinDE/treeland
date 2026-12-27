@@ -23,12 +23,13 @@
 // Qt
 #include <QCommandLineOption>
 #include <QCommandLineParser>
-#include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusReply>
 #include <QDBusServiceWatcher>
+#include <QDBusVariant>
 #include <QGuiApplication>
 #include <QLocalSocket>
 #include <QScopeGuard>
@@ -182,6 +183,22 @@ GreeterProxy::GreeterProxy(QObject *parent)
                  "PrepareForSleep",
                  this,
                  SLOT(onPrepareForSleep(bool)));
+    conn.connect(Logind::serviceName(),
+                 Logind::managerPath(),
+                 Logind::managerIfaceName(),
+                 "PrepareForShutdown",
+                 this,
+                 SLOT(onPrepareForShutdown(bool)));
+    if (Logind::managerIfaceName() == QLatin1String("org.freedesktop.login1.Manager")) {
+        auto request = QDBusMessage::createMethodCall(Logind::serviceName(),
+            Logind::managerPath(), QStringLiteral("org.freedesktop.DBus.Properties"),
+            QStringLiteral("Get"));
+        request << Logind::managerIfaceName() << QStringLiteral("PreparingForShutdown");
+        auto *watcher = new QDBusPendingCallWatcher(
+            QDBusConnection::systemBus().asyncCall(request, 1000), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished,
+                this, &GreeterProxy::onPreparingForShutdownQueried);
+    }
     conn.connect("org.deepin.DisplayManager",
                  "/org/deepin/DisplayManager",
                  "org.deepin.DisplayManager",
@@ -349,6 +366,15 @@ void GreeterProxy::unlock(const QString &user, const QString &password)
     }
 }
 
+bool GreeterProxy::unlockWithoutAuthentication()
+{
+    if (!m_isLocked || authPending())
+        return false;
+
+    updateLockState(false);
+    return !m_isLocked;
+}
+
 void GreeterProxy::logout()
 {
     auto session = WaylandServer::instance()->sessionManager()->activeSession().lock();
@@ -364,6 +390,10 @@ void GreeterProxy::lock()
         updateLockState(true);
         return;
     }
+    // Allow the timeout fallback without cancelling a late subscription.
+    if (m_pendingGreeterLock.lock() == session && session->logindPath().isEmpty()
+        && m_undecidedTimer->isActive())
+        return;
     qCInfo(lcTlGreeter) << "Locking user" << session->username() << "with session id" << session->id();
     SocketWriter(m_socket) << quint32(GreeterMessages::Lock) << session->id();
 }
@@ -441,16 +471,27 @@ void GreeterProxy::onLogindPathRestored(QDBusPendingCallWatcher *watcher,
     const QDBusPendingReply<QDBusObjectPath> reply = *watcher;
     watcher->deleteLater();
     const auto session = expected.lock();
-    if (!session || WaylandServer::instance()->sessionManager()->sessionForId(session->id()) != session
-        || !session->logindPath().isEmpty())
+    auto *sessions = WaylandServer::instance()->sessionManager();
+    if (!session || sessions->sessionForId(session->id()) != session)
         return;
-    if (reply.isError()) {
-        qCWarning(lcTlGreeter) << "Cannot restore logind path:" << session->id() << reply.error().message();
-        return;
+    if (session->logindPath().isEmpty()) {
+        if (reply.isError()) {
+            qCWarning(lcTlGreeter) << "Cannot restore logind path:" << session->id() << reply.error().message();
+            return;
+        }
+        if (!isUserDesktopSession(session->id()))
+            return;
+        if (!session->subscribeLogind(reply.value().path())) {
+            qCWarning(lcTlGreeter) << "Cannot bind restored logind path:" << session->id() << reply.value().path();
+            return;
+        }
     }
-    if (isUserDesktopSession(session->id())
-        && !session->subscribeLogind(reply.value().path()))
-        qCWarning(lcTlGreeter) << "Cannot bind restored logind path:" << session->id() << reply.value().path();
+
+    if (m_pendingGreeterLock.lock() == session) {
+        m_pendingGreeterLock.reset();
+        if (m_undecided && sessions->activeSession().lock() == session)
+            lock();
+    }
 }
 
 void GreeterProxy::onSessionRemoved(const QString &id, const QDBusObjectPath &path)
@@ -459,6 +500,12 @@ void GreeterProxy::onSessionRemoved(const QString &id, const QDBusObjectPath &pa
     auto session = sessionManager->sessionForId(id);
     if (session && (session->logindPath().isEmpty() || session->logindPath() == path.path())) {
         QString username = session->username();
+        if (m_preparingForShutdown) {
+            qCInfo(lcTlGreeter) << "Deferring session removal during shutdown: id=" << id
+                                << ", user=" << username;
+            m_deferredSessionRemovals.append({ id, path });
+            return;
+        }
         qCInfo(lcTlGreeter) << "Session removed: id=" << id << ", user=" << username;
         const bool wasActive = sessionManager->activeSession().lock() == session;
         userModel()->updateUserLoginState(username, false);
@@ -474,8 +521,45 @@ void GreeterProxy::onSessionRemoved(const QString &id, const QDBusObjectPath &pa
 
 void GreeterProxy::onPrepareForSleep(bool preparing)
 {
+    qCInfo(lcTlGreeter) << "logind PrepareForSleep:" << preparing;
+    if (m_preparingForSleep != preparing) {
+        m_preparingForSleep = preparing;
+        Q_EMIT preparingForSleepChanged(preparing);
+    }
+}
+
+void GreeterProxy::onPrepareForShutdown(bool preparing)
+{
+    m_preparingForShutdownFromSignal = true;
+    qCInfo(lcTlGreeter) << "logind PrepareForShutdown:" << preparing;
+    if (m_preparingForShutdown == preparing)
+        return;
+    m_preparingForShutdown = preparing;
     if (preparing)
-        Q_EMIT prepareForSleep();
+        return;
+
+    const auto deferred = m_deferredSessionRemovals;
+    m_deferredSessionRemovals.clear();
+    for (const auto &removal : deferred)
+        onSessionRemoved(removal.id, removal.path);
+}
+
+void GreeterProxy::onPreparingForShutdownQueried(QDBusPendingCallWatcher *watcher)
+{
+    watcher->deleteLater();
+    if (m_preparingForShutdownFromSignal)
+        return;
+
+    const QDBusPendingReply<QDBusVariant> reply = *watcher;
+    if (reply.isError()) {
+        qCWarning(lcTlGreeter) << "Cannot query logind PreparingForShutdown:"
+                               << reply.error().message();
+        return;
+    }
+    if (!reply.value().variant().toBool() || m_preparingForShutdown)
+        return;
+    qCInfo(lcTlGreeter) << "logind reports shutdown already in progress";
+    m_preparingForShutdown = true;
 }
 
 bool GreeterProxy::currentUserHasSession() const
@@ -540,6 +624,7 @@ void GreeterProxy::disconnected()
 {
     qCWarning(lcTlGreeter) << "Disconnected from the ddm";
 
+    m_pendingGreeterLock.reset();
     finishAuthentication();
     Q_EMIT socketDisconnected();
 }
@@ -653,9 +738,14 @@ void GreeterProxy::readyRead()
                 return;
 
             qCInfo(lcTlGreeter) << "show greeter";
-            // Full lock screen transition (LockScreen mode, hidden workspace),
-            // matching the previous startup behavior of showLockScreen().
-            WaylandServer::instance()->showLockScreen(false);
+            // Hide the workspace now, but defer the DDM Lock request until
+            // UserLoggedIn's asynchronous logind subscription is ready.
+            auto *server = WaylandServer::instance();
+            const auto session = server->sessionManager()->activeSession().lock();
+            if (m_undecided && session && session->username() != "dde"
+                && session->logindPath().isEmpty() && server->isLockScreenAvailable())
+                m_pendingGreeterLock = session;
+            server->showLockScreen(false);
         } break;
         case DaemonMessages::UserActivateMessage: {
             QString user;

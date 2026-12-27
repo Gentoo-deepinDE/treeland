@@ -11,10 +11,12 @@
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
-WOutputLayoutPrivate::WOutputLayoutPrivate(WOutputLayout *qq)
+WOutputLayoutPrivate::WOutputLayoutPrivate(WOutputLayout *qq, WServer *server)
     : WObjectPrivate(qq)
 {
-
+    handle = wlr_output_layout_create(server->handle());
+    Q_ASSERT(handle);
+    handle->data = this;
 }
 
 WOutputLayoutPrivate::~WOutputLayoutPrivate()
@@ -46,7 +48,7 @@ void WOutputLayoutPrivate::updateImplicitSize()
     W_Q(WOutputLayout);
 
     wlr_box tmp_box;
-    wlr_output_layout_get_box(handle(), nullptr, &tmp_box);
+    wlr_output_layout_get_box(handle, nullptr, &tmp_box);
     const QRect newSize(tmp_box.x, tmp_box.y, tmp_box.width, tmp_box.height);
 
     if (implicitWidth != newSize.x() + newSize.width()) {
@@ -63,22 +65,18 @@ WOutputLayout::WOutputLayout(WOutputLayoutPrivate &dd, WServer *server)
     : QObject(server)
     , WObject(dd, server)
 {
-    auto h = wlr_output_layout_create(server->handle());
-    Q_ASSERT(h);
-    h->data = d_func();
-    d_func()->m_handle = h;
 }
 
 WOutputLayout::WOutputLayout(WServer *server)
-    : WOutputLayout(*new WOutputLayoutPrivate(this), server)
+    : WOutputLayout(*new WOutputLayoutPrivate(this, server), server)
 {
-
 }
 
 wlr_output_layout *WOutputLayout::handle() const
 {
     W_DC(WOutputLayout);
-    return d->handle();
+
+    return d->handle;
 }
 
 const QList<WOutput*> &WOutputLayout::outputs() const
@@ -91,7 +89,7 @@ void WOutputLayout::add(WOutput *output, const QPoint &pos)
 {
     W_D(WOutputLayout);
     output->setLayout(this);
-    wlr_output_layout_add(d->handle(), output->handle(), pos.x(), pos.y());
+    wlr_output_layout_add(handle(), output->handle(), pos.x(), pos.y());
     d->doAdd(output);
 }
 
@@ -99,7 +97,7 @@ void WOutputLayout::autoAdd(WOutput *output)
 {
     W_D(WOutputLayout);
     output->setLayout(this);
-    wlr_output_layout_add_auto(d->handle(), output->handle());
+    wlr_output_layout_add_auto(handle(), output->handle());
     d->doAdd(output);
 }
 
@@ -109,10 +107,14 @@ void WOutputLayout::move(WOutput *output, const QPoint &pos)
     Q_ASSERT(d->outputs.contains(output));
     Q_ASSERT(output->layout());
 
-    if (output->position() == pos)
+    // A client may explicitly pin an auto-placed output at its current
+    // position. Leaving it automatic lets the next head's mode/scale change
+    // move this one again, after its viewport was already configured.
+    auto *entry = wlr_output_layout_get(d->handle, output->handle());
+    if (entry && !entry->auto_configured && output->position() == pos)
         return;
 
-    wlr_output_layout_add(d->handle(), output->handle(), pos.x(), pos.y());
+    wlr_output_layout_add(handle(), output->handle(), pos.x(), pos.y());
 
     Q_EMIT output->positionChanged(pos);
     d->updateImplicitSize();
@@ -124,7 +126,7 @@ void WOutputLayout::remove(WOutput *output)
     Q_ASSERT(d->outputs.contains(output));
     d->outputs.removeOne(output);
 
-    wlr_output_layout_remove(d->handle(), output->handle());
+    wlr_output_layout_remove(handle(), output->handle());
     output->setLayout(nullptr);
     output->disconnect(this);
     d->updateImplicitSize();
@@ -141,7 +143,7 @@ QList<WOutput*> WOutputLayout::getIntersectedOutputs(const QRect &geometry) cons
 
     for (auto o : std::as_const(d->outputs)) {
         wlr_box tmp;
-        wlr_output_layout_get_box(d->handle(), o->handle(), &tmp);
+        wlr_output_layout_get_box(handle(), o->handle(), &tmp);
         const QRect og(tmp.x, tmp.y, tmp.width, tmp.height);
         if (og.intersects(geometry))
             outputs << o;

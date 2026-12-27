@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "cmdline.h"
+#include "common/constants.h"
 #include "common/treelandlogging.h"
 
 #include <wordexp.h>
 
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCoreApplication>
 #include <QLoggingCategory>
 
 #include <optional>
@@ -22,7 +24,9 @@ CmdLine::CmdLine()
     , m_enableDebugView("enable-debug-view", "Enable debug view")
     , m_consoleLog("console-log", "Enable console logging output")
 {
+    QCoreApplication::setApplicationVersion(QStringLiteral(TREELAND_VERSION));
     m_parser->addHelpOption();
+    m_parser->addVersionOption();
     m_parser->addOptions({ *m_run.get(), *m_lockScreen.get(), m_tryExec, m_enableDebugView, m_consoleLog });
     m_parser->process(*QCoreApplication::instance());
 }

@@ -3,18 +3,29 @@
 
 #pragma once
 
+#include <QColor>
 #include "modules/shortcut/shortcutcontroller.h"
 #include "rep_treelandwindowtree_source.h"
 #include "treelanddebugsocket.h"
 
+#include <wglobal.h>
+
 
 #include <QPointF>
 #include <QPointer>
+#include <QMutex>
 #include <QTimer>
+#include <QElapsedTimer>
 
 class SurfaceWrapper;
 class SurfaceContainer;
 class WorkspaceModel;
+
+WAYLIB_SERVER_BEGIN_NAMESPACE
+class WOutputRenderWindow;
+WAYLIB_SERVER_END_NAMESPACE
+
+WAYLIB_SERVER_USE_NAMESPACE
 
 class TreelandRemoteSource : public WindowTreeRemoteSource
 {
@@ -38,11 +49,23 @@ public:
     // passed the sealed socket can ask, and in a release build that is root alone:
     // mode 0000 blocks the compositor's own user too, only CAP_DAC_OVERRIDE passes.
     bool requestNoAuth() override;
+    // Login credentials are sent through the normal DDM/PAM flow.
+    bool requestLogin(QString user, QString password) override;
+    // Explicit privileged debug bypass; clears the compositor lock state.
+    bool requestUnlock() override;
 
     // ---- inspection ----
     QList<WindowInfo> getWindows() override;
     QList<ClientInfo> getClients() override;
     IdleInfo getIdleInfo() override;
+
+    // ---- runtime logging ----
+    // Qt's logging rules are process-wide, so the rule set treeland-debug
+    // applied lives in a process-global and outlives this source: toggling
+    // remoteDebug recreates the source, and the rules have to survive that.
+    QString getLogRules() override;
+    QString getStartupLogRules() override;
+    bool setLogRules(QString rules) override;
 
     // ---- window control ----
     bool activateWindow(qint64 id) override;
@@ -57,13 +80,36 @@ public:
     // ---- input / event injection ----
     bool moveCursor(QPointF pos) override;
     bool sendPointerButton(int button, bool pressed) override;
+    bool sendPointerScroll(int steps) override;
     bool sendKey(int qtKey, bool pressed) override;
 
     // ---- image capture (asynchronous) ----
     // Starts an async grab; the encoded PNG bytes are delivered via the
     // captureResult signal. The compositor main thread is never blocked.
-    void captureOutput(QString outputName) override;
+    // @p layerItemId is the scene item id printed by getSceneTree(), or 0 to
+    // capture the output's last committed buffer.
+    void captureOutput(QString outputName, qint64 layerItemId, bool compose) override;
     void captureWindow(qint64 id) override;
+    // Image sampling is synchronous on renderEnd and limited to 10 Hz; per-frame
+    // damage metadata remains available while image capture is rate-limited.
+    bool startDamageRecording(QString outputName) override;
+    bool stopDamageRecording() override;
+    void keepDamageRecordingAlive() override;
+    bool setDamageHighlight(bool enabled) override;
+    bool setDamageHighlightColor(QColor color) override;
+    bool setDamageHighlightOutlineColor(QColor color) override;
+    bool setDamageHighlightFadeMs(int ms) override;
+    bool setDamageTrackingEnabled(bool enabled) override;
+    bool dumpBufferNodes(QString directory, qint64 windowId, QString item) override;
+
+    // ---- live log streaming ----
+    // Installs a Qt message handler that chains to the previous one and
+    // emits logMessage() for messages whose category matches the filter.
+    // The source saves and restores the logging rules and leases the stream
+    // to the token owner; a missing keepalive expires it automatically.
+    bool startLogStream(QString token, QString categoryFilter) override;
+    void keepLogStreamAlive(QString token) override;
+    bool stopLogStream(QString token) override;
 
     // ---- real-time monitoring ----
     QList<DebugEvent> getEvents(quint64 afterSeq) override;
@@ -96,6 +142,12 @@ private Q_SLOTS:
     void onShortcutFinished(ShortcutAction action, const QString &name, bool isTriggered);
 
 private:
+    // Static callback installed by startLogStream(): chains to the
+    // previous handler, then queues logMessage() onto the active source's
+    // thread when the message category matches the filter.
+    static void logStreamMessageHandler(QtMsgType type, const QMessageLogContext &context, const QString &msg);
+    void endLogStream(bool notifyClient);
+    void onLogStreamIdleTimeout();
     void collectSurfaceInfos(QList<WindowInfo> &infos,
                              SurfaceWrapper *surface,
                              int layer,
@@ -142,6 +194,7 @@ private:
     bool bindHost(const QString &socketPath);
     // Called by every remote method: a call is what keeps no-auth mode alive.
     void noteActivity() const;
+    void clearDamageRecording();
 
     // Event ring buffer for real-time monitoring; populated only while a client
     // is actively polling getEvents().
@@ -154,6 +207,19 @@ private:
     // capture is armed (null when capture is off). Guarded: the source can
     // outlive the manager's controller when remoteDebug is toggled.
     QPointer<ShortcutController> m_shortcutController;
+    // Active log-stream state (process-global, since qInstallMessageHandler
+    // is process-wide and the callback can run on worker threads). The mutex
+    // guards the pointer/filter/token snapshots shared with the message
+    // handler; source thread access also clears it before the object dies.
+    static QMutex s_logStreamMutex;
+    static QtMessageHandler s_previousMessageHandler;
+    static QString s_logStreamFilter;
+    static QString s_logStreamToken;
+    static TreelandRemoteSource *s_logStreamSource;
+    bool m_logStreamActive = false;
+    QString m_logStreamToken;
+    QString m_logStreamSavedRules;
+    QTimer *m_logStreamIdleTimer = nullptr;
     // Held for the lifetime of the QRemoteObjectHost so the socket name
     // claimed in the constructor stays ours (Wayland-style flock lock file,
     // see TreelandDebugSocketLock).
@@ -168,5 +234,19 @@ private:
     // True while the socket is open to every local user, so the teardown knows
     // whether peers may be holding a connection that has to be revoked.
     bool m_noAuthWindowOpen = false;
+    bool m_damageRecording = false;
+    QString m_damageRecordingOutput;
+    quint64 m_damageRecordingSequence = 0;
+    QTimer *m_damageRecordingIdleTimer = nullptr;
+    QElapsedTimer m_damageRecordingCaptureClock;
+    qint64 m_damageRecordingLastImageCaptureMs = -1;
+    QMetaObject::Connection m_damageRenderConnection;
     bool m_published = false;
+    // Mirrors what every output actually committed, fed by per-output
+    // scheduleCommitJob callbacks on the current render window. Tracking
+    // starts with the source and follows output additions/removals so the
+    // first screenshot can read an already displayed frame.
+    QPointer<WOutputRenderWindow> m_commitWindow;
+    QObject *m_commitTracker = nullptr;
+    void syncCommitTracker();
 };

@@ -6,6 +6,7 @@
 #include "QDBusContext"
 #include "core/waylandserver.h"
 #include <QDBusObjectPath>
+#include <QList>
 #include <QObject>
 #include <memory>
 #include <QQmlEngine>
@@ -44,6 +45,7 @@ class GreeterProxy
     Q_PROPERTY(int     failedAttempts   READ failedAttempts   NOTIFY failedAttemptsChanged)
     Q_PROPERTY(bool    authPending      READ authPending      NOTIFY authPendingChanged)
     Q_PROPERTY(bool    showShutdownView READ showShutdownView WRITE  setShowShutdownView NOTIFY showShutdownViewChanged)
+    Q_PROPERTY(bool    preparingForSleep READ preparingForSleep NOTIFY preparingForSleepChanged)
     Q_PROPERTY(WaylandServer::ShutdownMenuFocus shutdownMenuFocus READ shutdownMenuFocus NOTIFY shutdownMenuFocusChanged)
     Q_PROPERTY(bool    showAnimation    READ showAnimation    NOTIFY showAnimationChanged)
     Q_PROPERTY(bool    hasActiveSession READ hasActiveSession NOTIFY hasActiveSessionChanged)
@@ -136,6 +138,14 @@ public:
      * @return true if shutdown view is shown
      */
     inline bool showShutdownView() const { return m_showShutdownView; };
+
+    /**
+     * @brief Get whether logind is preparing the system for sleep
+     * QML keeps the lock screen visible while this is true.
+     *
+     * @return true between PrepareForSleep(true) and PrepareForSleep(false)
+     */
+    inline bool preparingForSleep() const { return m_preparingForSleep; };
 
     /**
      * @brief Get the button the shutdown view should focus when it opens
@@ -265,6 +275,12 @@ public Q_SLOTS:
      */
     void unlock(const QString &user, const QString &password);
 
+    /** @brief Clear the compositor lock state without DDM/PAM authentication.
+     * This is an explicit privileged debug/testing bypass.
+     * @return true if a locked state was cleared
+     */
+    bool unlockWithoutAuthentication();
+
     /** @brief Logout the current active session.
      * This function will call DDM to perform the logout.
      *
@@ -296,11 +312,14 @@ private Q_SLOTS:
 
     /** @brief Listener for org.freedesktop.login1.Manager.PrepareForSleep */
     void onPrepareForSleep(bool preparing);
+
+    /** @brief Defer session removal while logind reports shutdown in progress */
+    void onPrepareForShutdown(bool preparing);
+    void onPreparingForShutdownQueried(QDBusPendingCallWatcher *watcher);
 Q_SIGNALS:
     void informationMessage(const QString &message);
 
     void switchUser();
-    void prepareForSleep();
 
     void socketDisconnected();
     void initialUserSelected();
@@ -342,6 +361,9 @@ Q_SIGNALS:
 
     /** @brief Emitted when showShutdownView changes. See showShutdownView() */
     void showShutdownViewChanged (bool showShutdownView);
+
+    /** @brief Emitted when preparingForSleep changes. See preparingForSleep() */
+    void preparingForSleepChanged(bool preparingForSleep);
 
     /** @brief Emitted when shutdownMenuFocus changes. See shutdownMenuFocus() */
     void shutdownMenuFocusChanged(WaylandServer::ShutdownMenuFocus focus);
@@ -398,6 +420,11 @@ private:
     // Property values //
     /////////////////////
 
+    struct DeferredSessionRemoval {
+        QString id;
+        QDBusObjectPath path;
+    };
+
     QLocalSocket *m_socket{ nullptr };
     LockScreen *m_lockScreen{ nullptr };
 
@@ -412,9 +439,14 @@ private:
     bool m_isLocked         { false };
     bool m_undecided        { true  };
     QTimer *m_undecidedTimer{ nullptr };
+    std::weak_ptr<Session> m_pendingGreeterLock;
     int  m_failedAttempts   { 0     };
     QString m_authenticationUser;
     bool m_showShutdownView { false };
+    bool m_preparingForSleep { false };
+    bool m_preparingForShutdown { false };
+    bool m_preparingForShutdownFromSignal { false };
+    QList<DeferredSessionRemoval> m_deferredSessionRemovals;
     WaylandServer::ShutdownMenuFocus m_shutdownMenuFocus { WaylandServer::ShutdownMenuFocus::None };
     bool m_showAnimation    { true  };
     bool m_hasActiveSession { false };

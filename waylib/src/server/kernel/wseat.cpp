@@ -18,7 +18,9 @@
 #include <QQuickWindow>
 #include <QGuiApplication>
 #include <QDebug>
+#include <QPointer>
 #include <QTimer>
+#include <QHash>
 
 #include <qpa/qwindowsysteminterface.h>
 #include <private/qxkbcommon_p.h>
@@ -139,16 +141,12 @@ public:
         }
     }
 
-    inline wlr_seat *handle() const {
-        return reinterpret_cast<wlr_seat*>(q_func()->m_handle);
-    }
-
     inline wlr_surface *pointerFocusSurface() const {
-        return handle()->pointer_state.focused_surface;
+        return q_func()->handle()->pointer_state.focused_surface;
     }
 
     inline wlr_surface *keyboardFocusSurface() const {
-        return handle()->keyboard_state.focused_surface;
+        return q_func()->handle()->keyboard_state.focused_surface;
     }
 
     inline bool doNotifyMotion(WSurface *target, QObject *eventObject, QPointF localPos, uint32_t timestamp) {
@@ -156,6 +154,10 @@ public:
             if (pointerFocusSurface()) {
                 Q_ASSERT(pointerFocusEventObject == eventObject);
                 Q_ASSERT(pointerFocusSurface() == target->handle());
+                deferredPointerFocusSurface.clear();
+                deferredPointerFocusEventObject.clear();
+                deferredPointerFocusPosition = QPointF();
+                pointerFocusLeftWhilePressed = false;
             } else {
                 // Maybe this seat is grabbed by a xdg popup surface, so the surface of under mouse
                 // can't take pointer focus, but maybe the popup is closed now, so we should try again
@@ -164,11 +166,55 @@ public:
             }
         }
 
-        wlr_seat_pointer_notify_motion(handle(), timestamp, localPos.x(), localPos.y());
+        wlr_seat_pointer_notify_motion(q_func()->handle(), timestamp, localPos.x(), localPos.y());
         return true;
     }
+    inline bool pointerImplicitGrabActive() const {
+        auto *seat = q_func()->handle();
+        if (!seat)
+            return false;
+        const auto &pointer = seat->pointer_state;
+        return pointer.button_count > 0 && pointer.focused_surface
+            && pointer.grab == pointer.default_grab;
+    }
+    inline void finishImplicitGrab() {
+        if (pointerImplicitGrabActive())
+            return;
+        auto *seat = q_func()->handle();
+        if (!seat || seat->pointer_state.grab != seat->pointer_state.default_grab) {
+            // A compositor grab (popup, DnD, move/resize) owns focus now.
+            deferredPointerFocusSurface.clear();
+            deferredPointerFocusEventObject.clear();
+            deferredPointerFocusPosition = QPointF();
+            pointerFocusLeftWhilePressed = false;
+            return;
+        }
+        auto surface = deferredPointerFocusSurface;
+        auto eventObject = deferredPointerFocusEventObject;
+        const QPointF position = deferredPointerFocusPosition;
+        const bool left = pointerFocusLeftWhilePressed;
+        deferredPointerFocusSurface.clear();
+        deferredPointerFocusEventObject.clear();
+        deferredPointerFocusPosition = QPointF();
+        pointerFocusLeftWhilePressed = false;
+        if (surface && eventObject) {
+            if (pointerFocusSurface() != surface->handle()
+                || pointerFocusEventObject != eventObject) {
+                doEnter(surface, eventObject, position);
+            }
+            return;
+        }
+        if (left && pointerFocusEventObject)
+            doClearPointerFocus();
+    }
     inline bool doNotifyButton(uint32_t button, wl_pointer_button_state state, uint32_t timestamp) {
-        wlr_seat_pointer_notify_button(handle(), timestamp, button, state);
+        auto *seat = q_func()->handle();
+        const bool wasPressed = seat && seat->pointer_state.button_count > 0;
+        wlr_seat_pointer_notify_button(seat, timestamp, button, state);
+        if (state == WL_POINTER_BUTTON_STATE_RELEASED && wasPressed
+            && seat && seat->pointer_state.button_count == 0) {
+            finishImplicitGrab();
+        }
         return true;
     }
     static inline wl_pointer_axis fromQtHorizontal(Qt::Orientation o) {
@@ -181,23 +227,46 @@ public:
         if (!pointerFocusSurface())
             return false;
 
-        wlr_seat_pointer_notify_axis(handle(), timestamp, fromQtHorizontal(orientation), delta,
+        wlr_seat_pointer_notify_axis(q_func()->handle(), timestamp, fromQtHorizontal(orientation), delta,
                                      delta_discrete, source, relative_direction);
         return true;
     }
     inline void doNotifyFrame() {
-        wlr_seat_pointer_notify_frame(handle());
+        wlr_seat_pointer_notify_frame(q_func()->handle());
     }
     inline bool doEnter(WSurface *surface, QObject *eventObject, const QPointF &position) {
         // doEnter be called from QEvent::HoverEnter is normal,
         // but doNotifyMotion will call doEnter too,
         // so should compare pointerFocusEventObject and eventObject early
         if (pointerFocusEventObject == eventObject) {
+            if (pointerFocusSurface() == surface->handle()) {
+                deferredPointerFocusSurface.clear();
+                deferredPointerFocusEventObject.clear();
+                deferredPointerFocusPosition = QPointF();
+                pointerFocusLeftWhilePressed = false;
+            }
+            return true;
+        }
+        if (pointerImplicitGrabActive()) {
+            if (pointerFocusSurface() == surface->handle()) {
+                deferredPointerFocusSurface.clear();
+                deferredPointerFocusEventObject.clear();
+                deferredPointerFocusPosition = QPointF();
+                pointerFocusLeftWhilePressed = false;
+            } else {
+                // Keep the pressed surface focused until every button is
+                // released (Wayland implicit grab). Remember the Qt hover
+                // target so focus can move right after the release.
+                deferredPointerFocusSurface = surface;
+                deferredPointerFocusEventObject = eventObject;
+                deferredPointerFocusPosition = position;
+                pointerFocusLeftWhilePressed = false;
+            }
             return true;
         }
         auto tmp = oldPointerFocusSurface;
-        oldPointerFocusSurface = handle()->pointer_state.focused_surface;
-        wlr_seat_pointer_notify_enter(handle(), surface->handle(), position.x(), position.y());
+        oldPointerFocusSurface = q_func()->handle()->pointer_state.focused_surface;
+        wlr_seat_pointer_notify_enter(q_func()->handle(), surface->handle(), position.x(), position.y());
         if (!pointerFocusSurface()) {
             // Because if the last pointer focus surface is a popup, the 'pointerNotifyEnter'
             // will call 'xdg_pointer_grab_enter' in wlroots, and the 'xdg_pointer_grab_enter'
@@ -224,11 +293,17 @@ public:
         return true;
     }
     inline void doClearPointerFocus() {
+        QObject::disconnect(onEventObjectDestroy);
         pointerFocusEventObject.clear();
+        deferredPointerFocusSurface.clear();
+        deferredPointerFocusEventObject.clear();
+        deferredPointerFocusPosition = QPointF();
+        pointerFocusLeftWhilePressed = false;
+        pointerEnterSerial = 0;
         // Grab-aware: with an active drag/popup grab the raw
         // wlr_seat_pointer_clear_focus() would bypass the grab and break it.
-        wlr_seat_pointer_notify_clear_focus(handle());
-        Q_ASSERT(!handle()->pointer_state.focused_surface);
+        wlr_seat_pointer_notify_clear_focus(q_func()->handle());
+        Q_ASSERT(!q_func()->handle()->pointer_state.focused_surface);
         if (cursor) // reset cursor from QCursor resource, the last cursor is from wlr_surface
             Q_EMIT cursor->cursorChanged();
     }
@@ -259,31 +334,31 @@ public:
             const size_t numVisibleKeycodes =
                 WSeat::unfilteredKeycodes(keycodes, numKeycodes, filteredKeys,
                                           visibleKeycodes);
-            wlr_seat_keyboard_notify_enter(handle(), surface, visibleKeycodes, numVisibleKeycodes, modifiers);
+            wlr_seat_keyboard_notify_enter(q_func()->handle(), surface, visibleKeycodes, numVisibleKeycodes, modifiers);
         } else {
             // Grab-aware: the raw wlr_seat_keyboard_clear_focus() would
             // bypass an active keyboard grab (IME, popup, drag).
-            wlr_seat_keyboard_notify_clear_focus(handle());
+            wlr_seat_keyboard_notify_clear_focus(q_func()->handle());
         }
     }
     inline void doTouchNotifyDown(WSurface *surface, uint32_t time_msec, int32_t touch_id, const QPointF &pos) {
-        wlr_seat_touch_notify_down(handle(), surface->handle(), time_msec, touch_id, pos.x(), pos.y());
+        wlr_seat_touch_notify_down(q_func()->handle(), surface->handle(), time_msec, touch_id, pos.x(), pos.y());
     }
     inline void doTouchNotifyMotion(uint32_t time_msec, int32_t touch_id, const QPointF &pos) {
-        wlr_seat_touch_notify_motion(handle(), time_msec, touch_id, pos.x(), pos.y());
+        wlr_seat_touch_notify_motion(q_func()->handle(), time_msec, touch_id, pos.x(), pos.y());
     }
     inline void doTouchNotifyUp(uint32_t time_msec, int32_t touch_id) {
-        wlr_seat_touch_notify_up(handle(), time_msec, touch_id);
+        wlr_seat_touch_notify_up(q_func()->handle(), time_msec, touch_id);
     }
     inline void doTouchNotifyCancel(WInputDevice *device) {
         auto *state = device->getAttachedData<WSeatPrivate::DeviceState>();
         for (int i = state->m_points.size() - 1; i >= 0; --i) {
             const auto &qtPoint = state->m_points.at(i);
             if (qtPoint.state == static_cast<QEventPoint::State>(WEvent::PointCancelled)) {
-                auto point = wlr_seat_touch_get_point(handle(), qtPoint.id);
+                auto point = wlr_seat_touch_get_point(q_func()->handle(), qtPoint.id);
                 Q_ASSERT(point);
                 state->m_points.removeAt(i);
-                wlr_seat_touch_notify_cancel(handle(), point->client);
+                wlr_seat_touch_notify_cancel(q_func()->handle(), point->client);
             }
         }
     }
@@ -331,7 +406,7 @@ public:
             else if (tp.state != QEventPoint::Stationary)
                 Q_UNREACHABLE_RETURN();
         }
-        wlr_seat_touch_notify_frame(handle());
+        wlr_seat_touch_notify_frame(q_func()->handle());
     }
 
     // for keyboard event
@@ -346,8 +421,13 @@ public:
                 filteredKeys.insert(keycode);
             else
                 filteredKeys.remove(keycode);
-            m_repeatTimer.stop();
-            m_repeatKey.reset();
+            // Only stop a repeat when the repeating key is the key being
+            // consumed.  A filtered text key must not cancel a different key
+            // (for example a held arrow key) that is still repeating.
+            if (m_repeatKey && m_repeatKey->nativeVirtualKey() == keycode) {
+                m_repeatTimer.stop();
+                m_repeatKey.reset();
+            }
             keyFilteredThisEvent = true;
             return true;
         }
@@ -364,7 +444,7 @@ public:
             return false;
 
         /* Send keys to the client. */
-        wlr_seat_keyboard_notify_key(handle(), timestamp, keycode, state);
+        wlr_seat_keyboard_notify_key(q_func()->handle(), timestamp, keycode, state);
         return true;
     }
     inline bool doNotifyModifiers(WInputDevice *device) {
@@ -389,7 +469,7 @@ public:
         // If it changed, wlr_seat_set_keyboard() already sent them.
         if (!keyboardChanged) {
             /* Send modifiers to the client. */
-            wlr_seat_keyboard_notify_modifiers(handle(), &keyboard->modifiers);
+            wlr_seat_keyboard_notify_modifiers(q_func()->handle(), &keyboard->modifiers);
         }
         return true;
     }
@@ -402,7 +482,7 @@ public:
         // During DnD the pointer is grabbed by wlr_drag: report no held buttons
         // so Qt PointerHandlers (e.g. title bar DragHandler) don't start a drag
         // gesture and steal the pointer grab from wlr_drag.
-        const Qt::MouseButtons buttons = handle()->drag ? Qt::NoButton : cursor->state();
+        const Qt::MouseButtons buttons = q_func()->handle()->drag ? Qt::NoButton : cursor->state();
 
         QMouseEvent e(QEvent::MouseMove, local, global, Qt::NoButton,
                       buttons, keyModifiers, device);
@@ -423,11 +503,13 @@ public:
     }
 
     // begin slot function
+    void on_pointer_focus_change(wlr_seat_pointer_focus_change_event *event);
     void on_request_set_cursor(wlr_seat_pointer_request_set_cursor_event *event);
     void on_request_set_selection(wlr_seat_request_set_selection_event *event);
     void on_request_set_primary_selection(wlr_seat_request_set_primary_selection_event *event);
     void on_request_start_drag(wlr_seat_request_start_drag_event *event);
     void on_start_drag(wlr_drag *drag);
+    void on_drag_destroy(wlr_drag *drag);
 
     void on_keyboard_key(wlr_keyboard_key_event *event, WInputDevice *device);
     void on_keyboard_modifiers(WInputDevice *device);
@@ -447,11 +529,17 @@ public:
     WCursor *cursor = nullptr;
     QPointer<WPointerGesturesV1> gesture;
     QVector<WInputDevice*> deviceList;
+    bool deviceCapabilityUpdatesEnabled = true;
     QVector<WInputDevice*> touchDeviceList;
     QPointer<WSeatEventFilter> eventFilter;
     WSeatKeyboardFilter *keyboardFilter = nullptr;
     QPointer<QWindow> focusWindow;
     QPointer<QObject> pointerFocusEventObject;
+    QPointer<WSurface> deferredPointerFocusSurface;
+    QPointer<QObject> deferredPointerFocusEventObject;
+    QPointF deferredPointerFocusPosition;
+    bool pointerFocusLeftWhilePressed = false;
+    uint32_t pointerEnterSerial = 0;
     QPointer<WSurface> m_keyboardFocusSurface;
     // Evdev keycodes whose press was consumed by shortcut handling;
     // see WSeat::addFilteredKey().
@@ -485,6 +573,7 @@ public:
         bool isAccepted;
     };
     QList<EventState> pendingEvents;
+    QHash<WInputDevice *, Qt::Orientations> fingerScrollAxes;
 
     inline EventState *addEventState(QInputEvent *event) {
         Q_ASSERT(indexOfEventState(event) < 0);
@@ -532,16 +621,36 @@ public:
     WGlobal::CursorShape cursorShape = WGlobal::CursorShape::Invalid;
 
     QPointer<WSurface> dragSurface;
+    WScopedListener dragDestroyListener;
 
     bool alwaysUpdateHoverTarget = false;
 };
 
+void WSeatPrivate::on_pointer_focus_change(wlr_seat_pointer_focus_change_event *event)
+{
+    // wlr_seat_pointer_enter() sends wl_pointer.enter with a fresh serial and
+    // then emits focus_change. The display's current serial is that enter
+    // serial; keep it so cursor-shape and set_cursor requests can be validated
+    // against the latest enter rather than any recent event serial.
+    pointerEnterSerial = 0;
+    if (!event->new_surface || !event->new_surface->resource)
+        return;
+
+    auto *client = wl_resource_get_client(event->new_surface->resource);
+    if (!client)
+        return;
+    if (auto *display = wl_client_get_display(client))
+        pointerEnterSerial = wl_display_get_serial(display);
+}
+
 void WSeatPrivate::on_request_set_cursor(wlr_seat_pointer_request_set_cursor_event *event)
 {
-    auto focused_client = handle()->pointer_state.focused_client;
+    auto focused_client = q_func()->handle()->pointer_state.focused_client;
     /* This can be sent by any client, so we check to make sure this one is
-     * actually has pointer focus first. */
-    if (focused_client == event->seat_client) {
+     * actually has pointer focus first, and that the request serial matches
+     * the latest wl_pointer.enter serial sent to that client. */
+    if (focused_client == event->seat_client && pointerEnterSerial != 0
+        && event->serial == pointerEnterSerial) {
         /* Once we've vetted the client, we can tell the cursor to use the
          * provided surface as the cursor image. It will set the hardware cursor
          * on the output that it's currently on and continue to do so as the
@@ -587,24 +696,24 @@ void WSeatPrivate::on_request_set_cursor(wlr_seat_pointer_request_set_cursor_eve
 
 void WSeatPrivate::on_request_set_selection(wlr_seat_request_set_selection_event *event)
 {
-    wlr_seat_set_selection(handle(), event->source, event->serial);
+    wlr_seat_set_selection(q_func()->handle(), event->source, event->serial);
 }
 
 void WSeatPrivate::on_request_set_primary_selection(wlr_seat_request_set_primary_selection_event *event)
 {
-    wlr_seat_set_primary_selection(handle(), event->source, event->serial);
+    wlr_seat_set_primary_selection(q_func()->handle(), event->source, event->serial);
 }
 
 void WSeatPrivate::on_request_start_drag(wlr_seat_request_start_drag_event *event)
 {
-    if (wlr_seat_validate_pointer_grab_serial(handle(), event->origin, event->serial)) {
-        wlr_seat_start_pointer_drag(handle(), event->drag, event->serial);
+    if (wlr_seat_validate_pointer_grab_serial(q_func()->handle(), event->origin, event->serial)) {
+        wlr_seat_start_pointer_drag(q_func()->handle(), event->drag, event->serial);
         return;
     }
 
     struct wlr_touch_point *point;
-    if (wlr_seat_validate_touch_grab_serial(handle(), event->origin, event->serial, &point)) {
-        wlr_seat_start_touch_drag(handle(), event->drag, event->serial, point);
+    if (wlr_seat_validate_touch_grab_serial(q_func()->handle(), event->origin, event->serial, &point)) {
+        wlr_seat_start_touch_drag(q_func()->handle(), event->drag, event->serial, point);
         return;
     }
 
@@ -653,8 +762,33 @@ void WSeatPrivate::on_start_drag(wlr_drag *drag)
             });
         dragSurface = wsurface;
     }
+    dragDestroyListener.init(&drag->events.destroy, this, &WSeatPrivate::on_drag_destroy);
+
+    const QPointer<WSeat> seat(q);
     Q_EMIT q->dragSurfaceChanged(dragSurface.get());
-    Q_EMIT q->requestDrag(dragSurface.get());
+    if (seat && seat->handle() && seat->handle()->drag == drag)
+        Q_EMIT q->requestDrag(dragSurface.get());
+}
+
+void WSeatPrivate::on_drag_destroy(wlr_drag *drag)
+{
+    // wlr_drag.c drag_destroy() asserts the destroy listener list is empty
+    // immediately after emitting drag->events.destroy.
+    dragDestroyListener.disconnect();
+    const bool wasPointerDrag = drag && drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_POINTER;
+    W_Q(WSeat);
+    const QPointer<WSeat> seat(q);
+    Q_EMIT q->dragEnded();
+    // Re-enter the hovered surface once a pointer drag ends (whether by button
+    // release or source cancel). Queued so it runs after all drag->events.destroy
+    // listeners have restored any displaced grabs (e.g. xdg_popup) and outside
+    // QtQuick's sendEvent() dispatch.
+    if (seat && wasPointerDrag) {
+        QMetaObject::invokeMethod(q, [this] {
+                if (cursor && q_func()->handle() && !q_func()->handle()->drag && !pointerFocusSurface())
+                synthesizeCursorMotion(cursor, QDateTime::currentMSecsSinceEpoch());
+        }, Qt::QueuedConnection);
+    }
 }
 
 void WSeatPrivate::handleKeyEvent(QKeyEvent &e)
@@ -752,20 +886,25 @@ void WSeatPrivate::on_keyboard_modifiers(WInputDevice *device)
 void WSeatPrivate::connect()
 {
     W_Q(WSeat);
-    q->listeners()->add(&handle()->events.request_set_cursor, this,
+    q->listeners()->add(&q_func()->handle()->pointer_state.events.focus_change, this,
+                        &WSeatPrivate::on_pointer_focus_change);
+    q->listeners()->add(&q_func()->handle()->events.request_set_cursor, this,
                         &WSeatPrivate::on_request_set_cursor);
-    q->listeners()->add(&handle()->events.request_set_selection, this,
+    q->listeners()->add(&q_func()->handle()->events.request_set_selection, this,
                         &WSeatPrivate::on_request_set_selection);
-    q->listeners()->add(&handle()->events.request_set_primary_selection, this,
+    q->listeners()->add(&q_func()->handle()->events.request_set_primary_selection, this,
                         &WSeatPrivate::on_request_set_primary_selection);
-    q->listeners()->add(&handle()->events.request_start_drag, this,
+    q->listeners()->add(&q_func()->handle()->events.request_start_drag, this,
                         &WSeatPrivate::on_request_start_drag);
-    q->listeners()->add(&handle()->events.start_drag, this,
+    q->listeners()->add(&q_func()->handle()->events.start_drag, this,
                         &WSeatPrivate::on_start_drag);
 }
 
 void WSeatPrivate::updateCapabilities()
 {
+    if (!deviceCapabilityUpdatesEnabled)
+        return;
+
     uint32_t caps = 0;
 
     for (auto device : std::as_const(deviceList)) {
@@ -778,7 +917,7 @@ void WSeatPrivate::updateCapabilities()
         }
     }
 
-    wlr_seat_set_capabilities(handle(), caps);
+    wlr_seat_set_capabilities(q_func()->handle(), caps);
 }
 
 void WSeatPrivate::attachInputDevice(WInputDevice *device)
@@ -833,6 +972,7 @@ void WSeatPrivate::attachInputDevice(WInputDevice *device)
 
 void WSeatPrivate::detachInputDevice(WInputDevice *device)
 {
+    fingerScrollAxes.remove(device);
     // detachInputDevice is idempotent, so no type check is needed here.
     if (cursor)
         cursor->detachInputDevice(device);
@@ -941,12 +1081,14 @@ WSeat *WSeat::fromInputEvent(QInputEvent *event) {
 
 wlr_seat *WSeat::handle() const
 {
-    return d_func()->handle();
+    return nativeInterface<wlr_seat>();
 }
 
 QString WSeat::name() const
 {
-    return d_func()->name;
+    W_DC(WSeat);
+
+    return d->name;
 }
 
 void WSeat::setCursor(WCursor *cursor)
@@ -975,6 +1117,8 @@ void WSeat::setCursor(WCursor *cursor)
             cursor->attachInputDevice(i);
         }
     }
+
+    Q_EMIT cursorChanged();
 }
 
 WCursor *WSeat::cursor() const
@@ -1008,7 +1152,7 @@ WGlobal::CursorShape WSeat::requestedCursorShape() const
 {
     W_DC(WSeat);
 
-    if (d->cursorClient != d->handle()->pointer_state.focused_client) {
+    if (d->cursorClient != handle()->pointer_state.focused_client) {
         qCWarning(lcWlSeat, "Focused client never set cursor shape nor surface, will fallback to `Default`");
         return WGlobal::CursorShape::Default;
     }
@@ -1020,7 +1164,7 @@ WSurface *WSeat::requestedCursorSurface() const
 {
     W_DC(WSeat);
 
-    if (d->cursorClient == d->handle()->pointer_state.focused_client)
+    if (d->cursorClient == handle()->pointer_state.focused_client)
         return d->cursorSurface;
     return nullptr;
 }
@@ -1073,6 +1217,17 @@ void WSeat::detachInputDevice(WInputDevice *device)
         d->updateCapabilities();
 }
 
+void WSeat::setDeviceCapabilityUpdatesEnabled(bool enabled)
+{
+    W_D(WSeat);
+    if (d->deviceCapabilityUpdatesEnabled == enabled)
+        return;
+
+    d->deviceCapabilityUpdatesEnabled = enabled;
+    if (enabled && isValid())
+        d->updateCapabilities();
+}
+
 [[maybe_unused]] inline static WSeat *getSeat(QInputEvent *event)
 {
     auto inputDevice = WInputDevice::from(event->device());
@@ -1106,6 +1261,23 @@ bool WSeat::sendEvent(WSurface *target, QObject *shellObject, QObject *eventObje
         return d->doEnter(target, eventObject, e->position());
     }
     case QEvent::HoverLeave: {
+        // A pointer drag owns a data-device focus while wl_pointer has
+        // none. Clear only the target being left: Qt may already have
+        // delivered HoverEnter to the next surface.
+        auto *handle = seat->handle();
+        if (auto *drag = handle->drag; drag && handle->pointer_state.grab == &drag->pointer_grab) {
+            if (drag->focus == target->handle())
+                wlr_seat_pointer_notify_clear_focus(handle);
+            break;
+        }
+        if (d->pointerImplicitGrabActive()) {
+            // Keep the implicit-grab surface focused until all buttons are
+            // released. Qt hover can leave the surface (CSD resize band, QML
+            // overlay, another window) while the physical button is still held.
+            if (d->pointerFocusEventObject == eventObject)
+                d->pointerFocusLeftWhilePressed = true;
+            break;
+        }
         auto currentFocus = d->pointerFocusSurface();
         // Maybe this seat is grabbed by a xdg popup surface, so the surface of under mouse
         // can't take pointer focus, so if the eventObject is not pointerFocusEventObject,
@@ -1183,7 +1355,7 @@ bool WSeat::sendEvent(WSurface *target, QObject *shellObject, QObject *eventObje
         break;
     }
     case QEvent::NativeGesture: {
-        if (!d->gesture || d->gesture->handle())
+        if (!d->gesture || !d->gesture->handle())
             break;
 
         auto *gesture = d->gesture->handle();
@@ -1191,31 +1363,31 @@ bool WSeat::sendEvent(WSurface *target, QObject *shellObject, QObject *eventObje
         switch (e->gestureType()) {
             case Qt::NativeGestureType::BeginNativeGesture:
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::SwipeGesture)
-                    wlr_pointer_gestures_v1_send_swipe_begin(gesture, d->handle(), e->timestamp(), e->fingerCount());
+                    wlr_pointer_gestures_v1_send_swipe_begin(gesture, seat->handle(), e->timestamp(), e->fingerCount());
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::PinchGesture)
-                    wlr_pointer_gestures_v1_send_pinch_begin(gesture, d->handle(), e->timestamp(), e->fingerCount());
+                    wlr_pointer_gestures_v1_send_pinch_begin(gesture, seat->handle(), e->timestamp(), e->fingerCount());
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::HoldGesture)
-                    wlr_pointer_gestures_v1_send_hold_begin(gesture, d->handle(), e->timestamp(), e->fingerCount());
+                    wlr_pointer_gestures_v1_send_hold_begin(gesture, seat->handle(), e->timestamp(), e->fingerCount());
                 break;
             case Qt::NativeGestureType::PanNativeGesture:
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::SwipeGesture)
-                    wlr_pointer_gestures_v1_send_swipe_update(gesture, d->handle(), e->timestamp(), e->delta().x(), e->delta().y());
+                    wlr_pointer_gestures_v1_send_swipe_update(gesture, seat->handle(), e->timestamp(), e->delta().x(), e->delta().y());
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::PinchGesture)
-                    wlr_pointer_gestures_v1_send_pinch_update(gesture, d->handle(), e->timestamp(), e->delta().x(), e->delta().y(), d->lastScale, 0);
+                    wlr_pointer_gestures_v1_send_pinch_update(gesture, seat->handle(), e->timestamp(), e->delta().x(), e->delta().y(), d->lastScale, 0);
                 break;
             case Qt::NativeGestureType::ZoomNativeGesture:
-                wlr_pointer_gestures_v1_send_pinch_update(gesture, d->handle(), e->timestamp(), e->delta().x(), e->delta().y(), d->lastScale, 0);
+                wlr_pointer_gestures_v1_send_pinch_update(gesture, seat->handle(), e->timestamp(), e->delta().x(), e->delta().y(), d->lastScale, 0);
                 break;
             case Qt::NativeGestureType::RotateNativeGesture:
-                wlr_pointer_gestures_v1_send_pinch_update(gesture, d->handle(), e->timestamp(), e->delta().x(), e->delta().y(), d->lastScale, e->value());
+                wlr_pointer_gestures_v1_send_pinch_update(gesture, seat->handle(), e->timestamp(), e->delta().x(), e->delta().y(), d->lastScale, e->value());
                 break;
             case Qt::NativeGestureType::EndNativeGesture:
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::SwipeGesture)
-                    wlr_pointer_gestures_v1_send_swipe_end(gesture, d->handle(), e->timestamp(), e->cancelled());
+                    wlr_pointer_gestures_v1_send_swipe_end(gesture, seat->handle(), e->timestamp(), e->cancelled());
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::PinchGesture)
-                    wlr_pointer_gestures_v1_send_pinch_end(gesture, d->handle(), e->timestamp(), e->cancelled());
+                    wlr_pointer_gestures_v1_send_pinch_end(gesture, seat->handle(), e->timestamp(), e->cancelled());
                 if (e->libInputGestureType() == WGestureEvent::WLibInputGestureType::HoldGesture)
-                    wlr_pointer_gestures_v1_send_hold_end(gesture, d->handle(), e->timestamp(), e->cancelled());
+                    wlr_pointer_gestures_v1_send_hold_end(gesture, seat->handle(), e->timestamp(), e->cancelled());
                 break;
             default:
                 break;
@@ -1302,7 +1474,8 @@ void WSeat::clearKeyboardFocusSurface()
     const bool hadSurface = !d->m_keyboardFocusSurface.isNull();
     d->m_repeatTimer.stop();
     d->m_repeatKey.reset();
-    d->doSetKeyboardFocus(nullptr);
+    if (isValid())
+        d->doSetKeyboardFocus(nullptr);
     // Keep the wrapper view and the focus-change signal consistent with the
     // raw seat state; input-method helpers reconcile on it.
     d->m_keyboardFocusSurface = nullptr;
@@ -1379,8 +1552,7 @@ WInputDevice *WSeat::keyboardGroupKeyboard() const
 
 WInputDevice *WSeat::keyboard() const
 {
-    W_DC(WSeat);
-    auto w_keyboard = wlr_seat_get_keyboard(d->handle());
+    auto w_keyboard = wlr_seat_get_keyboard(handle());
     if (w_keyboard) {
         auto device = WInputDevice::fromHandle(&w_keyboard->base);
         Q_ASSERT(device);
@@ -1396,7 +1568,7 @@ void WSeat::setKeyboard(WInputDevice *newKeyboard)
     if (newKeyboard == keyboard())
         return;
     Q_ASSERT(newKeyboard->handle()->type == WLR_INPUT_DEVICE_KEYBOARD);
-    wlr_seat_set_keyboard(d->handle(), wlr_keyboard_from_input_device(newKeyboard->handle()));
+    wlr_seat_set_keyboard(handle(), wlr_keyboard_from_input_device(newKeyboard->handle()));
     // wlr_seat_set_keyboard() pushes the new keyboard's modifier state to the
     // focused client. A virtual keyboard carries the IME's state, not the
     // user's, so an IME attaching one while Ctrl is held would make the client
@@ -1407,7 +1579,7 @@ void WSeat::setKeyboard(WInputDevice *newKeyboard)
         const auto &modifiers = groupKeyboard->modifiers;
         // Nothing held: the empty state set_keyboard() just sent is already right.
         if (modifiers.depressed || modifiers.latched || modifiers.locked)
-            wlr_seat_keyboard_send_modifiers(d->handle(), &modifiers);
+            wlr_seat_keyboard_send_modifiers(handle(), &modifiers);
     }
     Q_EMIT this->keyboardChanged();
 }
@@ -1499,43 +1671,53 @@ void WSeat::notifyButton(WCursor *cursor, WInputDevice *device, Qt::MouseButton 
         Q_ASSERT(e.isEndEvent());
     e.setTimestamp(timestamp);
 
+    QPointer<WSeat> seatGuard(this);
     auto *seat = handle();
     const uint32_t buttonsBefore = seat ? seat->pointer_state.button_count : 0;
 
     if (w)
         QCoreApplication::sendEvent(w, &e);
 
-    // A pointer release during a pointer drag must always end the drag,
-    // even when Qt delivers the event to an item which does not forward it to
-    // WSeat (a panel/dock QML item, a window decoration, or a QML overlay).
-    // In that case the drag grab never sees the release and the drag icon
-    // stays grabbed forever. If the drag is still alive after the Qt
-    // dispatch, feed the release to the drag grab directly.
-    if (state != WL_POINTER_BUTTON_STATE_RELEASED || !seat || !seat->drag
-        || seat->drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER
-        || seat->drag->cancelling) {
+    // A QML handler can tear down the session (and this seat) while the event
+    // is being dispatched. Do not touch the seat after that point unless it
+    // is still alive.
+    if (!seatGuard)
         return;
-    }
+    seat = seatGuard->handle();
+    if (!seat)
+        return;
+
+    if (state != WL_POINTER_BUTTON_STATE_RELEASED || !seat)
+        return;
 
     const uint32_t nativeButton = WCursor::toNativeButton(button);
     if (seat->pointer_state.button_count == buttonsBefore
         && buttonsBefore > 0) {
         // The button state did not change, so the Qt dispatch swallowed the
-        // release before it reached WSeat. Deliver it once through the seat
-        // so the grab sees the normal press/release sequence.
+        // release before it reached WSeat. Deliver it once through the seat so
+        // clients and grabs see the normal press/release sequence.
         wlr_seat_pointer_notify_button(seat, timestamp, nativeButton,
                                        WL_POINTER_BUTTON_STATE_RELEASED);
         qCDebug(lcWlSeat) << "Fallback release delivered through the seat"
                           << "button" << nativeButton
                           << "remaining buttons" << seat->pointer_state.button_count;
+        if (seat->pointer_state.button_count == 0)
+            d->finishImplicitGrab();
     }
 
+    // A pointer release during a pointer drag must always end the drag, even
+    // when Qt delivers the event to an item which does not forward it to WSeat
+    // (a panel/dock QML item, a window decoration, or a QML overlay).
+    auto *drag = seat->drag;
+    if (!drag || drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER
+        || drag->cancelling) {
+        return;
+    }
     // notifyButton() may have freed the drag, or the release may have gone to
     // another grab while the drag stayed alive. In the latter case the button
     // state is now empty and the normal notify path would drop the release
     // before reaching the drag grab, so invoke the grab directly.
-    auto *drag = seat->drag;
-    if (drag && !drag->cancelling && seat->pointer_state.button_count == 0
+    if (seat->pointer_state.button_count == 0
         && drag->pointer_grab.interface && drag->pointer_grab.interface->button) {
         drag->pointer_grab.interface->button(&drag->pointer_grab, timestamp,
                                              nativeButton,
@@ -1571,10 +1753,28 @@ void WSeat::notifyAxis(WCursor *cursor, WInputDevice *device, wl_pointer_axis_so
         angleDelta = orientation == Qt::Horizontal ? QPoint(fallback, 0)
                                                    : QPoint(0, fallback);
     }
+    // libinput reports a zero delta for each stopped finger-scroll axis.
+    // Keep the axes separate: diagonal scrolling can stop one before the other.
+    Qt::ScrollPhase phase = Qt::NoScrollPhase;
+    if (source == WL_POINTER_AXIS_SOURCE_FINGER) {
+        auto axes = d->fingerScrollAxes.value(device);
+        if (delta != 0) {
+            phase = axes ? Qt::ScrollUpdate : Qt::ScrollBegin;
+            axes.setFlag(orientation);
+        } else {
+            axes.setFlag(orientation, false);
+            phase = axes ? Qt::ScrollUpdate : Qt::ScrollEnd;
+        }
+        if (axes)
+            d->fingerScrollAxes.insert(device, axes);
+        else
+            d->fingerScrollAxes.remove(device);
+    }
+
     WSeatWheelEvent e(static_cast<wl_pointer_axis_source>(source), delta, orientation,
                       static_cast<wl_pointer_axis_relative_direction>(rd),
                       local, global, QPoint(), angleDelta, Qt::NoButton, d->keyModifiers,
-                      Qt::NoScrollPhase, false, Qt::MouseEventNotSynthesized, qwDevice);
+                      phase, false, Qt::MouseEventNotSynthesized, qwDevice);
     e.setTimestamp(timestamp);
 
     if (w) {
@@ -1829,11 +2029,13 @@ void WSeat::notifyTouchFrame([[maybe_unused]] WCursor *cursor)
     }
 }
 
-void WSeat::setCursorShape(wlr_seat_client *client, WGlobal::CursorShape shape)
+void WSeat::setCursorShape(wlr_seat_client *client, uint32_t serial, WGlobal::CursorShape shape)
 {
     W_D(WSeat);
-    if (client != d->handle()->pointer_state.focused_client)
+    if (client != handle()->pointer_state.focused_client
+        || d->pointerEnterSerial == 0 || serial != d->pointerEnterSerial) {
         return;
+    }
     d->cursorShape = shape;
     d->cursorClient = client;
 
@@ -1889,7 +2091,7 @@ void WSeat::create(WServer *server)
     const auto name = d->name.toUtf8();
     m_handle = wlr_seat_create(server->handle(), name.constData());
     Q_ASSERT(m_handle);
-    d->handle()->data = this;
+    handle()->data = this;
     d->connect();
 
     if (!d->group) {
@@ -1919,6 +2121,9 @@ void WSeat::create(WServer *server)
 void WSeat::destroy(WServer *)
 {
     W_D(WSeat);
+    d->dragDestroyListener.disconnect();
+
+    setCursor(nullptr);
 
     // Device key/modifiers listeners were owned by this seat and already
     // dropped by WServer::stop()/detach() via teardown() (virtual keyboards
@@ -1931,11 +2136,6 @@ void WSeat::destroy(WServer *)
     d->keyboardFilter = nullptr;
     d->filteredKeys.clear();
 
-    // Need not call the DCursor::detachInputDevice on destroy WSeat, so do
-    // call the detachCursor at clear the deviceList after.
-    if (d->cursor)
-        setCursor(nullptr);
-
     // Tear down the keyboard group before destroying the seat. The group
     // keyboard is the seat's active keyboard; wlr_keyboard_group_destroy()
     // fires the keyboard destroy signal which makes the seat drop its
@@ -1946,19 +2146,20 @@ void WSeat::destroy(WServer *)
     // Clear the reverse fromHandle() mapping while the native seat is still
     // alive, then destroy it explicitly. wlr_seat_destroy() removes the
     // display_destroy listener, so the later display.reset() won't touch it.
-    if (d->handle() && d->handle()->data == this)
-        d->handle()->data = nullptr;
+    if (handle() && handle()->data == this)
+        handle()->data = nullptr;
 
-    wlr_seat_destroy(d->handle());
+    wlr_seat_destroy(handle());
     m_handle = nullptr;
 }
 
 wl_global *WSeat::global() const
 {
     W_D(const WSeat);
-    if (m_handle)
-        return d->handle()->global;
-    return nullptr;
+    if (!m_handle)
+        return nullptr;
+
+    return handle()->global;
 }
 
 QByteArrayView WSeat::interfaceName() const
@@ -2067,12 +2268,12 @@ bool WSeat::filterUnacceptedEvent(QWindow *targetWindow, QInputEvent *event)
             return false;
         Q_FALLTHROUGH();
     case QEvent::HoverMove:
-        if (wlr_seat_pointer_has_grab(d->handle()))
+        if (wlr_seat_pointer_has_grab(handle()))
             return sendEvent(nullptr, nullptr, nullptr, event);
         break;
     case QEvent::KeyPress: Q_FALLTHROUGH();
     case QEvent::KeyRelease:
-        if (wlr_seat_keyboard_has_grab(d->handle()))
+        if (wlr_seat_keyboard_has_grab(handle()))
             return sendEvent(nullptr, nullptr, nullptr, event);
         break;
         // TODO: Must send the touch events to touch grabber, but the touch

@@ -4,12 +4,12 @@
 #include "wbufferdumper.h"
 #include "wtools.h"
 #include "wayliblogging.h"
+#include <wrenderhelper.h>
 
 #include <wpointer.h>
 #include <wlr_all.h>
 
 #include <QImage>
-#include <QScopeGuard>
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
 
@@ -22,7 +22,7 @@ WBufferDumper::DumpResult WBufferDumper::dumpBufferToImage(wlr_buffer *buffer,
         return DumpResult::InvalidBuffer;
     }
 
-    const bool isVulkanRenderer = wlr_renderer_is_vk(renderer);
+    const bool isVulkanRenderer = WRenderHelper::isVulkanRenderer(renderer);
 
     // On the Vulkan renderer, buffers with a CPU representation (shared
     // memory client buffers, e.g. XWayland) are copied directly. This avoids
@@ -78,6 +78,7 @@ WBufferDumper::DumpResult WBufferDumper::dumpBufferToImage(wlr_buffer *buffer,
 
     uint32_t stride = outputImage.bytesPerLine();
 
+#ifdef ENABLE_VULKAN_RENDER
     // On the Vulkan renderer a DMA-BUF import is FOREIGN-owned between
     // frames, so reading its pixels requires the wlroots-side acquire gate
     // (producer fence wait + queue-family ownership) before touching it, and
@@ -99,17 +100,25 @@ WBufferDumper::DumpResult WBufferDumper::dumpBufferToImage(wlr_buffer *buffer,
             return DumpResult::ReadbackSyncFailed;
         }
     }
-    const auto readbackGuard = qScopeGuard([&texture, renderer, readbackAcquired] {
-        if (readbackAcquired)
-            waylib_vk_texture_end_readback(renderer, texture.get());
-    });
-
+#endif
     wlr_texture_read_pixels_options options = {};
     options.data = outputImage.bits();
     options.format = format;
     options.stride = stride;
 
-    if (!wlr_texture_read_pixels(texture.get(), &options)) {
+    const bool read = wlr_texture_read_pixels(texture.get(), &options);
+#ifdef ENABLE_VULKAN_RENDER
+    if (readbackAcquired) {
+        waylib_vk_texture_end_readback(renderer, texture.get());
+        // read_pixels waits for the copy, but the FOREIGN release above is a
+        // separate submission. A synchronous screenshot can be the final user
+        // of this buffer (mode switch, viewport teardown) with no next frame
+        // to retire the imported image. Finish only this explicit dump path.
+        if (vkQueueWaitIdle(waylib_vk_renderer_get_queue(renderer)) != VK_SUCCESS)
+            return DumpResult::ReadbackSyncFailed;
+    }
+#endif
+    if (!read) {
         qCWarning(lcWlBufferDumper) << "Failed to read pixels from texture"
                                     << "texture" << texture.get()
                                     << "buffer" << buffer
@@ -127,7 +136,7 @@ WBufferDumper::DumpResult WBufferDumper::dumpBufferToFile(wlr_buffer *buffer,
 {
     QImage image;
     DumpResult result = dumpBufferToImage(buffer, renderer, image);
-    
+
     if (result != DumpResult::Success) {
         return result;
     }

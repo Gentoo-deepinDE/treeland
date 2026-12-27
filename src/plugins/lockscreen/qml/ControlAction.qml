@@ -15,8 +15,9 @@ RowLayout {
 
     Connections {
         target: GreeterProxy
-        function onPrepareForSleep() {
-            powerItem.expand = false
+        function onPreparingForSleepChanged() {
+            if (GreeterProxy.preparingForSleep)
+                powerItem.expand = false
         }
     }
 
@@ -54,6 +55,7 @@ RowLayout {
         }
 
         background: RoundBlur {
+            objectName: "sessionItemBlur"
             radius: parent.width / 2
             color: Qt.rgba(1.0, 1.0, 1.0, 0.3)
         }
@@ -111,18 +113,25 @@ RowLayout {
             x: 0
             y: 0
 
+            Keys.onEscapePressed: function(event) {
+                powerItem.expand = false
+                bottomGroup.inputFocusRequested()
+                event.accepted = true
+            }
+
             // Click outside the PowerList to close
             MouseArea {
                 anchors.fill: parent
                 onClicked: {
                     powerItem.expand = false
+                    bottomGroup.inputFocusRequested()
                 }
             }
 
             PowerList {
                 id: innerPowerList
                 width: rootItem.width
-                height: 140
+                height: implicitHeight
                 x: 0
                 y: rootItem.height / 5 * 2
             }
@@ -166,6 +175,7 @@ RowLayout {
             anchors.centerIn: parent
 
             background: RoundBlur {
+                objectName: actionItem.iconName + "Blur"
                 radius: parent.width / 2
                 color: Qt.rgba(1.0, 1.0, 1.0, 0.3)
             }

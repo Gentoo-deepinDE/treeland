@@ -11,6 +11,11 @@
 #include "core/imcandidatepanelmanager.h"
 #include "seat/seatmanager.h"
 
+#include <wcursor.h>
+#include <winputdevice.h>
+#include <wlr_all.h>
+#include <woutput.h>
+#include <wscoplistener.h>
 #include <wseat.h>
 #include <wpointergesturesv1.h>
 #include <winputmethodhelper.h>
@@ -19,6 +24,7 @@
 #include <wtextinputv2_p.h>
 #include <wtextinputv3_p.h>
 #include <wvirtualkeyboardv1_p.h>
+#include <wvirtualpointerv1.h>
 
 #include <utility>
 
@@ -42,11 +48,12 @@ SessionSeatManager::SessionSeatManager(Session *session)
         addSeat(logical, name == hardware->configuredFallbackName());
     }
 
-    // A session created while another one is active starts backgrounded, and
-    // setActive() only forwards transitions, so the helpers would otherwise stay
-    // unsuspended until this session is activated once. Apply the current state
-    // explicitly so a background session's input methods never drive text input
-    // before it owns the screen.
+    auto *virtualPointer = new WVirtualPointerManagerV1;
+    virtualPointer->setFilter(std::bind_front(&Session::ownsClient, session));
+    connect(virtualPointer, &WVirtualPointerManagerV1::newVirtualPointer,
+            this, &SessionSeatManager::handleNewVirtualPointer, Qt::DirectConnection);
+    session->attachInterface(virtualPointer);
+
     initializeActiveState();
 }
 
@@ -133,6 +140,10 @@ void SessionSeatManager::addSeat(WSeat *seat, bool fallback)
     auto *helper = new WInputMethodHelper(
         WaylandServer::instance()->server(), seat, m_inputMethodProtocols);
     helper->setParent(this);
+    // Background sessions get no initial activeChanged signal. This also
+    // covers seats added after the session has already been suspended.
+    if (!session()->isActive())
+        helper->deactivate();
     WaylandServer::instance()->shellHandler()->registerInputMethodHelper(helper);
     connect(helper, &WInputMethodHelper::inputMethodChanged,
             this, &SessionSeatManager::updateInputMethodState);
@@ -141,7 +152,7 @@ void SessionSeatManager::addSeat(WSeat *seat, bool fallback)
     if (!m_candidatePanels) {
         m_candidatePanels = new IMCandidatePanelManager(
             WaylandServer::instance()->shellHandler(), helper, this);
-    } else if (fallback) {
+    } else if (m_fallback == seat) {
         m_candidatePanels->setInputMethodHelper(helper);
     }
 }
@@ -150,12 +161,12 @@ void SessionSeatManager::removeSeat(WSeat *seat)
 {
     delete m_helpers.take(seat);
     updateInputMethodState();
-    if (m_candidatePanels)
-        m_candidatePanels->setInputMethodHelper(m_helpers.isEmpty() ? nullptr : m_helpers.first());
-
     m_seats.removeAll(seat);
-    if (m_fallback == seat)
+    if (m_fallback == seat) {
         m_fallback = m_seats.isEmpty() ? nullptr : m_seats.first();
+        if (m_candidatePanels)
+            m_candidatePanels->setInputMethodHelper(m_helpers.value(m_fallback));
+    }
 
     session()->detachInterface(seat);
 }
@@ -175,6 +186,34 @@ void SessionSeatManager::createInputMethodProtocols()
     session()->attachInterface(m_inputMethodProtocols.textInputV2);
     session()->attachInterface(m_inputMethodProtocols.textInputV3);
     session()->attachInterface(m_inputMethodProtocols.virtualKeyboard);
+}
+
+void SessionSeatManager::handleNewVirtualPointer(wlr_virtual_pointer_v1_new_pointer_event *event)
+{
+    auto *seat = event->suggested_seat ? WSeat::fromHandle(event->suggested_seat) : fallbackSeat();
+    if (!seat || !m_seats.contains(seat))
+        return;
+
+    auto *handle = &event->new_pointer->pointer.base;
+    auto *device = new WInputDevice(handle, true);
+    device->listeners()->add(&handle->events.destroy, device, [device](void *) {
+        delete device;
+    });
+    seat->attachInputDevice(device);
+
+    auto *output = event->suggested_output ? WOutput::fromHandle(event->suggested_output) : nullptr;
+    if (!output)
+        return;
+
+    const auto updateMapping = [device, output = QPointer<WOutput>(output)] {
+        auto *seat = device->seat();
+        if (auto *cursor = seat ? seat->cursor() : nullptr)
+            wlr_cursor_map_input_to_output(cursor->handle(), device->handle(),
+                                           output ? output->handle() : nullptr);
+    };
+    updateMapping();
+    connect(seat, &WSeat::cursorChanged, device, updateMapping);
+    connect(output, &QObject::destroyed, device, updateMapping);
 }
 
 WSeat *SessionSeatManager::fallbackSeat() const
